@@ -70,8 +70,16 @@ if [[ -n ${GH_TOKEN:-} ]]; then
 else
     curl -fsSL --retry 2 "https://codeload.github.com/anholt/libepoxy/tar.gz/$epoxy_rev" -o "$work/libepoxy.tar.gz"
 fi
-curl -fsSL --retry 2 "https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/$virgl_rev/virglrenderer-$virgl_rev.tar.gz" \
-    -o "$work/virglrenderer.tar.gz"
+for attempt in 1 2 3; do
+    if curl -fsSL --retry 2 "https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/$virgl_rev/virglrenderer-$virgl_rev.tar.gz" \
+            -o "$work/virglrenderer.tar.gz" &&
+        printf '%s  virglrenderer.tar.gz\n' 42414dc0ba6fc9b37f12b9cc507f827fd27b832b4ab74905d375b4a1330ba89b |
+            (cd "$work" && sha256sum -c - >/dev/null); then
+        break
+    fi
+    printf 'virglrenderer.tar.gz attempt %d did not verify, retrying\n' "$attempt" >&2
+    sleep 5
+done
 (
     cd "$work"
     if [[ -z ${GH_TOKEN:-} ]]; then
@@ -90,15 +98,14 @@ virgl="$work/virglrenderer-$virgl_rev"
 if [[ $venus == true ]]; then
     # venus-protocol v1.1.3, the version requested by this virglrenderer revision.
     protocol_rev=ca19b6358d7cc491bc3e4de76f04c6700876a8fa
-    protocol_url="https://gitlab.freedesktop.org/virgl/venus-protocol/-/archive/$protocol_rev"
-    curl -fsSL --retry 2 "$protocol_url/venus-protocol-$protocol_rev.tar.gz" -o "$work/venus-protocol.tar.gz"
-    (
-        cd "$work"
-        printf '%s  venus-protocol.tar.gz\n' ece298cfa49a869c61ad97ff327825f8a5e95fda15068648c50a0ee3deaa77ab | sha256sum -c
-    )
+    git init -q "$work/venus-protocol"
+    git -C "$work/venus-protocol" remote add origin https://gitlab.freedesktop.org/virgl/venus-protocol.git
+    git -C "$work/venus-protocol" fetch --depth 1 origin "$protocol_rev"
+    git -C "$work/venus-protocol" checkout -q FETCH_HEAD
+    test "$(git -C "$work/venus-protocol" rev-parse HEAD)" = "$protocol_rev"
     protocol_source="$virgl/subprojects/venus-protocol-1.1.3"
     mkdir "$protocol_source"
-    tar -xf "$work/venus-protocol.tar.gz" -C "$protocol_source" --strip-components=1
+    git -C "$work/venus-protocol" archive "$protocol_rev" | tar -x -C "$protocol_source"
 fi
 
 apply() {
