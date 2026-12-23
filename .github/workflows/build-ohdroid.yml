@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
-      WORK: ${{ github.workspace }}/../ohdroid-work
+      WORK: ${{ github.workspace }}/build-work
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       KERN_COMMIT: cd78628b3f52009833bd8ca50648be0bac635c8a
       ANDROID_RELEASE: https://github.com/imxieyi/Kernarium/releases/download/andarium-1.3/lineage24-mainline6.18-4k-20261214-los24-r39.tar.gz
@@ -42,8 +42,8 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends \
             build-essential cmake ninja-build pkg-config bison flex m4 cpio \
             xz-utils zstd lz4 rsync file bc libssl-dev libelf-dev libncurses-dev \
-            gettext autoconf automake libtool libgl1-mesa-dev python3-pip unzip zip
-          python3 -m pip install --break-system-packages --quiet meson
+            gettext autoconf automake libtool libgl1-mesa-dev python3-pip unzip zip fdisk dwarves
+          python3 -m pip install --break-system-packages --quiet meson mako pyelftools
           meson --version; ninja --version
 
       - name: Setup OHOS SDK
@@ -102,15 +102,31 @@ jobs:
           git -C "$LINUX" rev-parse "HEAD^{tree}"
           df -h /
 
+      - name: Cache network prefix
+        uses: actions/cache@v4
+        with:
+          path: build-work/network
+          key: net-${{ hashFiles('runtime/kernarium/**', 'kernel/mainline-6.18/kernarium.rev') }}
+
       - name: Build network dependencies (GLib + libslirp)
         run: |
-          bash runtime/kernarium/build-network-deps.sh "$KERN" "$NDK" "$WORK/network"
+          if [[ ! -f "$WORK/network/prefix/lib/libslirp.a" ]]; then
+            bash runtime/kernarium/build-network-deps.sh "$KERN" "$NDK" "$WORK/network"
+          fi
           df -h /
+
+      - name: Cache graphics prefix
+        uses: actions/cache@v4
+        with:
+          path: build-work/graphics
+          key: gfx-${{ hashFiles('runtime/display/virgl-deps/**', 'kernel/mainline-6.18/kernarium.rev') }}
 
       - name: Build virglrenderer prefix
         run: |
-          bash runtime/display/virgl-deps/build-virgl-deps.sh --venus \
-            --vrend-chain "$KERN" "$NDK" "$WORK/graphics"
+          if [[ ! -f "$WORK/graphics/prefix/lib/libvirglrenderer.a" || ! -f "$WORK/graphics/prefix/lib/libepoxy.a" ]]; then
+            bash runtime/display/virgl-deps/build-virgl-deps.sh --venus \
+              --vrend-chain "$KERN" "$NDK" "$WORK/graphics"
+          fi
           df -h /
 
       - name: Build HAP
