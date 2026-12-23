@@ -67,7 +67,7 @@ jobs:
           # The UML link line asks for -lutil -lrt -lpthread. OHOS musl libc
           # provides those symbols; add linker scripts when the sysroot has no
           # separate stub libraries for the historical names.
-          lib="$NDK/sysroot/usr/lib/aarch64-linux-ohos"
+          lib="$HOS_SDK_HOME/default/openharmony/native/sysroot/usr/lib/aarch64-linux-ohos"
           for name in util rt pthread; do
             if [[ ! -e "$lib/lib$name.so" && ! -e "$lib/lib$name.a" ]]; then
               printf 'GROUP ( libc.so )\n' > "$lib/lib$name.so"
