@@ -525,6 +525,14 @@ export class SessionModel {
     return choice === undefined ? '' : `${choice.dpi} DPI`;
   }
 
+  accessPassword(): string {
+    return this.store.text('access_password', '');
+  }
+
+  setAccessPassword(value: string): void {
+    this.store.put('access_password', value);
+  }
+
   // The next Android session applies the saved density scale.
   setDisplayScale(scale: number): void {
     this.displayScale = Number.isFinite(scale) && scale > 0 ? scale : defaultDisplayScale();
@@ -1555,8 +1563,8 @@ export class SessionModel {
     this.cameraNoticeState = state;
     if (state === CameraNoticeState.BlockedInUse) {
       this.cameraNotice = this.cameraRequestedAtStart
-        ? 'Ohdroid 没有系统相机权限。请授权后重新启动 Android。'
-        : 'Ohdroid 的相机已关闭。请在首页开启相机后重新启动 Android。';
+        ? 'Whdroid 没有系统相机权限。请授权后重新启动 Android。'
+        : 'Whdroid 的相机已关闭。请在首页开启相机后重新启动 Android。';
     } else if (state === CameraNoticeState.Interrupted) {
       this.cameraNotice = '本机相机暂时无法采集。请检查系统权限或关闭正在使用相机的应用。';
     } else {
@@ -1901,7 +1909,7 @@ export class SessionModel {
         : this.endKind === EndKind.Restart ? 'restarting from the guest' : 'failed';
     const shown = this.logicalExtent();
     const lines = [
-      `Ohdroid ${this.versionName()} · ${deviceInfo.productModel}`,
+      `Whdroid ${this.versionName()} · ${deviceInfo.productModel}`,
       `LineageOS 24 r39 · Android 17 · arm64 · ${this.vcpus} vCPU · ${this.memoryGiB} GiB · ` +
         `${this.dataGiB} GiB disk · ${shown[0]}x${shown[1]}`,
       `${this.elapsed}s · ${kind}`,

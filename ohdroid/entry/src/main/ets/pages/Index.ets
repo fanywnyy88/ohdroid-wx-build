@@ -59,6 +59,14 @@ struct Index {
   @State private phase: Phase = Phase.Home;
   // Keep the panel in the page so it observes the same state as the guest.
   @State private panel: SettingsDestination = SettingsDestination.None;
+  // Entry gate: the app opens on a password screen; the guest UI is only
+  // revealed after the correct password (set on first use) is entered.
+  @State private locked: boolean = true;
+  @State private hasAccessPassword: boolean = false;
+  private savedAccessPassword: string = '';
+  @State private lockPassword: string = '';
+  @State private lockConfirm: string = '';
+  @State private lockError: string = '';
   @State private consoleOpen: boolean = false;
   @State private viewHeight: number = 0;
   // Settings are written inside SessionModel's methods, which the sheet's
@@ -111,6 +119,8 @@ struct Index {
   aboutToAppear(): void {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     if (context !== undefined) this.model.attach(context);
+    this.savedAccessPassword = this.model.accessPassword();
+    this.hasAccessPassword = this.savedAccessPassword.length > 0;
     this.surface.onGeometry = (id: string, width: number, height: number) => {
       this.model.setSurface(id, width, height);
     };
@@ -399,6 +409,10 @@ struct Index {
       if (this.panel !== SettingsDestination.None) {
         this.sheetOverlay()
       }
+
+      if (this.locked) {
+        this.passwordGate()
+      }
     }
     .width('100%')
     .height('100%')
@@ -415,6 +429,96 @@ struct Index {
         this.updateSystemPointer();
       },
     })
+  }
+
+  @Builder
+  passwordGate() {
+    Column({ space: 14 }) {
+      Image($r('app.media.ohdroid_icon'))
+        .width(96)
+        .height(96)
+        .borderRadius(22)
+      Text('Whdroid')
+        .fontSize(30)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(Theme.text)
+      Text(this.hasAccessPassword ? '输入访问密码' : '首次使用，请设置访问密码')
+        .fontSize(14)
+        .fontColor(Theme.secondary)
+      TextInput({
+        placeholder: this.hasAccessPassword ? '访问密码' : '设置访问密码（4-8 位）',
+        text: this.lockPassword,
+      })
+        .type(InputType.Password)
+        .maxLength(8)
+        .width('78%')
+        .constraintSize({ maxWidth: 360 })
+        .height(48)
+        .fontColor(Theme.text)
+        .backgroundColor(Theme.raised)
+        .onChange((value: string) => {
+          this.lockPassword = value;
+          this.lockError = '';
+        })
+      if (!this.hasAccessPassword) {
+        TextInput({ placeholder: '再次输入密码', text: this.lockConfirm })
+          .type(InputType.Password)
+          .maxLength(8)
+          .width('78%')
+          .constraintSize({ maxWidth: 360 })
+          .height(48)
+          .fontColor(Theme.text)
+          .backgroundColor(Theme.raised)
+          .onChange((value: string) => {
+            this.lockConfirm = value;
+            this.lockError = '';
+          })
+      }
+      if (this.lockError.length > 0) {
+        Text(this.lockError)
+          .fontSize(13)
+          .fontColor('#FF8A8A')
+      }
+      Button(this.hasAccessPassword ? '进入' : '设置并进入')
+        .width('78%')
+        .constraintSize({ maxWidth: 360 })
+        .height(46)
+        .backgroundColor(Theme.accent)
+        .fontColor(Theme.background)
+        .onClick(() => {
+          this.tryUnlock();
+        })
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor(Theme.background)
+    .padding({ left: 24, right: 24 })
+  }
+
+  private tryUnlock(): void {
+    const password = this.lockPassword.trim();
+    if (!this.hasAccessPassword) {
+      if (password.length < 4) {
+        this.lockError = '密码至少 4 位';
+        return;
+      }
+      if (password !== this.lockConfirm.trim()) {
+        this.lockError = '两次输入的密码不一致';
+        return;
+      }
+      this.model.setAccessPassword(password);
+      this.savedAccessPassword = password;
+      this.hasAccessPassword = true;
+    } else if (password !== this.savedAccessPassword) {
+      this.lockError = '密码错误';
+      this.lockPassword = '';
+      return;
+    }
+    this.lockPassword = '';
+    this.lockConfirm = '';
+    this.lockError = '';
+    this.locked = false;
   }
 
   @Builder

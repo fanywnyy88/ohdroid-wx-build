@@ -234,6 +234,16 @@ export struct SettingsSheet {
         available: !this.model.guestTools.working,
         onTap: () => { this.model.guestTools.installApk(); },
       })
+      RowDivider()
+      ValueRow({
+        title: '清除访问密码',
+        detail: '下次进入时重新设置访问密码',
+        chevron: true,
+        onTap: () => {
+          this.model.setAccessPassword('');
+          promptAction.showToast({ message: '访问密码已清除' });
+        },
+      })
     }
 
     SectionLabel({ label: '文件' })
@@ -249,7 +259,7 @@ export struct SettingsSheet {
           Text('统计')
             .fontSize(Theme.rowTitleSize)
             .fontColor(Theme.text)
-          Text('在会话上方显示 Ohdroid 的 CPU 用量、Android 内存与帧率')
+          Text('在会话上方显示 Whdroid 的 CPU 用量、Android 内存与帧率')
             .fontSize(Theme.rowDetailSize)
             .fontColor(Theme.secondary)
         }
@@ -282,7 +292,7 @@ export struct SettingsSheet {
     ProductCard() {
       ValueRow({ title: '日志', detail: '查看内核与 Android 输出', chevron: true, onTap: this.onConsole })
       RowDivider()
-      ValueRow({ title: '关于 Ohdroid', chevron: true, onTap: this.onAbout })
+      ValueRow({ title: '关于 Whdroid', chevron: true, onTap: this.onAbout })
       RowDivider()
       ValueRow({
         title: '停止 Android',

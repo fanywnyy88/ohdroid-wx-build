@@ -36,7 +36,7 @@ export struct BootView {
       Scroll() {
         Row() {
           Column({ space: 18 }) {
-            Text('Ohdroid')
+            Text('Whdroid')
               .fontSize(30)
               .fontWeight(FontWeight.Bold)
               .fontColor(Theme.text)

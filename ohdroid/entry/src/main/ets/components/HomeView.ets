@@ -21,7 +21,7 @@ export struct HomeView {
     Column({ space: 16 }) {
       Column() {
         PageTitle({
-          title: 'Ohdroid',
+          title: 'Whdroid',
           subtitle: 'LineageOS 24 · Android 17',
           action: '关于',
           onAction: this.onAbout,

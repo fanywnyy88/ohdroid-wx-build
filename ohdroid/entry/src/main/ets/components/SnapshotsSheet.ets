@@ -64,7 +64,7 @@ export struct SnapshotsSheet {
             .width('100%')
             .alignItems(HorizontalAlign.Start)
 
-            Text('快照完整复制数据盘；此设备没有写时复制，每个快照占用与数据盘相同的空间。')
+            Text('快照完整复制 Android 数据盘，只保存应用与系统数据，不含运行内存。恢复后仍需重启 Android，快照不参与开机、不缩短启动时间；此设备没有写时复制，每个快照占用与数据盘相同的空间。')
               .fontSize(12)
               .fontColor(Theme.secondary)
               .margin({ top: 10 })

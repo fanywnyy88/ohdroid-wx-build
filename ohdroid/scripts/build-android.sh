@@ -139,6 +139,16 @@ if [[ -n $branding ]]; then
     branding_options=(--branded-media "$work/branded-media")
 fi
 
+# The UML link line asks for -lutil -lrt -lpthread; OHOS musl libc carries
+# those symbols under libc.so and this NDK sysroot does not put the historical
+# stub names on the linker search path. Give clang explicit linker scripts.
+mkdir -p -- "$work/ndk-stubs"
+libc=$(realpath -- "$ndk/sysroot/usr/lib/aarch64-linux-ohos/libc.so")
+for name in util rt pthread; do
+    printf 'GROUP ( %s )\n' "$libc" > "$work/ndk-stubs/lib$name.so"
+done
+export LIBRARY_PATH="$work/ndk-stubs${LIBRARY_PATH:+:$LIBRARY_PATH}"
+
 printf '[ohdroid] stage 2/6: Android kernel\n'
 if [[ ${OHDROID_SKIP_KERNEL:-0} == 1 ]]; then
     [[ -s $work/android-kernel/vmlinux && -s $work/android-kernel/vmlinux.contract ]] ||

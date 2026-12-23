@@ -40,6 +40,16 @@ export class SettingsStore {
     }
   }
 
+  text(key: string, fallback: string): string {
+    if (this.store === undefined) return fallback;
+    try {
+      const value = this.store.getSync(key, fallback);
+      return typeof value === 'string' ? value : fallback;
+    } catch (err) {
+      return fallback;
+    }
+  }
+
   put(key: string, value: dataPreferences.ValueType): void {
     if (this.store === undefined) return;
     try {

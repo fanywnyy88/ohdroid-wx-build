@@ -26,7 +26,7 @@ export struct AboutSheet {
 
       Scroll() {
         Column({ space: 18 }) {
-          SectionLabel({ label: 'Ohdroid' })
+          SectionLabel({ label: 'Whdroid' })
           ProductCard() {
             ValueRow({ title: '版本', value: this.model.appVersion })
             RowDivider()
@@ -34,14 +34,14 @@ export struct AboutSheet {
             RowDivider()
             ValueRow({ title: '客户机系统', detail: 'LineageOS 24 r39 · Android 17 · arm64 · 4 KiB 页' })
             RowDivider()
-            ValueRow({ title: '执行方式', detail: 'AArch64 gadget · 无 JIT' })
+            ValueRow({ title: '执行方式', detail: 'AArch64 gadget · AOT 混合执行 · 无 JIT' })
             RowDivider()
             ValueRow({ title: '许可', value: 'GPL-2.0-or-later' })
             RowDivider()
-            ValueRow({ title: '开源来源', detail: '本项目（GPL-2.0-or-later）· gitcode.com/realhackeris/uml-ohos\nKernarium（GPL-2.0）· github.com/imxieyi/Kernarium\nLinux 内核（GPL-2.0）· kernel.org\nLineageOS · lineageos.org\nMagisk（GPL-3.0）· github.com/topjohnwu/Magisk · v31.1' })
+            ValueRow({ title: '开源来源', detail: '本项目（GPL-2.0-or-later）· gitcode.com/realhackeris/uml-ohos\nKernarium（GPL-2.0）· github.com/imxieyi/Kernarium\nLinux 内核（GPL-2.0）· kernel.org\nLineageOS · lineageos.org' })
           }
 
-          Text('Ohdroid 在 HarmonyOS 上通过 User Mode Linux 运行 Android。')
+          Text('Whdroid 基于开源 Ohdroid / Kernarium，在 HarmonyOS 上通过 User Mode Linux 运行 Android。')
             .fontSize(12)
             .fontColor(Theme.secondary)
             .padding({ left: 4, right: 4 })
