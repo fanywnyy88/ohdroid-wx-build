@@ -64,6 +64,16 @@ jobs:
           ls "$HOS_SDK_HOME/default/openharmony/native" | head
           which hvigorw ohpm node; node -v
           test -f "$HOS_SDK_HOME/default/openharmony/native/build/cmake/ohos.toolchain.cmake"
+          # The UML link line asks for -lutil -lrt -lpthread. OHOS musl libc
+          # provides those symbols; add linker scripts when the sysroot has no
+          # separate stub libraries for the historical names.
+          lib="$NDK/sysroot/usr/lib/aarch64-linux-ohos"
+          for name in util rt pthread; do
+            if [[ ! -e "$lib/lib$name.so" && ! -e "$lib/lib$name.a" ]]; then
+              printf 'GROUP ( libc.so )\n' > "$lib/lib$name.so"
+              echo "created stub lib$name.so"
+            fi
+          done
 
       - name: Fetch pinned Kernarium
         run: |
@@ -129,6 +139,12 @@ jobs:
           fi
           df -h /
 
+      - name: Cache android kernel
+        uses: actions/cache@v4
+        with:
+          path: build-work/ohdroid/android-kernel
+          key: kernel-${{ hashFiles('kernel/**', 'ohdroid/kernel/**', 'runtime/**') }}}
+
       - name: Build HAP
         run: |
           echo '{}' > "$SIGN"
@@ -140,6 +156,9 @@ jobs:
           mkdir -p "$WORK/ohdroid/graphics"
           ln -sfn "$WORK/graphics/prefix" "$WORK/ohdroid/graphics/prefix"
           export OHDROID_SKIP_GRAPHICS=1
+          if [[ -s "$WORK/ohdroid/android-kernel/vmlinux" && -s "$WORK/ohdroid/android-kernel/vmlinux.contract" ]]; then
+            export OHDROID_SKIP_KERNEL=1
+          fi
           bash ohdroid/scripts/build-android.sh "$WORK/ohdroid" "$KERN" "$NDK" "$LINUX" \
             "$WORK/network/prefix" "$WORK/android-release.tar.gz" "$SIGN"
           df -h /
