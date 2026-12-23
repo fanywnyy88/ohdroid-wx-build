@@ -18,6 +18,7 @@ jobs:
     timeout-minutes: 350
     env:
       WORK: ${{ github.workspace }}/../ohdroid-work
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       KERN_COMMIT: cd78628b3f52009833bd8ca50648be0bac635c8a
       ANDROID_RELEASE: https://github.com/imxieyi/Kernarium/releases/download/andarium-1.3/lineage24-mainline6.18-4k-20261214-los24-r39.tar.gz
       ANDROID_AOT: https://github.com/imxieyi/Kernarium/releases/download/andarium-1.3/lineage24-mainline6.18-4k-20261214-los24-r39-aot.tar.gz

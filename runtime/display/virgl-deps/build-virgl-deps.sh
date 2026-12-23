@@ -59,7 +59,12 @@ if [[ $venus == true ]]; then
     mode=venus
 fi
 
-curl -fsSL --retry 2 "https://codeload.github.com/anholt/libepoxy/tar.gz/$epoxy_rev" -o "$work/libepoxy.tar.gz"
+if [[ -n ${GH_TOKEN:-} ]]; then
+    curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+        "https://api.github.com/repos/anholt/libepoxy/tarball/$epoxy_rev" -o "$work/libepoxy.tar.gz"
+else
+    curl -fsSL --retry 2 "https://codeload.github.com/anholt/libepoxy/tar.gz/$epoxy_rev" -o "$work/libepoxy.tar.gz"
+fi
 curl -fsSL --retry 2 "https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/$virgl_rev/virglrenderer-$virgl_rev.tar.gz" \
     -o "$work/virglrenderer.tar.gz"
 (
