@@ -60,8 +60,13 @@ if [[ $venus == true ]]; then
 fi
 
 if [[ -n ${GH_TOKEN:-} ]]; then
-    curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-        "https://api.github.com/repos/anholt/libepoxy/tarball/$epoxy_rev" -o "$work/libepoxy.tar.gz"
+    # codeload.github.com rate-limits the shared runner IP; fetch the pinned
+    # commit over git instead and verify the content after checkout.
+    git init -q "$work/libepoxy-$epoxy_rev"
+    git -C "$work/libepoxy-$epoxy_rev" remote add origin https://github.com/anholt/libepoxy.git
+    git -C "$work/libepoxy-$epoxy_rev" fetch --depth 1 origin "$epoxy_rev"
+    git -C "$work/libepoxy-$epoxy_rev" checkout -q FETCH_HEAD
+    test "$(git -C "$work/libepoxy-$epoxy_rev" rev-parse HEAD)" = "$epoxy_rev"
 else
     curl -fsSL --retry 2 "https://codeload.github.com/anholt/libepoxy/tar.gz/$epoxy_rev" -o "$work/libepoxy.tar.gz"
 fi
@@ -69,14 +74,18 @@ curl -fsSL --retry 2 "https://gitlab.freedesktop.org/virgl/virglrenderer/-/archi
     -o "$work/virglrenderer.tar.gz"
 (
     cd "$work"
-    sha256sum -c <<'CHECKSUMS'
-f12bdba216b7188717376212e524ee03264a643563d71cc1b71bfa93a6f5c024  libepoxy.tar.gz
-42414dc0ba6fc9b37f12b9cc507f827fd27b832b4ab74905d375b4a1330ba89b  virglrenderer.tar.gz
-CHECKSUMS
-    tar -xf libepoxy.tar.gz
+    if [[ -z ${GH_TOKEN:-} ]]; then
+        printf '%s  libepoxy.tar.gz\n' f12bdba216b7188717376212e524ee03264a643563d71cc1b71bfa93a6f5c024 | sha256sum -c
+        tar -xf libepoxy.tar.gz
+    fi
+    printf '%s  virglrenderer.tar.gz\n' 42414dc0ba6fc9b37f12b9cc507f827fd27b832b4ab74905d375b4a1330ba89b | sha256sum -c
     tar -xf virglrenderer.tar.gz
 )
 epoxy="$work/libepoxy-$epoxy_rev"
+if [[ -n ${GH_TOKEN:-} ]]; then
+    printf '%s  meson.build\n' fd65cb3ac94480956191020a5f624ee4d1144b09b4adc2e422ad1c210f33fbb3 | (cd "$epoxy" && sha256sum -c)
+    printf '%s  src/dispatch_common.c\n' 56b503e79f65ac674bd5b62ca58065f72a08e261347819cd2a186077d03ebaeb | (cd "$epoxy" && sha256sum -c)
+fi
 virgl="$work/virglrenderer-$virgl_rev"
 if [[ $venus == true ]]; then
     # venus-protocol v1.1.3, the version requested by this virglrenderer revision.
