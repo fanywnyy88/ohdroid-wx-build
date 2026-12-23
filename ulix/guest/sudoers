@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The guest is a single-user, disposable desktop VM. The desktop user owns
+# every process and gets passwordless sudo so package management and system
+# configuration work from the desktop terminal without a second password.
+user ALL=(ALL) NOPASSWD: ALL

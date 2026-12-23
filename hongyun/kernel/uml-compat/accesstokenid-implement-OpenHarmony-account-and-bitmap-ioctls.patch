@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Mon, 7 Dec 2026 01:13:27 +0800
+Subject: [PATCH] accesstokenid: implement OpenHarmony account and bitmap
+ ioctls
+
+Match the v20261114 QEMU release ABI from archive SHA-256 c95826aebb1a498364da5c2b5d394fb061de38574b904a3453133e1d43dbef23. ABI reference: arkweb-source-core/frozen-build-inputs/patches/common/kernel/linux/linux_6_6/access_token_abi/0001-query-real-permission-bitmap-under-lock.patch.
+
+Store the account identifier per task and inherit it on fork. Retain the release authorization for root, AccessToken and nwebspawn. Snapshot permission data under the existing read lock.
+---
+ drivers/accesstokenid/access_tokenid.c | 52 ++++++++++++++++++++++++++
+ drivers/accesstokenid/access_tokenid.h | 10 +++++
+ include/linux/sched.h                  |  1 +
+ 3 files changed, 63 insertions(+)
+
+diff --git a/drivers/accesstokenid/access_tokenid.c b/drivers/accesstokenid/access_tokenid.c
+index d85979ffe9a1a9585e363364eee0450cf0c2eef0..e8cc90d949c5658cbde4064890c0091ccfa3867a 100644
+--- a/drivers/accesstokenid/access_tokenid.c
++++ b/drivers/accesstokenid/access_tokenid.c
+@@ -317,6 +317,49 @@ static int access_tokenid_get_permission(struct file *file, void __user *uarg)
+ 	return ret;
+ }
+ 
++static int access_tokenid_get_all_permissions(void __user *uarg)
++{
++	ioctl_add_perm_data data;
++	struct token_perm_node *node = NULL;
++	struct token_perm_node *parent = NULL;
++
++	if (copy_from_user(&data, uarg, sizeof(data)))
++		return -EFAULT;
++
++	read_lock(&token_rwlock);
++	find_node_by_token(g_token_perm_root, data.token, &node, &parent);
++	if (!node) {
++		read_unlock(&token_rwlock);
++		return -ENODATA;
++	}
++	memcpy(data.perm, node->perm_data.perm, sizeof(data.perm));
++	read_unlock(&token_rwlock);
++
++	return copy_to_user(uarg, &data, sizeof(data)) ? -EFAULT : 0;
++}
++
++static int access_tokenid_set_user_id(void __user *uarg)
++{
++	u32 user_id;
++
++	/* AppSpawn and nwebspawn tag their child before dropping privileges. */
++	if (!check_permission_for_set_token_permission() &&
++	    !uid_eq(current_uid(), NWEBSPAWN_UID))
++		return -EPERM;
++
++	if (copy_from_user(&user_id, uarg, sizeof(user_id)))
++		return -EFAULT;
++
++	current->access_token_user_id = user_id;
++	return 0;
++}
++
++static int access_tokenid_get_user_id(void __user *uarg)
++{
++	return copy_to_user(uarg, &current->access_token_user_id,
++			    sizeof(current->access_token_user_id)) ? -EFAULT : 0;
++}
++
+ static long access_tokenid_ioctl(struct file *file, unsigned int cmd,
+ 				 unsigned long arg)
+ {
+@@ -352,6 +395,15 @@ static long access_tokenid_ioctl(struct file *file, unsigned int cmd,
+ 		case ACCESS_TOKENID_SET_PERMISSION:
+ 			ret = access_tokenid_set_permission(file, uarg);
+ 			break;
++		case ACCESS_TOKENID_GET_ALL_PERMISSIONS:
++			ret = access_tokenid_get_all_permissions(uarg);
++			break;
++		case ACCESS_TOKENID_SET_USERID:
++			ret = access_tokenid_set_user_id(uarg);
++			break;
++		case ACCESS_TOKENID_GET_USERID:
++			ret = access_tokenid_get_user_id(uarg);
++			break;
+ 		default:
+ 			pr_err("%s: access tokenid cmd error, cmd:%u\n", __func__, cmd);
+ 			ret = -EOPNOTSUPP;
+diff --git a/drivers/accesstokenid/access_tokenid.h b/drivers/accesstokenid/access_tokenid.h
+index 7eb3119efbf4a72b50fe466bdff379a52cebd5c9..4f0ca251b812800465aacbd88aff8410da62c9c0 100644
+--- a/drivers/accesstokenid/access_tokenid.h
++++ b/drivers/accesstokenid/access_tokenid.h
+@@ -24,6 +24,9 @@ enum {
+ 	REMOVE_PERMISSIONS,
+ 	GET_PERMISSION,
+ 	SET_PERMISSION,
++	GET_ALL_PERMISSIONS = 11,
++	SET_USERID,
++	GET_USERID,
+ 	ACCESS_TOKENID_MAX_NR
+ };
+ 
+@@ -70,4 +73,11 @@ struct token_perm_node {
+ #define	ACCESS_TOKENID_SET_PERMISSION \
+ 	_IOW(ACCESS_TOKEN_ID_IOCTL_BASE, SET_PERMISSION, ioctl_set_get_perm_data)
+ 
++#define ACCESS_TOKENID_GET_ALL_PERMISSIONS \
++	_IOW(ACCESS_TOKEN_ID_IOCTL_BASE, GET_ALL_PERMISSIONS, ioctl_add_perm_data)
++#define ACCESS_TOKENID_SET_USERID \
++	_IOW(ACCESS_TOKEN_ID_IOCTL_BASE, SET_USERID, uint32_t)
++#define ACCESS_TOKENID_GET_USERID \
++	_IOR(ACCESS_TOKEN_ID_IOCTL_BASE, GET_USERID, uint32_t)
++
+ #endif /* _ACCESS_TOKEN_ID_H */
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index a595e7d2f5e4ccc8bd3d19e13800cfc426078796..83b1b7125ad47358b23cbbb705cd0ab9daef653e 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1674,6 +1674,7 @@ struct task_struct {
+ #ifdef CONFIG_ACCESS_TOKENID
+ 	u64				token;
+ 	u64				ftoken;
++	u32				access_token_user_id;
+ #endif
+ 
+ 	/* CPU-specific state of this task: */

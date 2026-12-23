@@ -1,0 +1,50 @@
+--- a/src/virtio/vulkan/vn_image.h
++++ b/src/virtio/vulkan/vn_image.h
+@@ -84,7 +84,7 @@
+
+    const struct vn_image *image;
+    VkFormat load_none_format;
+-   bool load_none_compatible;
++   VkImageAspectFlags load_none_aspects;
+    bool blend_storage;
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vn_image_view,
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -1039,10 +1039,10 @@
+
+    vn_object_base_init(&view->base, VK_OBJECT_TYPE_IMAGE_VIEW, &dev->base);
+    view->image = img;
+-   view->load_none_format = pCreateInfo->format;
+-   view->load_none_compatible = !img->rgba4_alias && !img->bcn &&
+-      pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D &&
+-      pCreateInfo->subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT;
++   if (!img->rgba4_alias && !img->bcn && pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D) {
++      view->load_none_format = pCreateInfo->format;
++      view->load_none_aspects = pCreateInfo->subresourceRange.aspectMask;
++   }
+    view->blend_storage = img->blend_storage &&
+       vn_blend_view_storage(pCreateInfo, img->base.vk.format);
+
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1975,16 +1975,14 @@
+                      const VkRenderingInfo *pRenderingInfo)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+-   VkRenderingInfo rendering;
+-   VkRenderingAttachmentInfo colors[MESA_VK_MAX_COLOR_ATTACHMENTS];
++   struct vn_load_none_rendering rendering;
+    if (VN_DEBUG(LOAD_NONE)) {
+-      rendering = *pRenderingInfo;
+-      const VkResult result = vn_load_none_prepare(cmd, pRenderingInfo, &rendering, colors);
++      const VkResult result = vn_load_none_prepare(cmd, pRenderingInfo, &rendering);
+       if (result != VK_SUCCESS) {
+          vk_command_buffer_set_error(&cmd->base.vk, result);
+          return;
+       }
+-      pRenderingInfo = &rendering;
++      pRenderingInfo = &rendering.info;
+    }
+    if (VN_DEBUG(BLEND_PIPELINE))
+       pRenderingInfo = vn_blend_begin_rendering(cmd, pRenderingInfo);

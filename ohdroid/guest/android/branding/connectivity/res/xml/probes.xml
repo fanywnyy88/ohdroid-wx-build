@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<overlay>
+    <item target="string/config_captive_portal_http_url" value="@string/probe_http_url" />
+    <item target="string/config_captive_portal_https_url" value="@string/probe_https_url" />
+    <item target="array/config_captive_portal_http_urls" value="@array/probe_http_urls" />
+    <item target="array/config_captive_portal_https_urls" value="@array/probe_https_urls" />
+    <item target="array/config_captive_portal_fallback_urls" value="@array/probe_http_urls" />
+</overlay>

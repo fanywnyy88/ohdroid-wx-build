@@ -1,0 +1,18 @@
+--- a/src/bcn_layer.cpp
++++ b/src/bcn_layer.cpp
+@@ -1170,6 +1170,15 @@
+ 	GETPROCADDR(GetPhysicalDeviceFormatProperties2);
+ 	GETPROCADDR(GetPhysicalDeviceImageFormatProperties);
+ 	GETPROCADDR(GetPhysicalDeviceImageFormatProperties2);
+ 	GETPROCADDR(GetPhysicalDeviceFeatures2);
++	// The loader can dispatch a promoted Vulkan 1.1 query by its KHR name.
++	// Both names must report the same BC capabilities and image limits.
++	if (!strcmp(pName, "vkGetPhysicalDeviceFeatures2KHR"))
++		return (PFN_vkVoidFunction)&BCnLayer_GetPhysicalDeviceFeatures2;
++	if (!strcmp(pName, "vkGetPhysicalDeviceFormatProperties2KHR"))
++		return (PFN_vkVoidFunction)&BCnLayer_GetPhysicalDeviceFormatProperties2;
++	if (!strcmp(pName, "vkGetPhysicalDeviceImageFormatProperties2KHR"))
++		return (PFN_vkVoidFunction)&BCnLayer_GetPhysicalDeviceImageFormatProperties2;
++
+ 	GETPROCADDR(DestroyInstance);
+ 	GETPROCADDR(CreateDevice);

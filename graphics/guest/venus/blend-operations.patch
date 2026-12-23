@@ -1,0 +1,33 @@
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -2055,16 +2055,16 @@
+        info->stageCount != 2 || info->flags || !vn_blend_supports_dynamic_state(info->pDynamicState) ||
+        !info->pMultisampleState || info->pMultisampleState->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT ||
+        info->pMultisampleState->alphaToCoverageEnable || info->pMultisampleState->alphaToOneEnable ||
+-       blend->logicOpEnable || blend->attachmentCount != 1 ||
+-       blend->pAttachments[0].colorBlendOp != VK_BLEND_OP_ADD ||
+-       blend->pAttachments[0].alphaBlendOp != VK_BLEND_OP_ADD) {
++       blend->logicOpEnable || blend->attachmentCount != 1) {
+       vn_log(dev->instance, "dual-source pipeline unsupported format=%u attachments=%u flags=0x%x",
+              formats && formats->colorAttachmentCount ? formats->pColorAttachmentFormats[0] : 0,
+              formats ? formats->colorAttachmentCount : 0, info->flags);
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const VkColorComponentFlags mask = blend->pAttachments[0].colorWriteMask;
+-   if (!dev->blend_tile && mask && mask != rgba && !dev->base.vk.enabled_features.independentBlend)
++   const VkPipelineColorBlendAttachmentState *state = &blend->pAttachments[0];
++   if (!dev->blend_tile && !dev->base.vk.enabled_features.independentBlend &&
++       ((mask && mask != rgba) || state->colorBlendOp != state->alphaBlendOp))
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    VkPipelineShaderStageCreateInfo stages[] = { info->pStages[0], info->pStages[1] };
+@@ -2118,7 +2118,7 @@
+          .blendEnable = VK_TRUE,
+          .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+          .dstColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+-         .colorBlendOp = VK_BLEND_OP_ADD,
++         .colorBlendOp = c == 3 ? state->alphaBlendOp : state->colorBlendOp,
+          .colorWriteMask = (mask & (1u << c)) ? VK_COLOR_COMPONENT_R_BIT : 0,
+       };
+       color_formats[c] = formats->pColorAttachmentFormats[0];

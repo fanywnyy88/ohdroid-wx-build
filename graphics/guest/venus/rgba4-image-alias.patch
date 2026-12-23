@@ -1,0 +1,177 @@
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -2432,6 +2432,13 @@
+                       uint32_t rangeCount,
+                       const VkImageSubresourceRange *pRanges)
+ {
++   VkClearColorValue backing;
++   if (vn_image_from_handle(image)->rgba4_alias) {
++      backing = (VkClearColorValue){ .float32 = {
++         pColor->float32[1], pColor->float32[0], pColor->float32[3], pColor->float32[2],
++      } };
++      pColor = &backing;
++   }
+    VN_CMD_ENQUEUE(vkCmdClearColorImage, commandBuffer, image, imageLayout,
+                   pColor, rangeCount, pRanges);
+ }
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -11,6 +11,7 @@
+ #include "vn_image.h"
+
+ #include "vn_bcn.h"
++#include "vn_rgba4.h"
+ #include "vn_blend_render.h"
+
+ #include "venus-protocol/vn_protocol_driver_image.h"
+@@ -519,6 +520,9 @@
+    vn_object_set_id(img, vn_get_next_obj_id(), VK_OBJECT_TYPE_IMAGE);
+
+    VkImageCreateInfo host_info = *create_info;
++   img->rgba4_alias = vn_rgba4_emulates(dev->physical_device, create_info->format);
++   if (img->rgba4_alias)
++      host_info.format = VN_RGBA4_BACKING;
+    if (bcn) {
+       host_info.format = vn_bcn_host_format(create_info->format);
+       host_info.pNext = create_info->pNext ? &host_list.info : NULL;
+@@ -654,6 +658,11 @@
+       dev->physical_device->external_memory.renderer_handle_type;
+    struct vn_image *img;
+    VkResult result;
++   if (vn_rgba4_emulates(dev->physical_device, pCreateInfo->format) &&
++       (pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT ||
++        !vn_rgba4_supports_image(pCreateInfo->tiling, pCreateInfo->flags,
++                                 pCreateInfo->usage, pCreateInfo->pNext)))
++      return vn_error(dev->instance, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+    const struct wsi_image_create_info *wsi_info = NULL;
+    const VkNativeBufferANDROID *anb_info = NULL;
+@@ -940,7 +949,12 @@
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+
+    VkImageViewCreateInfo local_info;
+-   if (img->bcn || pCreateInfo->format == VK_FORMAT_UNDEFINED) {
++   if (img->rgba4_alias) {
++      local_info = *pCreateInfo;
++      local_info.format = VN_RGBA4_BACKING;
++      local_info.components = vn_rgba4_swizzle(pCreateInfo->components);
++      pCreateInfo = &local_info;
++   } else if (img->bcn || pCreateInfo->format == VK_FORMAT_UNDEFINED) {
+       local_info = *pCreateInfo;
+       const VkFormat view_format = pCreateInfo->format == VK_FORMAT_UNDEFINED ?
+          img->base.vk.format : pCreateInfo->format;
+@@ -1131,7 +1145,11 @@
+    VkImageCreateInfo host_create = *pInfo->pCreateInfo;
+    VkDeviceImageMemoryRequirements host_info = *pInfo;
+    struct vn_bcn_format_list host_list;
+-   if (vn_bcn_emulates_format(dev->physical_device, host_create.format)) {
++   if (vn_rgba4_emulates(dev->physical_device, host_create.format)) {
++      host_create.format = VN_RGBA4_BACKING;
++      host_info.pCreateInfo = &host_create;
++      pInfo = &host_info;
++   } else if (vn_bcn_emulates_format(dev->physical_device, host_create.format)) {
+       if (!vn_bcn_translate_format_list(host_create.format, host_create.pNext, &host_list)) {
+          pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){ 0 };
+          return;
+diff --git a/src/virtio/vulkan/vn_image.h b/src/virtio/vulkan/vn_image.h
+--- a/src/virtio/vulkan/vn_image.h
++++ b/src/virtio/vulkan/vn_image.h
+@@ -54,6 +54,7 @@
+ struct vn_image {
+    struct vn_image_base base;
+    struct vn_bcn_image *bcn;
++   bool rgba4_alias;
+    bool blend_storage;
+
+    struct vn_image_memory_requirements requirements[4];
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -11,6 +11,7 @@
+ #include "vn_physical_device.h"
+
+ #include "vn_bcn.h"
++#include "vn_rgba4.h"
+
+ #include <stdio.h>
+
+@@ -1749,6 +1750,16 @@
+
+    vn_image_format_cache_init(physical_dev);
+
++   if (VN_DEBUG(D3D9_TRIAL) && !physical_dev->base.vk.supported_features.hostImageCopy) {
++      const VkPhysicalDevice handle = vn_physical_device_to_handle(physical_dev);
++      VkFormatProperties2 native = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2 };
++      VkFormatProperties2 backing = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2 };
++      vn_GetPhysicalDeviceFormatProperties2(handle, VN_RGBA4_FORMAT, &native);
++      vn_GetPhysicalDeviceFormatProperties2(handle, VN_RGBA4_BACKING, &backing);
++      physical_dev->rgba4_alias = !native.formatProperties.optimalTilingFeatures &&
++         (backing.formatProperties.optimalTilingFeatures & VN_RGBA4_FEATURES) == VN_RGBA4_FEATURES;
++   }
++
+    return VK_SUCCESS;
+
+ fail:
+@@ -2280,6 +2291,21 @@
+    VkFormatProperties3 *props3 = NULL;
+    VkBool32 *srpq = NULL;
+
++   if (vn_rgba4_emulates(physical_dev, format)) {
++      *props = (VkFormatProperties){ .optimalTilingFeatures = VN_RGBA4_FEATURES };
++      props3 = vk_find_struct(pFormatProperties->pNext, FORMAT_PROPERTIES_3);
++      if (props3) {
++         props3->optimalTilingFeatures = VN_RGBA4_FEATURES;
++         props3->linearTilingFeatures = 0;
++         props3->bufferFeatures = 0;
++      }
++      VkSubpassResolvePerformanceQueryEXT *resolve =
++         vk_find_struct(pFormatProperties->pNext, SUBPASS_RESOLVE_PERFORMANCE_QUERY_EXT);
++      if (resolve)
++         resolve->optimal = VK_FALSE;
++      return;
++   }
++
+    if (vn_bcn_emulates_format(physical_dev, format)) {
+       VkFormatProperties2 host_props = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2 };
+       vn_GetPhysicalDeviceFormatProperties2(physicalDevice, vn_bcn_host_format(format), &host_props);
+@@ -2833,6 +2859,18 @@
+ {
+    struct vn_physical_device *physical_dev =
+       vn_physical_device_from_handle(physicalDevice);
++   if (vn_rgba4_emulates(physical_dev, pImageFormatInfo->format)) {
++      if (!vn_rgba4_supports_image(pImageFormatInfo->tiling, pImageFormatInfo->flags,
++                                  pImageFormatInfo->usage, pImageFormatInfo->pNext))
++         return VK_ERROR_FORMAT_NOT_SUPPORTED;
++      VkPhysicalDeviceImageFormatInfo2 info = *pImageFormatInfo;
++      info.format = VN_RGBA4_BACKING;
++      VkResult result = vn_GetPhysicalDeviceImageFormatProperties2(
++         physicalDevice, &info, pImageFormatProperties);
++      if (result == VK_SUCCESS)
++         pImageFormatProperties->imageFormatProperties.sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
++      return result;
++   }
+    if (vn_bcn_emulates_format(physical_dev, pImageFormatInfo->format)) {
+       struct vn_bcn_format_list host_list;
+       if (!vn_bcn_supports_image(pImageFormatInfo->type, pImageFormatInfo->tiling,
+@@ -2967,7 +3005,7 @@
+     * arguments, pPropertyCount will be set to zero upon return, and no data
+     * will be written to pProperties.
+     */
+-   if (physical_dev->sparse_binding_disabled) {
++   if (physical_dev->sparse_binding_disabled || vn_rgba4_emulates(physical_dev, pFormatInfo->format)) {
+       *pPropertyCount = 0;
+       return;
+    }
+diff --git a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/vn_physical_device.h
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -72,6 +72,7 @@
+     * version we can use internally.
+     */
+    uint32_t renderer_version;
++   bool rgba4_alias;
+    bool renderer_texture_compression_bc;
+    bool renderer_multi_viewport;
+    bool renderer_dual_src_blend;

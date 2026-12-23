@@ -1,0 +1,87 @@
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -161,6 +161,8 @@
+    VkCommandBuffer counted_snapshot;
+    VkBuffer counted_source;
+    struct vn_indirect_draw_layout counted_layout;
++   uint32_t counted_max_draws;
++   VkQueryPool ordinary_statistics;
+    VkQueryPipelineStatisticFlags statistics;
+    bool tessellation;
+ #endif
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -3660,6 +3660,73 @@
+       return;
+    VN_CMD_DRAW(vkCmdDrawIndexedIndirect, commandBuffer, buffer, offset,
+                   drawCount, stride);
++}
++
++static VkResult
++vn_ordered_record_ordinary_batch(const struct vn_command_buffer *app, struct vn_ordered_cut *cut,
++                                 bool indexed)
++{
++   const VkCommandBuffer handle = cut->batch;
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   struct vn_command_buffer_builder *builder = &cmd->builder;
++   const struct vn_command_buffer_builder *source = &app->builder;
++   const VkQueryPoolCreateInfo query = {
++      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++      .queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS,
++      .queryCount = 1,
++      .pipelineStatistics = cut->statistics,
++   };
++   VkResult result = vn_CreateQueryPool(vn_device_to_handle(dev), &query, &app->base.vk.pool->alloc,
++                                         &cut->ordinary_statistics);
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* Restore the CPU-side tracking alongside the renderer-state packets
++    * already copied by vn_ordered_record_begin_private. Private ownership
++    * and counters start empty.
++    */
++   cmd->vertex_replay.index = app->vertex_replay.index;
++   memcpy(cmd->vertex_replay.bindings, app->vertex_replay.bindings, sizeof(cmd->vertex_replay.bindings));
++   cmd->xfb.pipeline = app->xfb.pipeline;
++   cmd->xfb.vertex = app->xfb.vertex;
++   memcpy(cmd->xfb.targets, app->xfb.targets, sizeof(cmd->xfb.targets));
++   cmd->xfb.can_restart_rendering = vn_xfb_prepare_rendering(&cmd->xfb, &app->xfb.rendering);
++   if (!cmd->xfb.can_restart_rendering)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   builder->assembly_pipeline = source->assembly_pipeline;
++   builder->dynamic_topology = source->dynamic_topology;
++   builder->dynamic_restart = source->dynamic_restart;
++   builder->dynamic_rasterizer_discard = source->dynamic_rasterizer_discard;
++   builder->dynamic_depth_clamp = source->dynamic_depth_clamp;
++   builder->dynamic_depth_clip = source->dynamic_depth_clip;
++   builder->dynamic_depth_negative_one_to_one = source->dynamic_depth_negative_one_to_one;
++   builder->render_area = source->render_area;
++
++   vn_CmdResetQueryPool(handle, cut->ordinary_statistics, 0, 1);
++   vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
++   vn_ordered_record_resume(handle, &cmd->xfb);
++   builder->in_render_pass = true;
++   vn_CmdBeginQuery(handle, cut->ordinary_statistics, 0, 0);
++
++   const struct vn_xfb_indirect_draw draw = {
++      .buffer = cut->indirect->buf_handle,
++      .offset = offsetof(struct vn_tess_indirect, original),
++      .count = 1,
++      .indexed = indexed,
++   };
++   if (!vn_cmd_prepare_indirect_statistics(handle, &draw) ||
++       !vn_cmd_replay_vertex_indirect(handle, draw.buffer, draw.offset, 1, 0, indexed) ||
++       builder->statistics_unavailable) {
++      result = vk_command_buffer_get_record_result(&cmd->base.vk);
++      return result == VK_SUCCESS ? VK_ERROR_FEATURE_NOT_PRESENT : result;
++   }
++
++   vn_CmdEndQuery(handle, cut->ordinary_statistics, 0);
++   vn_CmdEndRendering(handle);
++   return vn_EndCommandBuffer(handle);
+ }
+
+ static bool

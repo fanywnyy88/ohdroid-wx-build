@@ -1,0 +1,308 @@
+diff --git a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -319,8 +319,11 @@
+    const VkBufferUsageFlags2CreateInfo *usage2 =
+       vk_find_struct_const(create_info->pNext, BUFFER_USAGE_FLAGS_2_CREATE_INFO);
+    const VkBufferUsageFlags2 usage = usage2 ? usage2->usage : create_info->usage;
+-   buf->xfb_storage = (usage & VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT) &&
+-      !(create_info->flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT));
++   const bool simple = !(create_info->flags &
++      (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT));
++   buf->xfb_storage = simple && (usage & VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT);
++   if (simple && (usage & VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT))
++      buf->xfb_counter_usage = usage & (VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT);
+    result = vn_buffer_init(dev, create_info, buf);
+    if (result != VK_SUCCESS) {
+       vn_object_base_fini(&buf->base);
+@@ -380,21 +383,29 @@
+    return &local_info->create;
+ }
+
+-/* Apply the same usage before both creation and the prospective requirements
+- * query. For usage2 the client must explicitly request storage in this mode.
++/* Apply the same usage before creation and the prospective requirements
++ * query. With usage2, use the internal usages only if the client requested them.
+  */
+ static const VkBufferCreateInfo *
+-vn_buffer_xfb_storage(struct vn_device *dev, const VkBufferCreateInfo *info,
+-                      VkBufferCreateInfo *local)
+-{
+-   if (!dev->xfb || !(info->usage & VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT) ||
++vn_buffer_xfb_usage(struct vn_device *dev, const VkBufferCreateInfo *info,
++                    VkBufferCreateInfo *local)
++{
++   if (!dev->xfb ||
+        (info->flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT)) ||
+        vk_find_struct_const(info->pNext, BUFFER_USAGE_FLAGS_2_CREATE_INFO) ||
+        vk_find_struct_const(info->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO))
+       return info;
+
++   VkBufferUsageFlags usage = info->usage;
++   if (usage & VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT)
++      usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
++   if (usage & VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT)
++      usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++   if (usage == info->usage)
++      return info;
++
+    *local = *info;
+-   local->usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
++   local->usage = usage;
+    return local;
+ }
+
+@@ -421,7 +432,7 @@
+    }
+
+    VkBufferCreateInfo xfb_info;
+-   pCreateInfo = vn_buffer_xfb_storage(dev, pCreateInfo, &xfb_info);
++   pCreateInfo = vn_buffer_xfb_usage(dev, pCreateInfo, &xfb_info);
+    struct vn_buffer *buf;
+    VkResult result = vn_buffer_create(dev, pCreateInfo, alloc, &buf);
+    if (result != VK_SUCCESS)
+@@ -559,7 +570,7 @@
+    struct vn_buffer_memory_requirements reqs = { 0 };
+    VkBufferCreateInfo xfb_info;
+    VkDeviceBufferMemoryRequirements local = *pInfo;
+-   local.pCreateInfo = vn_buffer_xfb_storage(dev, pInfo->pCreateInfo, &xfb_info);
++   local.pCreateInfo = vn_buffer_xfb_usage(dev, pInfo->pCreateInfo, &xfb_info);
+    pInfo = &local;
+
+    /* If cacheable and mem requirements found in cache, skip host call */
+diff --git a/src/virtio/vulkan/vn_buffer.h b/src/virtio/vulkan/vn_buffer.h
+--- a/src/virtio/vulkan/vn_buffer.h
++++ b/src/virtio/vulkan/vn_buffer.h
+@@ -46,6 +46,7 @@
+    struct vn_buffer_memory_requirements requirements;
+    VkDeviceSize size;
+    bool xfb_storage;
++   VkBufferUsageFlags xfb_counter_usage;
+
+    struct {
+       /* buffer is prime blit dst */
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1359,6 +1359,9 @@
+                   bindingCount, pBuffers, pOffsets);
+ }
+
++static void
++vn_cmd_xfb_finish_draw(VkCommandBuffer handle, struct vn_command_buffer *cmd);
++
+ static bool
+ vn_cmd_xfb_begin_draw(VkCommandBuffer handle, uint32_t count, uint32_t instances)
+ {
+@@ -1389,9 +1392,12 @@
+            uint32_t firstVertex,
+            uint32_t firstInstance)
+ {
+-   if (unlikely(vn_command_buffer_from_handle(commandBuffer)->xfb.active)) {
+-      if (vn_cmd_xfb_begin_draw(commandBuffer, vertexCount, instanceCount))
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   if (unlikely(cmd->xfb.active)) {
++      if (vn_cmd_xfb_begin_draw(commandBuffer, vertexCount, instanceCount)) {
+          VN_CMD_ENQUEUE(vkCmdDraw, commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
++         vn_cmd_xfb_finish_draw(commandBuffer, cmd);
++      }
+       return;
+    }
+    VN_CMD_DRAW(vkCmdDraw, commandBuffer, vertexCount, instanceCount,
+@@ -1438,10 +1444,13 @@
+                   int32_t vertexOffset,
+                   uint32_t firstInstance)
+ {
+-   if (unlikely(vn_command_buffer_from_handle(commandBuffer)->xfb.active)) {
+-      if (vn_cmd_xfb_begin_draw(commandBuffer, indexCount, instanceCount))
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   if (unlikely(cmd->xfb.active)) {
++      if (vn_cmd_xfb_begin_draw(commandBuffer, indexCount, instanceCount)) {
+          VN_CMD_ENQUEUE(vkCmdDrawIndexed, commandBuffer, indexCount, instanceCount,
+                         firstIndex, vertexOffset, firstInstance);
++         vn_cmd_xfb_finish_draw(commandBuffer, cmd);
++      }
+       return;
+    }
+    VN_CMD_DRAW(vkCmdDrawIndexed, commandBuffer, indexCount, instanceCount,
+@@ -2266,6 +2275,52 @@
+                   firstBinding, bindingCount, pBuffers, pOffsets, pSizes);
+ }
+
++static void
++vn_cmd_xfb_before_transfer(VkCommandBuffer handle)
++{
++   const VkMemoryBarrier barrier = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++      .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++      .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
++   };
++   VN_CMD_ENQUEUE(vkCmdPipelineBarrier, handle, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
++}
++
++static bool
++vn_cmd_xfb_check_counters(uint32_t first, uint32_t count, const VkBuffer *buffers,
++                          const VkDeviceSize *offsets, VkBufferUsageFlagBits usage)
++{
++   if (first >= VN_XFB_STREAM_BUFFER_COUNT || count > VN_XFB_STREAM_BUFFER_COUNT - first)
++      return false;
++   for (uint32_t i = 0; buffers && i < count; ++i) {
++      if (!vn_xfb_counter_supported(buffers[i], offsets ? offsets[i] : 0, usage))
++         return false;
++   }
++   return true;
++}
++
++static void
++vn_cmd_xfb_read_counters(VkCommandBuffer handle, const struct vn_xfb_capture *capture,
++                         uint32_t first, uint32_t count, const VkBuffer *buffers,
++                         const VkDeviceSize *offsets)
++{
++   VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
++   vn_cmd_xfb_before_transfer(handle);
++   for (uint32_t slot = 0; slot < VN_XFB_STREAM_BUFFER_COUNT; ++slot) {
++      const VkDeviceSize dst = slot * sizeof(uint32_t);
++      if (buffers && slot >= first && slot - first < count && buffers[slot - first]) {
++         const uint32_t i = slot - first;
++         const VkBufferCopy copy = { .srcOffset = offsets ? offsets[i] : 0,
++            .dstOffset = dst, .size = sizeof(uint32_t) };
++         VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, buffers[i], capture->positions, 1, &copy);
++      } else {
++         VN_CMD_ENQUEUE(vkCmdFillBuffer, handle, capture->positions, dst, sizeof(uint32_t), 0);
++      }
++   }
++   VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
+                                 uint32_t firstCounterBuffer,
+@@ -2282,9 +2337,19 @@
+       if (!cmd->xfb.in_empty_rendering || cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+           cmd->builder.is_simultaneous || !(flags & VK_QUEUE_COMPUTE_BIT) ||
+           (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) ||
+-          cmd->blend.active_queries || cmd->xfb.conditional ||
+-          !cmd->xfb.targets[0].buffer || (counterBufferCount && pCounterBuffers))
++          cmd->blend.active_queries || cmd->xfb.conditional || !cmd->xfb.targets[0].buffer ||
++          !vn_cmd_xfb_check_counters(firstCounterBuffer, counterBufferCount, pCounterBuffers,
++                                     pCounterBufferOffsets, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+          vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++         return;
++      }
++      VkResult result = vn_xfb_prepare_positions(cmd);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd->base.vk, result);
++         return;
++      }
++      vn_cmd_xfb_read_counters(commandBuffer, &cmd->xfb, firstCounterBuffer, counterBufferCount,
++                               pCounterBuffers, pCounterBufferOffsets);
+       return;
+    }
+    if (VN_DEBUG(BLEND_PIPELINE))
+@@ -2304,9 +2369,15 @@
+    struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+    const struct vn_xfb_device *xfb = dev->xfb;
+    const uint32_t groups = job->control.group_count;
+-   const size_t control_size = offsetof(struct vn_xfb_scatter_control, fields) +
+-                                  job->control.field_count * sizeof(job->control.fields[0]);
+-   VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, job->buffers[3], 0, control_size, &job->control);
++   const size_t control_begin = offsetof(struct vn_xfb_scatter_control, record_words);
++   const size_t control_end = offsetof(struct vn_xfb_scatter_control, fields) +
++                              job->control.field_count * sizeof(job->control.fields[0]);
++   const VkBufferCopy read = { .dstOffset = offsetof(struct vn_xfb_scatter_control, start_bytes),
++      .size = sizeof(job->control.start_bytes) };
++   vn_cmd_xfb_before_transfer(handle);
++   VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, cmd->xfb.positions, job->buffers[3], 1, &read);
++   VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, job->buffers[3], control_begin,
++                  control_end - control_begin, &job->control.record_words);
+    VkMemoryBarrier barrier = {
+       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+       .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+@@ -2330,24 +2401,19 @@
+    VN_CMD_ENQUEUE(vkCmdPipelineBarrier, handle, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                   0, 1, &barrier, 0, NULL, 0, NULL);
++   const VkBufferCopy write = { .srcOffset = offsetof(struct vn_xfb_scatter_control, next_bytes),
++      .size = sizeof(job->control.next_bytes) };
++   VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, job->buffers[3], cmd->xfb.positions, 1, &write);
+    cmd->bcn.dirty = true;
+ }
+
+ static void
+-vn_cmd_xfb_end(VkCommandBuffer handle, struct vn_command_buffer *cmd,
+-               uint32_t counter_count, const VkBuffer *counters)
++vn_cmd_xfb_finish_draw(VkCommandBuffer handle, struct vn_command_buffer *cmd)
+ {
+    struct vn_xfb_capture *capture = &cmd->xfb;
+-   capture->active = false;
+    const struct vn_xfb_job *job = capture->active_job;
+    capture->active_job = NULL;
+-   if (capture->conditional || (counter_count && counters)) {
+-      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+-      return;
+-   }
+-   if (!job || vk_command_buffer_get_record_result(&cmd->base.vk) != VK_SUCCESS)
+-      return;
+-
++   assert(job);
+    const VkDeviceSize zero = 0;
+    VN_CMD_ENQUEUE(vkCmdEndTransformFeedbackEXT, handle, 0, 1, &job->buffers[1], &zero);
+    const struct vn_xfb_target *original = &capture->targets[0];
+@@ -2362,6 +2428,37 @@
+    VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
+ }
+
++static void
++vn_cmd_xfb_write_counters(VkCommandBuffer handle, const struct vn_xfb_capture *capture,
++                          uint32_t first, uint32_t count, const VkBuffer *buffers,
++                          const VkDeviceSize *offsets)
++{
++   bool needs_copy = false;
++   for (uint32_t i = 0; buffers && i < count; ++i)
++      needs_copy |= buffers[i] != VK_NULL_HANDLE;
++   if (!needs_copy)
++      return;
++
++   VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
++   vn_cmd_xfb_before_transfer(handle);
++   for (uint32_t i = 0; i < count; ++i) {
++      if (!buffers[i])
++         continue;
++      const VkBufferCopy copy = { .srcOffset = (first + i) * sizeof(uint32_t),
++         .dstOffset = offsets ? offsets[i] : 0, .size = sizeof(uint32_t) };
++      VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, capture->positions, buffers[i], 1, &copy);
++   }
++   const VkMemoryBarrier barrier = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++      .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT,
++   };
++   VN_CMD_ENQUEUE(vkCmdPipelineBarrier, handle, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
++                  0, 1, &barrier, 0, NULL, 0, NULL);
++   VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
+                               uint32_t firstCounterBuffer,
+@@ -2371,7 +2468,17 @@
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    if (cmd->xfb.active) {
+-      vn_cmd_xfb_end(commandBuffer, cmd, counterBufferCount, pCounterBuffers);
++      cmd->xfb.active = false;
++      if (vk_command_buffer_get_record_result(&cmd->base.vk) != VK_SUCCESS)
++         return;
++      if (cmd->xfb.conditional ||
++          !vn_cmd_xfb_check_counters(firstCounterBuffer, counterBufferCount, pCounterBuffers,
++                                     pCounterBufferOffsets, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
++         vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++         return;
++      }
++      vn_cmd_xfb_write_counters(commandBuffer, &cmd->xfb, firstCounterBuffer, counterBufferCount,
++                                pCounterBuffers, pCounterBufferOffsets);
+       return;
+    }
+    if (VN_DEBUG(BLEND_PIPELINE))

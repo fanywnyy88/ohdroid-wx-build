@@ -1,0 +1,507 @@
+diff --git a/src/virtio/venus-protocol/vn_protocol_driver_device.h b/src/virtio/venus-protocol/vn_protocol_driver_device.h
+index 2c9fe10..ae10397 100644
+--- a/src/virtio/venus-protocol/vn_protocol_driver_device.h
++++ b/src/virtio/venus-protocol/vn_protocol_driver_device.h
+@@ -4690,6 +4690,147 @@ vn_encode_VkPhysicalDeviceShaderAtomicInt64Features_partial(struct vn_cs_encoder
+     vn_encode_VkPhysicalDeviceShaderAtomicInt64Features_self_partial(enc, val);
+ }
+
++/* struct VkPhysicalDeviceShaderTileImageFeaturesEXT chain */
++
++static inline size_t
++vn_sizeof_VkPhysicalDeviceShaderTileImageFeaturesEXT_pnext(const void *val)
++{
++    /* no known/supported struct */
++    return vn_sizeof_simple_pointer(NULL);
++}
++
++static inline size_t
++vn_sizeof_VkPhysicalDeviceShaderTileImageFeaturesEXT_self(const VkPhysicalDeviceShaderTileImageFeaturesEXT *val)
++{
++    size_t size = 0;
++    /* skip val->{sType,pNext} */
++    size += vn_sizeof_VkBool32(&val->shaderTileImageColorReadAccess);
++    size += vn_sizeof_VkBool32(&val->shaderTileImageDepthReadAccess);
++    size += vn_sizeof_VkBool32(&val->shaderTileImageStencilReadAccess);
++    return size;
++}
++
++static inline size_t
++vn_sizeof_VkPhysicalDeviceShaderTileImageFeaturesEXT(const VkPhysicalDeviceShaderTileImageFeaturesEXT *val)
++{
++    size_t size = 0;
++
++    size += vn_sizeof_VkStructureType(&val->sType);
++    size += vn_sizeof_VkPhysicalDeviceShaderTileImageFeaturesEXT_pnext(val->pNext);
++    size += vn_sizeof_VkPhysicalDeviceShaderTileImageFeaturesEXT_self(val);
++
++    return size;
++}
++
++static inline void
++vn_encode_VkPhysicalDeviceShaderTileImageFeaturesEXT_pnext(struct vn_cs_encoder *enc, const void *val)
++{
++    /* no known/supported struct */
++    vn_encode_simple_pointer(enc, NULL);
++}
++
++static inline void
++vn_encode_VkPhysicalDeviceShaderTileImageFeaturesEXT_self(struct vn_cs_encoder *enc, const VkPhysicalDeviceShaderTileImageFeaturesEXT *val)
++{
++    /* skip val->{sType,pNext} */
++    vn_encode_VkBool32(enc, &val->shaderTileImageColorReadAccess);
++    vn_encode_VkBool32(enc, &val->shaderTileImageDepthReadAccess);
++    vn_encode_VkBool32(enc, &val->shaderTileImageStencilReadAccess);
++}
++
++static inline void
++vn_encode_VkPhysicalDeviceShaderTileImageFeaturesEXT(struct vn_cs_encoder *enc, const VkPhysicalDeviceShaderTileImageFeaturesEXT *val)
++{
++    assert(val->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT);
++    vn_encode_VkStructureType(enc, &(VkStructureType){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT });
++    vn_encode_VkPhysicalDeviceShaderTileImageFeaturesEXT_pnext(enc, val->pNext);
++    vn_encode_VkPhysicalDeviceShaderTileImageFeaturesEXT_self(enc, val);
++}
++
++static inline void
++vn_decode_VkPhysicalDeviceShaderTileImageFeaturesEXT_pnext(struct vn_cs_decoder *dec, const void *val)
++{
++    /* no known/supported struct */
++    if (vn_decode_simple_pointer(dec))
++        assert(false);
++}
++
++static inline void
++vn_decode_VkPhysicalDeviceShaderTileImageFeaturesEXT_self(struct vn_cs_decoder *dec, VkPhysicalDeviceShaderTileImageFeaturesEXT *val)
++{
++    /* skip val->{sType,pNext} */
++    vn_decode_VkBool32(dec, &val->shaderTileImageColorReadAccess);
++    vn_decode_VkBool32(dec, &val->shaderTileImageDepthReadAccess);
++    vn_decode_VkBool32(dec, &val->shaderTileImageStencilReadAccess);
++}
++
++static inline void
++vn_decode_VkPhysicalDeviceShaderTileImageFeaturesEXT(struct vn_cs_decoder *dec, VkPhysicalDeviceShaderTileImageFeaturesEXT *val)
++{
++    VkStructureType stype;
++    vn_decode_VkStructureType(dec, &stype);
++    assert(stype == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT);
++
++    assert(val->sType == stype);
++    vn_decode_VkPhysicalDeviceShaderTileImageFeaturesEXT_pnext(dec, val->pNext);
++    vn_decode_VkPhysicalDeviceShaderTileImageFeaturesEXT_self(dec, val);
++}
++
++static inline size_t
++vn_sizeof_VkPhysicalDeviceShaderTileImageFeaturesEXT_pnext_partial(const void *val)
++{
++    /* no known/supported struct */
++    return vn_sizeof_simple_pointer(NULL);
++}
++
++static inline size_t
++vn_sizeof_VkPhysicalDeviceShaderTileImageFeaturesEXT_self_partial(const VkPhysicalDeviceShaderTileImageFeaturesEXT *val)
++{
++    size_t size = 0;
++    /* skip val->{sType,pNext} */
++    /* skip val->shaderTileImageColorReadAccess */
++    /* skip val->shaderTileImageDepthReadAccess */
++    /* skip val->shaderTileImageStencilReadAccess */
++    return size;
++}
++
++static inline size_t
++vn_sizeof_VkPhysicalDeviceShaderTileImageFeaturesEXT_partial(const VkPhysicalDeviceShaderTileImageFeaturesEXT *val)
++{
++    size_t size = 0;
++
++    size += vn_sizeof_VkStructureType(&val->sType);
++    size += vn_sizeof_VkPhysicalDeviceShaderTileImageFeaturesEXT_pnext_partial(val->pNext);
++    size += vn_sizeof_VkPhysicalDeviceShaderTileImageFeaturesEXT_self_partial(val);
++
++    return size;
++}
++
++static inline void
++vn_encode_VkPhysicalDeviceShaderTileImageFeaturesEXT_pnext_partial(struct vn_cs_encoder *enc, const void *val)
++{
++    /* no known/supported struct */
++    vn_encode_simple_pointer(enc, NULL);
++}
++
++static inline void
++vn_encode_VkPhysicalDeviceShaderTileImageFeaturesEXT_self_partial(struct vn_cs_encoder *enc, const VkPhysicalDeviceShaderTileImageFeaturesEXT *val)
++{
++    /* skip val->{sType,pNext} */
++    /* skip val->shaderTileImageColorReadAccess */
++    /* skip val->shaderTileImageDepthReadAccess */
++    /* skip val->shaderTileImageStencilReadAccess */
++}
++
++static inline void
++vn_encode_VkPhysicalDeviceShaderTileImageFeaturesEXT_partial(struct vn_cs_encoder *enc, const VkPhysicalDeviceShaderTileImageFeaturesEXT *val)
++{
++    assert(val->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT);
++    vn_encode_VkStructureType(enc, &(VkStructureType){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT });
++    vn_encode_VkPhysicalDeviceShaderTileImageFeaturesEXT_pnext_partial(enc, val->pNext);
++    vn_encode_VkPhysicalDeviceShaderTileImageFeaturesEXT_self_partial(enc, val);
++}
++
+ /* struct VkPhysicalDeviceShaderAtomicFloatFeaturesEXT chain */
+
+ static inline size_t
+@@ -17795,6 +17936,14 @@ vn_sizeof_VkPhysicalDeviceFeatures2_pnext(const void *val)
+             size += vn_sizeof_VkPhysicalDeviceFeatures2_pnext(((const VkPhysicalDeviceShaderAtomicInt64Features *)pnext)->pNext);
+             size += vn_sizeof_VkPhysicalDeviceShaderAtomicInt64Features_self((const VkPhysicalDeviceShaderAtomicInt64Features *)pnext);
+             return size;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT:
++            if (!vn_cs_renderer_protocol_has_extension(396 /* VK_EXT_shader_tile_image */))
++                break;
++            size += vn_sizeof_simple_pointer(pnext);
++            size += vn_sizeof_VkStructureType(&pnext->sType);
++            size += vn_sizeof_VkPhysicalDeviceFeatures2_pnext(((const VkPhysicalDeviceShaderTileImageFeaturesEXT *)pnext)->pNext);
++            size += vn_sizeof_VkPhysicalDeviceShaderTileImageFeaturesEXT_self((const VkPhysicalDeviceShaderTileImageFeaturesEXT *)pnext);
++            return size;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT:
+             if (!vn_cs_renderer_protocol_has_extension(261 /* VK_EXT_shader_atomic_float */))
+                 break;
+@@ -18711,6 +18860,14 @@ vn_encode_VkPhysicalDeviceFeatures2_pnext(struct vn_cs_encoder *enc, const void
+             vn_encode_VkPhysicalDeviceFeatures2_pnext(enc, ((const VkPhysicalDeviceShaderAtomicInt64Features *)pnext)->pNext);
+             vn_encode_VkPhysicalDeviceShaderAtomicInt64Features_self(enc, (const VkPhysicalDeviceShaderAtomicInt64Features *)pnext);
+             return;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT:
++            if (!vn_cs_renderer_protocol_has_extension(396 /* VK_EXT_shader_tile_image */))
++                break;
++            vn_encode_simple_pointer(enc, pnext);
++            vn_encode_VkStructureType(enc, &pnext->sType);
++            vn_encode_VkPhysicalDeviceFeatures2_pnext(enc, ((const VkPhysicalDeviceShaderTileImageFeaturesEXT *)pnext)->pNext);
++            vn_encode_VkPhysicalDeviceShaderTileImageFeaturesEXT_self(enc, (const VkPhysicalDeviceShaderTileImageFeaturesEXT *)pnext);
++            return;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT:
+             if (!vn_cs_renderer_protocol_has_extension(261 /* VK_EXT_shader_atomic_float */))
+                 break;
+@@ -19566,6 +19723,10 @@ vn_decode_VkPhysicalDeviceFeatures2_pnext(struct vn_cs_decoder *dec, const void
+         vn_decode_VkPhysicalDeviceFeatures2_pnext(dec, ((VkPhysicalDeviceShaderAtomicInt64Features *)pnext)->pNext);
+         vn_decode_VkPhysicalDeviceShaderAtomicInt64Features_self(dec, (VkPhysicalDeviceShaderAtomicInt64Features *)pnext);
+         break;
++    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT:
++        vn_decode_VkPhysicalDeviceFeatures2_pnext(dec, ((VkPhysicalDeviceShaderTileImageFeaturesEXT *)pnext)->pNext);
++        vn_decode_VkPhysicalDeviceShaderTileImageFeaturesEXT_self(dec, (VkPhysicalDeviceShaderTileImageFeaturesEXT *)pnext);
++        break;
+     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT:
+         vn_decode_VkPhysicalDeviceFeatures2_pnext(dec, ((VkPhysicalDeviceShaderAtomicFloatFeaturesEXT *)pnext)->pNext);
+         vn_decode_VkPhysicalDeviceShaderAtomicFloatFeaturesEXT_self(dec, (VkPhysicalDeviceShaderAtomicFloatFeaturesEXT *)pnext);
+@@ -20127,6 +20288,14 @@ vn_sizeof_VkPhysicalDeviceFeatures2_pnext_partial(const void *val)
+             size += vn_sizeof_VkPhysicalDeviceFeatures2_pnext_partial(((const VkPhysicalDeviceShaderAtomicInt64Features *)pnext)->pNext);
+             size += vn_sizeof_VkPhysicalDeviceShaderAtomicInt64Features_self_partial((const VkPhysicalDeviceShaderAtomicInt64Features *)pnext);
+             return size;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT:
++            if (!vn_cs_renderer_protocol_has_extension(396 /* VK_EXT_shader_tile_image */))
++                break;
++            size += vn_sizeof_simple_pointer(pnext);
++            size += vn_sizeof_VkStructureType(&pnext->sType);
++            size += vn_sizeof_VkPhysicalDeviceFeatures2_pnext_partial(((const VkPhysicalDeviceShaderTileImageFeaturesEXT *)pnext)->pNext);
++            size += vn_sizeof_VkPhysicalDeviceShaderTileImageFeaturesEXT_self_partial((const VkPhysicalDeviceShaderTileImageFeaturesEXT *)pnext);
++            return size;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT:
+             if (!vn_cs_renderer_protocol_has_extension(261 /* VK_EXT_shader_atomic_float */))
+                 break;
+@@ -21043,6 +21212,14 @@ vn_encode_VkPhysicalDeviceFeatures2_pnext_partial(struct vn_cs_encoder *enc, con
+             vn_encode_VkPhysicalDeviceFeatures2_pnext_partial(enc, ((const VkPhysicalDeviceShaderAtomicInt64Features *)pnext)->pNext);
+             vn_encode_VkPhysicalDeviceShaderAtomicInt64Features_self_partial(enc, (const VkPhysicalDeviceShaderAtomicInt64Features *)pnext);
+             return;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT:
++            if (!vn_cs_renderer_protocol_has_extension(396 /* VK_EXT_shader_tile_image */))
++                break;
++            vn_encode_simple_pointer(enc, pnext);
++            vn_encode_VkStructureType(enc, &pnext->sType);
++            vn_encode_VkPhysicalDeviceFeatures2_pnext_partial(enc, ((const VkPhysicalDeviceShaderTileImageFeaturesEXT *)pnext)->pNext);
++            vn_encode_VkPhysicalDeviceShaderTileImageFeaturesEXT_self_partial(enc, (const VkPhysicalDeviceShaderTileImageFeaturesEXT *)pnext);
++            return;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT:
+             if (!vn_cs_renderer_protocol_has_extension(261 /* VK_EXT_shader_atomic_float */))
+                 break;
+@@ -22044,6 +22221,14 @@ vn_sizeof_VkDeviceCreateInfo_pnext(const void *val)
+             size += vn_sizeof_VkDeviceCreateInfo_pnext(((const VkPhysicalDeviceShaderAtomicInt64Features *)pnext)->pNext);
+             size += vn_sizeof_VkPhysicalDeviceShaderAtomicInt64Features_self((const VkPhysicalDeviceShaderAtomicInt64Features *)pnext);
+             return size;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT:
++            if (!vn_cs_renderer_protocol_has_extension(396 /* VK_EXT_shader_tile_image */))
++                break;
++            size += vn_sizeof_simple_pointer(pnext);
++            size += vn_sizeof_VkStructureType(&pnext->sType);
++            size += vn_sizeof_VkDeviceCreateInfo_pnext(((const VkPhysicalDeviceShaderTileImageFeaturesEXT *)pnext)->pNext);
++            size += vn_sizeof_VkPhysicalDeviceShaderTileImageFeaturesEXT_self((const VkPhysicalDeviceShaderTileImageFeaturesEXT *)pnext);
++            return size;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT:
+             if (!vn_cs_renderer_protocol_has_extension(261 /* VK_EXT_shader_atomic_float */))
+                 break;
+@@ -23013,6 +23198,14 @@ vn_encode_VkDeviceCreateInfo_pnext(struct vn_cs_encoder *enc, const void *val)
+             vn_encode_VkDeviceCreateInfo_pnext(enc, ((const VkPhysicalDeviceShaderAtomicInt64Features *)pnext)->pNext);
+             vn_encode_VkPhysicalDeviceShaderAtomicInt64Features_self(enc, (const VkPhysicalDeviceShaderAtomicInt64Features *)pnext);
+             return;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT:
++            if (!vn_cs_renderer_protocol_has_extension(396 /* VK_EXT_shader_tile_image */))
++                break;
++            vn_encode_simple_pointer(enc, pnext);
++            vn_encode_VkStructureType(enc, &pnext->sType);
++            vn_encode_VkDeviceCreateInfo_pnext(enc, ((const VkPhysicalDeviceShaderTileImageFeaturesEXT *)pnext)->pNext);
++            vn_encode_VkPhysicalDeviceShaderTileImageFeaturesEXT_self(enc, (const VkPhysicalDeviceShaderTileImageFeaturesEXT *)pnext);
++            return;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT:
+             if (!vn_cs_renderer_protocol_has_extension(261 /* VK_EXT_shader_atomic_float */))
+                 break;
+@@ -24867,6 +25060,122 @@ vn_encode_VkPhysicalDeviceSamplerFilterMinmaxProperties_partial(struct vn_cs_enc
+     vn_encode_VkPhysicalDeviceSamplerFilterMinmaxProperties_self_partial(enc, val);
+ }
+
++/* struct VkPhysicalDeviceShaderTileImagePropertiesEXT chain */
++
++static inline size_t
++vn_sizeof_VkPhysicalDeviceShaderTileImagePropertiesEXT_pnext(const void *val)
++{
++    /* no known/supported struct */
++    return vn_sizeof_simple_pointer(NULL);
++}
++
++static inline size_t
++vn_sizeof_VkPhysicalDeviceShaderTileImagePropertiesEXT_self(const VkPhysicalDeviceShaderTileImagePropertiesEXT *val)
++{
++    size_t size = 0;
++    /* skip val->{sType,pNext} */
++    size += vn_sizeof_VkBool32(&val->shaderTileImageCoherentReadAccelerated);
++    size += vn_sizeof_VkBool32(&val->shaderTileImageReadSampleFromPixelRateInvocation);
++    size += vn_sizeof_VkBool32(&val->shaderTileImageReadFromHelperInvocation);
++    return size;
++}
++
++static inline size_t
++vn_sizeof_VkPhysicalDeviceShaderTileImagePropertiesEXT(const VkPhysicalDeviceShaderTileImagePropertiesEXT *val)
++{
++    size_t size = 0;
++
++    size += vn_sizeof_VkStructureType(&val->sType);
++    size += vn_sizeof_VkPhysicalDeviceShaderTileImagePropertiesEXT_pnext(val->pNext);
++    size += vn_sizeof_VkPhysicalDeviceShaderTileImagePropertiesEXT_self(val);
++
++    return size;
++}
++
++static inline void
++vn_decode_VkPhysicalDeviceShaderTileImagePropertiesEXT_pnext(struct vn_cs_decoder *dec, const void *val)
++{
++    /* no known/supported struct */
++    if (vn_decode_simple_pointer(dec))
++        assert(false);
++}
++
++static inline void
++vn_decode_VkPhysicalDeviceShaderTileImagePropertiesEXT_self(struct vn_cs_decoder *dec, VkPhysicalDeviceShaderTileImagePropertiesEXT *val)
++{
++    /* skip val->{sType,pNext} */
++    vn_decode_VkBool32(dec, &val->shaderTileImageCoherentReadAccelerated);
++    vn_decode_VkBool32(dec, &val->shaderTileImageReadSampleFromPixelRateInvocation);
++    vn_decode_VkBool32(dec, &val->shaderTileImageReadFromHelperInvocation);
++}
++
++static inline void
++vn_decode_VkPhysicalDeviceShaderTileImagePropertiesEXT(struct vn_cs_decoder *dec, VkPhysicalDeviceShaderTileImagePropertiesEXT *val)
++{
++    VkStructureType stype;
++    vn_decode_VkStructureType(dec, &stype);
++    assert(stype == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_PROPERTIES_EXT);
++
++    assert(val->sType == stype);
++    vn_decode_VkPhysicalDeviceShaderTileImagePropertiesEXT_pnext(dec, val->pNext);
++    vn_decode_VkPhysicalDeviceShaderTileImagePropertiesEXT_self(dec, val);
++}
++
++static inline size_t
++vn_sizeof_VkPhysicalDeviceShaderTileImagePropertiesEXT_pnext_partial(const void *val)
++{
++    /* no known/supported struct */
++    return vn_sizeof_simple_pointer(NULL);
++}
++
++static inline size_t
++vn_sizeof_VkPhysicalDeviceShaderTileImagePropertiesEXT_self_partial(const VkPhysicalDeviceShaderTileImagePropertiesEXT *val)
++{
++    size_t size = 0;
++    /* skip val->{sType,pNext} */
++    /* skip val->shaderTileImageCoherentReadAccelerated */
++    /* skip val->shaderTileImageReadSampleFromPixelRateInvocation */
++    /* skip val->shaderTileImageReadFromHelperInvocation */
++    return size;
++}
++
++static inline size_t
++vn_sizeof_VkPhysicalDeviceShaderTileImagePropertiesEXT_partial(const VkPhysicalDeviceShaderTileImagePropertiesEXT *val)
++{
++    size_t size = 0;
++
++    size += vn_sizeof_VkStructureType(&val->sType);
++    size += vn_sizeof_VkPhysicalDeviceShaderTileImagePropertiesEXT_pnext_partial(val->pNext);
++    size += vn_sizeof_VkPhysicalDeviceShaderTileImagePropertiesEXT_self_partial(val);
++
++    return size;
++}
++
++static inline void
++vn_encode_VkPhysicalDeviceShaderTileImagePropertiesEXT_pnext_partial(struct vn_cs_encoder *enc, const void *val)
++{
++    /* no known/supported struct */
++    vn_encode_simple_pointer(enc, NULL);
++}
++
++static inline void
++vn_encode_VkPhysicalDeviceShaderTileImagePropertiesEXT_self_partial(struct vn_cs_encoder *enc, const VkPhysicalDeviceShaderTileImagePropertiesEXT *val)
++{
++    /* skip val->{sType,pNext} */
++    /* skip val->shaderTileImageCoherentReadAccelerated */
++    /* skip val->shaderTileImageReadSampleFromPixelRateInvocation */
++    /* skip val->shaderTileImageReadFromHelperInvocation */
++}
++
++static inline void
++vn_encode_VkPhysicalDeviceShaderTileImagePropertiesEXT_partial(struct vn_cs_encoder *enc, const VkPhysicalDeviceShaderTileImagePropertiesEXT *val)
++{
++    assert(val->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_PROPERTIES_EXT);
++    vn_encode_VkStructureType(enc, &(VkStructureType){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_PROPERTIES_EXT });
++    vn_encode_VkPhysicalDeviceShaderTileImagePropertiesEXT_pnext_partial(enc, val->pNext);
++    vn_encode_VkPhysicalDeviceShaderTileImagePropertiesEXT_self_partial(enc, val);
++}
++
+ /* struct VkPhysicalDeviceSampleLocationsPropertiesEXT chain */
+
+ static inline size_t
+@@ -30759,6 +31068,14 @@ vn_sizeof_VkPhysicalDeviceProperties2_pnext(const void *val)
+             size += vn_sizeof_VkPhysicalDeviceProperties2_pnext(((const VkPhysicalDeviceSamplerFilterMinmaxProperties *)pnext)->pNext);
+             size += vn_sizeof_VkPhysicalDeviceSamplerFilterMinmaxProperties_self((const VkPhysicalDeviceSamplerFilterMinmaxProperties *)pnext);
+             return size;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_PROPERTIES_EXT:
++            if (!vn_cs_renderer_protocol_has_extension(396 /* VK_EXT_shader_tile_image */))
++                break;
++            size += vn_sizeof_simple_pointer(pnext);
++            size += vn_sizeof_VkStructureType(&pnext->sType);
++            size += vn_sizeof_VkPhysicalDeviceProperties2_pnext(((const VkPhysicalDeviceShaderTileImagePropertiesEXT *)pnext)->pNext);
++            size += vn_sizeof_VkPhysicalDeviceShaderTileImagePropertiesEXT_self((const VkPhysicalDeviceShaderTileImagePropertiesEXT *)pnext);
++            return size;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT:
+             if (!vn_cs_renderer_protocol_has_extension(144 /* VK_EXT_sample_locations */))
+                 break;
+@@ -31159,6 +31476,10 @@ vn_decode_VkPhysicalDeviceProperties2_pnext(struct vn_cs_decoder *dec, const voi
+         vn_decode_VkPhysicalDeviceProperties2_pnext(dec, ((VkPhysicalDeviceSamplerFilterMinmaxProperties *)pnext)->pNext);
+         vn_decode_VkPhysicalDeviceSamplerFilterMinmaxProperties_self(dec, (VkPhysicalDeviceSamplerFilterMinmaxProperties *)pnext);
+         break;
++    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_PROPERTIES_EXT:
++        vn_decode_VkPhysicalDeviceProperties2_pnext(dec, ((VkPhysicalDeviceShaderTileImagePropertiesEXT *)pnext)->pNext);
++        vn_decode_VkPhysicalDeviceShaderTileImagePropertiesEXT_self(dec, (VkPhysicalDeviceShaderTileImagePropertiesEXT *)pnext);
++        break;
+     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT:
+         vn_decode_VkPhysicalDeviceProperties2_pnext(dec, ((VkPhysicalDeviceSampleLocationsPropertiesEXT *)pnext)->pNext);
+         vn_decode_VkPhysicalDeviceSampleLocationsPropertiesEXT_self(dec, (VkPhysicalDeviceSampleLocationsPropertiesEXT *)pnext);
+@@ -31414,6 +31735,14 @@ vn_sizeof_VkPhysicalDeviceProperties2_pnext_partial(const void *val)
+             size += vn_sizeof_VkPhysicalDeviceProperties2_pnext_partial(((const VkPhysicalDeviceSamplerFilterMinmaxProperties *)pnext)->pNext);
+             size += vn_sizeof_VkPhysicalDeviceSamplerFilterMinmaxProperties_self_partial((const VkPhysicalDeviceSamplerFilterMinmaxProperties *)pnext);
+             return size;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_PROPERTIES_EXT:
++            if (!vn_cs_renderer_protocol_has_extension(396 /* VK_EXT_shader_tile_image */))
++                break;
++            size += vn_sizeof_simple_pointer(pnext);
++            size += vn_sizeof_VkStructureType(&pnext->sType);
++            size += vn_sizeof_VkPhysicalDeviceProperties2_pnext_partial(((const VkPhysicalDeviceShaderTileImagePropertiesEXT *)pnext)->pNext);
++            size += vn_sizeof_VkPhysicalDeviceShaderTileImagePropertiesEXT_self_partial((const VkPhysicalDeviceShaderTileImagePropertiesEXT *)pnext);
++            return size;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT:
+             if (!vn_cs_renderer_protocol_has_extension(144 /* VK_EXT_sample_locations */))
+                 break;
+@@ -31824,6 +32153,14 @@ vn_encode_VkPhysicalDeviceProperties2_pnext_partial(struct vn_cs_encoder *enc, c
+             vn_encode_VkPhysicalDeviceProperties2_pnext_partial(enc, ((const VkPhysicalDeviceSamplerFilterMinmaxProperties *)pnext)->pNext);
+             vn_encode_VkPhysicalDeviceSamplerFilterMinmaxProperties_self_partial(enc, (const VkPhysicalDeviceSamplerFilterMinmaxProperties *)pnext);
+             return;
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_PROPERTIES_EXT:
++            if (!vn_cs_renderer_protocol_has_extension(396 /* VK_EXT_shader_tile_image */))
++                break;
++            vn_encode_simple_pointer(enc, pnext);
++            vn_encode_VkStructureType(enc, &pnext->sType);
++            vn_encode_VkPhysicalDeviceProperties2_pnext_partial(enc, ((const VkPhysicalDeviceShaderTileImagePropertiesEXT *)pnext)->pNext);
++            vn_encode_VkPhysicalDeviceShaderTileImagePropertiesEXT_self_partial(enc, (const VkPhysicalDeviceShaderTileImagePropertiesEXT *)pnext);
++            return;
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT:
+             if (!vn_cs_renderer_protocol_has_extension(144 /* VK_EXT_sample_locations */))
+                 break;
+diff --git a/src/virtio/venus-protocol/vn_protocol_driver_info.h b/src/virtio/venus-protocol/vn_protocol_driver_info.h
+index 34340cb..b44b36e 100644
+--- a/src/virtio/venus-protocol/vn_protocol_driver_info.h
++++ b/src/virtio/venus-protocol/vn_protocol_driver_info.h
+@@ -19,8 +19,8 @@ struct vn_info_extension {
+ };
+
+ /* sorted by extension names for bsearch */
+-static const uint32_t _vn_info_extension_count = 185;
+-static const struct vn_info_extension _vn_info_extensions[185] = {
++static const uint32_t _vn_info_extension_count = 186;
++static const struct vn_info_extension _vn_info_extensions[186] = {
+    { "VK_ARM_rasterization_order_attachment_access", 343, 1 },
+    { "VK_EXT_4444_formats", 341, 1 },
+    { "VK_EXT_attachment_feedback_loop_dynamic_state", 525, 1 },
+@@ -99,6 +99,7 @@ static const struct vn_info_extension _vn_info_extensions[185] = {
+    { "VK_EXT_shader_stencil_export", 141, 1 },
+    { "VK_EXT_shader_subgroup_ballot", 65, 1 },
+    { "VK_EXT_shader_subgroup_vote", 66, 1 },
++   { "VK_EXT_shader_tile_image", 396, 1 },
+    { "VK_EXT_shader_uniform_buffer_unsized_array", 643, 1 },
+    { "VK_EXT_shader_viewport_index_layer", 163, 1 },
+    { "VK_EXT_subgroup_size_control", 226, 2 },
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index 709ba37..2f06b2c 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -253,6 +253,7 @@ vn_physical_device_init_features(struct vn_physical_device *physical_dev)
+       VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT
+          rasterization_order_attachment_access;
+       VkPhysicalDeviceShaderAtomicFloatFeaturesEXT shader_atomic_float;
++      VkPhysicalDeviceShaderTileImageFeaturesEXT shader_tile_image;
+       VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT shader_atomic_float_2;
+       VkPhysicalDeviceShaderFloat8FeaturesEXT shader_float8;
+       VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT
+@@ -407,6 +408,7 @@ vn_physical_device_init_features(struct vn_physical_device *physical_dev)
+    VN_ADD_PNEXT_EXT(feats2, PROVOKING_VERTEX_FEATURES_EXT, local_feats.provoking_vertex, exts->EXT_provoking_vertex);
+    VN_ADD_PNEXT_EXT(feats2, RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT, local_feats.rasterization_order_attachment_access, exts->EXT_rasterization_order_attachment_access || exts->ARM_rasterization_order_attachment_access);
+    VN_ADD_PNEXT_EXT(feats2, SHADER_ATOMIC_FLOAT_FEATURES_EXT, local_feats.shader_atomic_float, exts->EXT_shader_atomic_float);
++   VN_ADD_PNEXT_EXT(feats2, SHADER_TILE_IMAGE_FEATURES_EXT, local_feats.shader_tile_image, exts->EXT_shader_tile_image);
+    VN_ADD_PNEXT_EXT(feats2, SHADER_ATOMIC_FLOAT_2_FEATURES_EXT, local_feats.shader_atomic_float_2, exts->EXT_shader_atomic_float2);
+    VN_ADD_PNEXT_EXT(feats2, SHADER_FLOAT8_FEATURES_EXT, local_feats.shader_float8, exts->EXT_shader_float8);
+    VN_ADD_PNEXT_EXT(feats2, SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT, local_feats.shader_image_atomic_int64, exts->EXT_shader_image_atomic_int64);
+@@ -678,6 +680,7 @@ vn_physical_device_init_properties(struct vn_physical_device *physical_dev)
+       VkPhysicalDevicePCIBusInfoPropertiesEXT pci_bus_info;
+       VkPhysicalDeviceProvokingVertexPropertiesEXT provoking_vertex;
+       VkPhysicalDeviceSampleLocationsPropertiesEXT sample_locations;
++      VkPhysicalDeviceShaderTileImagePropertiesEXT shader_tile_image;
+       VkPhysicalDeviceTransformFeedbackPropertiesEXT transform_feedback;
+       VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT
+          vertex_attribute_divisor_ext;
+@@ -769,6 +772,7 @@ vn_physical_device_init_properties(struct vn_physical_device *physical_dev)
+    VN_ADD_PNEXT_EXT(props2, PCI_BUS_INFO_PROPERTIES_EXT, local_props.pci_bus_info, exts->EXT_pci_bus_info);
+    VN_ADD_PNEXT_EXT(props2, PROVOKING_VERTEX_PROPERTIES_EXT, local_props.provoking_vertex, exts->EXT_provoking_vertex);
+    VN_ADD_PNEXT_EXT(props2, SAMPLE_LOCATIONS_PROPERTIES_EXT, local_props.sample_locations, exts->EXT_sample_locations);
++   VN_ADD_PNEXT_EXT(props2, SHADER_TILE_IMAGE_PROPERTIES_EXT, local_props.shader_tile_image, exts->EXT_shader_tile_image);
+    VN_ADD_PNEXT_EXT(props2, TRANSFORM_FEEDBACK_PROPERTIES_EXT, local_props.transform_feedback, exts->EXT_transform_feedback);
+    VN_ADD_PNEXT_EXT(props2, VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT, local_props.vertex_attribute_divisor_ext, !exts->KHR_vertex_attribute_divisor && exts->EXT_vertex_attribute_divisor);
+
+@@ -855,6 +859,7 @@ vn_physical_device_init_properties(struct vn_physical_device *physical_dev)
+    VN_SET_VK_PROPS_EXT(props, &local_props.pci_bus_info, exts->EXT_pci_bus_info);
+    VN_SET_VK_PROPS_EXT(props, &local_props.provoking_vertex, exts->EXT_provoking_vertex);
+    VN_SET_VK_PROPS_EXT(props, &local_props.sample_locations, exts->EXT_sample_locations);
++   VN_SET_VK_PROPS_EXT(props, &local_props.shader_tile_image, exts->EXT_shader_tile_image);
+    VN_SET_VK_PROPS_EXT(props, &local_props.transform_feedback, exts->EXT_transform_feedback);
+    VN_SET_VK_PROPS_EXT(props, &local_props.vertex_attribute_divisor_ext, !exts->KHR_vertex_attribute_divisor && exts->EXT_vertex_attribute_divisor);
+
+@@ -1466,6 +1471,7 @@ vn_physical_device_get_passthrough_extensions(
+       .EXT_shader_stencil_export = true,
+       .EXT_shader_subgroup_ballot = true,
+       .EXT_shader_subgroup_vote = true,
++      .EXT_shader_tile_image = true,
+       .EXT_shader_uniform_buffer_unsized_array = true,
+       .EXT_transform_feedback = true,
+       .EXT_vertex_attribute_divisor = true,

@@ -1,0 +1,45 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+output=$(mktemp) || exit 2
+trap 'rm -f -- "$output"' EXIT
+
+run_probe()
+{
+    probe=$1
+    limit=$2
+    verdict=$3
+    shift 3
+    printf 'UML_KERNARIUM_X86_MEMORY_BEGIN=%s,%s\n' "$probe" "$*"
+    result=0
+    timeout -k 5 "$limit" "./$probe" "$@" </dev/null >"$output" 2>&1 || result=$?
+    cat "$output"
+    printf 'UML_KERNARIUM_X86_MEMORY_EXIT=%s,%s\n' "$probe" "$result"
+    [ "$result" -eq 0 ] && grep -Exq "$verdict" "$output"
+}
+
+failed=0
+for abi in x86-64 i386; do
+    suffix=
+    if [ "$abi" = i386 ]; then suffix=32; fi
+    run_probe "code-change-probe$suffix" 120 \
+        "code-change: abi=$abi checks=[1-9][0-9]* failed=0 verdict=ok" || failed=1
+    run_probe "fork-cow-probe$suffix" 120 \
+        "fork-cow: abi=$abi forks=[1-9][0-9]* increments=[1-9][0-9]* counter=[1-9][0-9]* overlaps=0 lost=0 verdict=ok" || failed=1
+done
+run_probe fork-flush-probe 180 'fork-flush: abi=x86-64 checks=[1-9][0-9]* failed=0 verdict=ok' || failed=1
+
+for mode in ring1 ring2 ring3 marks data code; do
+    run_probe page-cache-flush-probe 120 "page-cache-flush: mode=$mode failed=0 verdict=ok" "$mode" || failed=1
+    if [ "$mode" = marks ]; then
+        for mark in anonymous=0 file-readable-writable=0 file-executable=1 \
+            file-executable-through-data-mapping=1 file-after-mprotect-to-executable=1 packet-ring=0 aio-ring=0; do
+            if ! grep -qx "page-cache-flush: mark $mark" "$output"; then
+                printf 'missing expected page-cache mark %s\n' "$mark" >&2
+                failed=1
+            fi
+        done
+    fi
+done
+
+exit "$failed"

@@ -1,0 +1,87 @@
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -381,7 +381,7 @@
+       block_exts[block_count++] = VK_EXT_PCI_BUS_INFO_EXTENSION_NAME;
+    }
+
+-   if (dev->logic_op_tile && !app_exts->EXT_shader_tile_image)
++   if ((dev->logic_op_tile || dev->blend_tile) && !app_exts->EXT_shader_tile_image)
+       extra_exts[extra_count++] = VK_EXT_SHADER_TILE_IMAGE_EXTENSION_NAME;
+
+    assert(extra_count <= ARRAY_SIZE(extra_exts));
+@@ -525,6 +525,12 @@
+                         vn_physical_device_logic_op_tile(physical_dev);
+    const VkPhysicalDeviceShaderTileImageFeaturesEXT *app_tile =
+       vk_find_struct_const(create_info->pNext, PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT);
++   dev->blend_tile = VN_DEBUG(BLEND_PIPELINE) && !physical_dev->renderer_dual_src_blend &&
++      physical_dev->renderer_extensions.EXT_shader_tile_image &&
++      physical_dev->base.vk.supported_features.shaderTileImageColorReadAccess &&
++      physical_dev->base.vk.supported_features.dynamicRendering &&
++      physical_dev->base.vk.properties.shaderTileImageCoherentReadAccelerated &&
++      (!app_tile || app_tile->shaderTileImageColorReadAccess);
+    if (dev->logic_op_tile && app_tile && !app_tile->shaderTileImageColorReadAccess)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+
+@@ -576,7 +582,7 @@
+       .pNext = (void *)create_info->pNext,
+       .shaderTileImageColorReadAccess = VK_TRUE,
+    };
+-   if (dev->logic_op_tile && !app_tile)
++   if ((dev->logic_op_tile || dev->blend_tile) && !app_tile)
+       final_create_info.pNext = &native_tile;
+    STACK_ARRAY(VkDeviceQueueCreateInfo, queue_infos,
+                create_info->queueCreateInfoCount);
+diff --git a/src/virtio/vulkan/vn_device.h b/src/virtio/vulkan/vn_device.h
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -52,6 +52,7 @@
+    bool viewport_zero;
+    bool viewport_remap;
+    bool logic_op_tile;
++   bool blend_tile;
+    bool vertex_replay;
+    VkDescriptorSetLayout vertex_replay_set_layout;
+    VkPipelineLayout vertex_restart_layout;
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -2064,7 +2064,7 @@
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const VkColorComponentFlags mask = blend->pAttachments[0].colorWriteMask;
+-   if (mask && mask != rgba && !dev->base.vk.enabled_features.independentBlend)
++   if (!dev->blend_tile && mask && mask != rgba && !dev->base.vk.enabled_features.independentBlend)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    VkPipelineShaderStageCreateInfo stages[] = { info->pStages[0], info->pStages[1] };
+@@ -2084,7 +2084,7 @@
+    VkShaderModuleCreateInfo shader;
+    const bool unorm = formats->pColorAttachmentFormats[0] == VK_FORMAT_R8G8B8A8_UNORM;
+    VkResult result = vn_blend_lower_fragment(code, size / sizeof(uint32_t), stage->pName,
+-                                             blend->pAttachments, unorm, &shader);
++                                             blend->pAttachments, unorm, dev->blend_tile, &shader);
+    if (result != VK_SUCCESS) {
+       vn_log(dev->instance, "dual-source shader could not be lowered: %d", result);
+       return result;
+@@ -2097,6 +2097,20 @@
+
+    stages[fragment].module = transformed;
+    stages[fragment].pNext = NULL;
++   if (dev->blend_tile) {
++      VkPipelineColorBlendAttachmentState attachment = blend->pAttachments[0];
++      attachment.blendEnable = VK_FALSE;
++      VkPipelineColorBlendStateCreateInfo native_blend = *blend;
++      native_blend.pAttachments = &attachment;
++      VkGraphicsPipelineCreateInfo native = *info;
++      native.pColorBlendState = &native_blend;
++      native.pStages = stages;
++      result = vn_create_graphics_pipelines(device, cache, 1, &native, alloc, pipeline, true, NULL);
++      vn_DestroyShaderModule(device, transformed, alloc);
++      if (result == VK_SUCCESS)
++         vn_log(dev->instance, "dual-source tile blend format=%u", formats->pColorAttachmentFormats[0]);
++      return result;
++   }
+    VkPipelineColorBlendAttachmentState attachments[4];
+    VkFormat color_formats[4];
+    for (unsigned c = 0; c < ARRAY_SIZE(attachments); c++) {

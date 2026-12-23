@@ -1,0 +1,98 @@
+diff --git a/darwin/cpu/arm64/aot/aot_runtime.cpp b/darwin/cpu/arm64/aot/aot_runtime.cpp
+index 3e52f705b7b81a7d14aa7f9ce1b7b125513e58ab..757fbb0cac01dc078415d7d0b96fc52fb8a9ab39 100644
+--- a/darwin/cpu/arm64/aot/aot_runtime.cpp
++++ b/darwin/cpu/arm64/aot/aot_runtime.cpp
+@@ -5,9 +5,10 @@
+ 
+ #include "cpu/arm64/aot/shared_verdicts.hpp"
+ #include "cpu/arm64/detail/memory_copy_set.hpp"
+-#include "platform/apple/host_features.hpp"
++#include "a64_host.h"
+ 
+-#include <CommonCrypto/CommonDigest.h>
++#include <CryptoArchitectureKit/crypto_digest.h>
++#include <hilog/log.h>
+ #include <arm_acle.h>
+ 
+ #include "uml_darwin_static_mmu.h"
+@@ -80,7 +81,8 @@ constexpr std::uint32_t minimum_blob_version = 4;
+ constexpr std::uint32_t legacy_blob_version = 3;
+ /* The stored hash of a text page: SHA-256 (tools/aot/rewrite.py:
+  * page_hashes). */
+-constexpr std::size_t page_hash_size = CC_SHA256_DIGEST_LENGTH;
++constexpr std::size_t page_hash_size = 32;
++std::atomic<bool> entry_reported{};
+ 
+ /* The generator's layout (tools/aot/rewrite.py: build_blob). */
+ constexpr std::size_t header_library_count = 16;
+@@ -277,9 +279,10 @@ namespace {
+ {
+ 	static const Directory value = []() noexcept {
+ 		Directory d;
+-		if (!host_runs_blob(uml_aot_blob,
+-			static_cast<std::size_t>(uml_aot_blob_end - uml_aot_blob),
+-			::uml::platform::apple::probed_host_capabilities()))
++		const auto *host = ::uml::ohos::a64_host_capabilities();
++		if (host == nullptr || !host->crc32 ||
++		    !host_runs_blob(uml_aot_blob,
++			static_cast<std::size_t>(uml_aot_blob_end - uml_aot_blob), *host))
+ 			return d;
+ 		d.libraries = read<std::uint32_t>(header_library_count);
+ 		d.records = read<std::uint32_t>(header_records);
+@@ -1514,6 +1517,7 @@ bool select(::uml::cpu::AotSelection selection,
+ 
+ void end_session() noexcept
+ {
++	entry_reported.store(false, std::memory_order_relaxed);
+ 	g_state.store(-1, std::memory_order_relaxed);
+ }
+ 
+@@ -2132,18 +2136,24 @@ Binder::Verdict Binder::verify_page(
+ 			UML_AOT_COUNT(verifications, 1);
+ 			UML_AOT_COUNT_LIBRARY(library_verifications, instance.library);
+ 			UML_AOT_SAMPLE_STACK_AT(page.data());
+-			/* The stored page is a SHA-256 of the bytes the code was built
+-			 * from: rewritten code runs for other bytes only on a collision
+-			 * of the hash. CC_SHA256 is CommonCrypto's one-shot digest,
+-			 * part of libSystem on macOS, iOS and the iOS Simulator, and
+-			 * runs on the SHA-2 instructions of the host. */
+-			std::array<std::uint8_t, page_hash_size> hash;
+-			CC_SHA256(page.data(), static_cast<CC_LONG>(page_size),
+-				hash.data());
+-			return std::memcmp(hash.data(), uml_aot_blob +
+-				library.page_hashes + index * page_hash_size,
+-				page_hash_size) == 0 ? SharedOutcome::match :
+-				SharedOutcome::mismatch;
++			// The full digest authorizes entry only for the original source bytes.
++			OH_CryptoDigest *digest = nullptr;
++			if (OH_CryptoDigest_Create("SHA256", &digest) != CRYPTO_SUCCESS)
++				return SharedOutcome::unreadable;
++			Crypto_DataBlob input{
++				reinterpret_cast<std::uint8_t *>(page.data()), page_size};
++			Crypto_DataBlob hash{};
++			const bool valid =
++				OH_CryptoDigest_Update(digest, &input) == CRYPTO_SUCCESS &&
++				OH_CryptoDigest_Final(digest, &hash) == CRYPTO_SUCCESS &&
++				hash.len == page_hash_size && hash.data != nullptr;
++			const auto outcome = !valid ? SharedOutcome::unreadable :
++				std::memcmp(hash.data, uml_aot_blob + library.page_hashes +
++					index * page_hash_size, page_hash_size) == 0 ?
++				SharedOutcome::match : SharedOutcome::mismatch;
++			OH_Crypto_FreeDataBlob(&hash);
++			OH_DigestCrypto_Destroy(digest);
++			return outcome;
+ 		},
+ 		[&]() noexcept { return mapping_sequence() != sequence_at_start; },
+ 		address, VerdictTable::where(instance.library,
+@@ -2577,6 +2587,11 @@ EnterResult enter(CpuState &cpu, ::uml::memory::Tlb &tlb, const Hit &hit,
+ #endif
+ 	auto result = function(&cpu, &tlb, hit.bias, hit.native, budget,
+ 		&table, hit.pages);
++	if (!entry_reported.load(std::memory_order_relaxed) &&
++	    !entry_reported.exchange(true, std::memory_order_relaxed))
++		OH_LOG_Print(LOG_APP, LOG_INFO, 0, "UMLAOT",
++			"first_entry_completed library=%{public}u",
++			static_cast<unsigned>(hit.library));
+ #if UML_AOT_DIAGNOSTICS
+ 	if (timed) {
+ 		const auto spent =

@@ -1,0 +1,221 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+index 9e777bc..f0ceef2 100644
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -110,4 +110,5 @@ libvn_files = files(
+   'vn_int64.c',
+   'vn_tess_isoline.c',
++  'vn_geometry_clip.c',
+   'vn_buffer.c',
+   'vn_command_buffer.c',
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+index 232dbea..e24a9d5 100644
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -13,4 +13,5 @@
+ #include "vn_blend.h"
+ #include "vn_blend_render.h"
++#include "vn_geometry_clip.h"
+ #include "vn_int64.h"
+ #include "vn_tess_isoline.h"
+@@ -257,4 +258,11 @@ vn_xfb_position_enabled(const struct vn_device *dev)
+ }
+
++static bool
++vn_geometry_clip_enabled(const struct vn_device *dev)
++{
++   return dev->base.vk.enabled_features.shaderClipDistance &&
++          vn_physical_device_is_maleoon_920(dev->physical_device);
++}
++
+ /* shader module commands */
+
+@@ -265,5 +273,6 @@ vn_create_shader_module(struct vn_device *dev,
+                         VkShaderModule *handle)
+ {
+-   const bool save_code = dev->xfb || VN_DEBUG(BLEND_PIPELINE) || vn_xfb_position_enabled(dev);
++   const bool save_code = dev->xfb || VN_DEBUG(BLEND_PIPELINE) ||
++                          vn_xfb_position_enabled(dev) || vn_geometry_clip_enabled(dev);
+    const size_t code_size = save_code ? info->codeSize : 0;
+    if (code_size > SIZE_MAX - sizeof(struct vn_shader_module))
+@@ -2000,5 +2009,5 @@ struct vn_xfb_pipeline_link {
+
+ static VkShaderModuleCreateInfo
+-vn_xfb_stage_code(const VkPipelineShaderStageCreateInfo *stage)
++vn_pipeline_stage_code(const VkPipelineShaderStageCreateInfo *stage)
+ {
+    const struct vn_shader_module *module = vn_shader_module_from_handle(stage->module);
+@@ -2039,5 +2048,5 @@ vn_link_xfb_pipeline(struct vn_device *dev, const VkAllocationCallbacks *alloc,
+    const VkShaderModuleCreateInfo *inline_code = vk_find_struct_const(
+       geometry->pNext, SHADER_MODULE_CREATE_INFO);
+-   const VkShaderModuleCreateInfo geometry_code = vn_xfb_stage_code(geometry);
++   const VkShaderModuleCreateInfo geometry_code = vn_pipeline_stage_code(geometry);
+    const bool multistream = dev->xfb && vn_xfb_shader_has_multistream(&geometry_code);
+    if (inline_code && (geometry->pNext != inline_code || inline_code->pNext))
+@@ -2052,5 +2061,5 @@ vn_link_xfb_pipeline(struct vn_device *dev, const VkAllocationCallbacks *alloc,
+    VkResult result = VK_NOT_READY;
+    if (producer && vn_xfb_position_enabled(dev)) {
+-      const VkShaderModuleCreateInfo producer_code = vn_xfb_stage_code(producer);
++      const VkShaderModuleCreateInfo producer_code = vn_pipeline_stage_code(producer);
+       result = vn_xfb_link_position(&producer_code, producer->stage, producer->pName,
+                                     &geometry_code, geometry->pName, props->maxGeometryInputComponents / 4,
+@@ -2163,5 +2172,5 @@ vn_link_xfb_pipeline(struct vn_device *dev, const VkAllocationCallbacks *alloc,
+          native.pStages = link->stages;
+          for (uint32_t i = 0; i < info->stageCount; ++i)
+-            source[i] = vn_xfb_stage_code(&link->stages[i]);
++            source[i] = vn_pipeline_stage_code(&link->stages[i]);
+          result = vn_xfb_vertex_pipeline_create(dev, &native, source, &link->vertex);
+       }
+@@ -2242,4 +2251,9 @@ vn_create_xfb_graphics_pipelines(VkDevice device, VkPipelineCache cache, uint32_
+ }
+
++struct vn_clip_shader_module {
++   struct vn_clip_shader_module *next;
++   VkShaderModule module;
++};
++
+ struct vn_shader_pipeline_fix {
+    const VkAllocationCallbacks *alloc;
+@@ -2247,4 +2261,5 @@ struct vn_shader_pipeline_fix {
+    VkPipelineShaderStageCreateInfo *stages;
+    struct vn_int64_stage_rewrite *shaders;
++   struct vn_clip_shader_module *clip_modules;
+ };
+
+@@ -2322,4 +2337,60 @@ vn_shader_evaluation_declares_isolines(const VkPipelineShaderStageCreateInfo *st
+ }
+
++static const VkPipelineShaderStageCreateInfo *
++vn_geometry_clip_producer(const VkPipelineShaderStageCreateInfo *stages,
++                          uint32_t count, uint32_t *distances)
++{
++   const VkPipelineShaderStageCreateInfo *vert = NULL, *eval = NULL, *geom = NULL;
++   for (uint32_t i = 0; i < count; i++) {
++      switch (stages[i].stage) {
++      case VK_SHADER_STAGE_VERTEX_BIT:
++         vert = &stages[i];
++         break;
++      case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT:
++         eval = &stages[i];
++         break;
++      case VK_SHADER_STAGE_GEOMETRY_BIT:
++         geom = &stages[i];
++         break;
++      default:
++         break;
++      }
++   }
++   if (!geom || (!eval && !vert))
++      return NULL;
++   const VkShaderModuleCreateInfo code = vn_pipeline_stage_code(geom);
++   *distances = vn_geometry_clip_count(&code);
++   return *distances ? (eval ? eval : vert) : NULL;
++}
++
++static VkResult
++vn_geometry_clip_replace_module(struct vn_device *dev,
++                                VkPipelineShaderStageCreateInfo *stage,
++                                uint32_t count, struct vn_shader_pipeline_fix *fix)
++{
++   const VkShaderModuleCreateInfo code = vn_pipeline_stage_code(stage);
++   VkShaderModuleCreateInfo seeded;
++   VkResult result = vn_geometry_clip_seed(&code, count, &seeded);
++   if (result != VK_SUCCESS)
++      return result;
++
++   struct vn_clip_shader_module *replacement = vk_alloc(
++      fix->alloc, sizeof(*replacement), VN_DEFAULT_ALIGN, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   if (replacement)
++      result = vn_create_shader_module(dev, &seeded, &dev->base.vk.alloc, &replacement->module);
++   else
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++   free((void *)seeded.pCode);
++   if (result != VK_SUCCESS) {
++      vk_free(fix->alloc, replacement);
++      return result;
++   }
++
++   stage->module = replacement->module;
++   replacement->next = fix->clip_modules;
++   fix->clip_modules = replacement;
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+@@ -2334,5 +2405,6 @@ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+       .scalar_block_layout = dev->base.vk.enabled_features.scalarBlockLayout,
+    };
+-   if (!options.int64 && !options.tess_isoline)
++   const bool geometry_clip = type == VN_PIPELINE_TYPE_GRAPHICS && vn_geometry_clip_enabled(dev);
++   if (!options.int64 && !options.tess_isoline && !geometry_clip)
+       return VK_SUCCESS;
+
+@@ -2352,4 +2424,7 @@ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
+       total += stages_count;
++      uint32_t distances;
++      if (!needs_rewrite && geometry_clip && vn_geometry_clip_producer(stages, stages_count, &distances))
++         needs_rewrite = true;
+       for (uint32_t j = 0; !needs_rewrite && j < stages_count; j++) {
+          const VkSpecializationInfo *spec = stages[j].pSpecializationInfo;
+@@ -2388,10 +2463,20 @@ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+          vn_shader_evaluation_declares_isolines(stages, stages_count);
+
++      uint32_t distances = 0;
++      const VkPipelineShaderStageCreateInfo *producer = geometry_clip ?
++         vn_geometry_clip_producer(stages, stages_count, &distances) : NULL;
++
+       memcpy(next, stages, stages_count * sizeof(*next));
+       for (uint32_t j = 0; j < stages_count; j++) {
++         pipeline_options.geometry_clip_distances = producer == &stages[j] ? distances : 0;
+          const struct vn_int64_spec_map *spec_map = vn_int64_stage_spec_map(&next[j]);
+          VkResult result = vn_shader_rewrite_stage(&next[j], pipeline_options, spec_map, &fix->shaders);
+          if (result != VK_SUCCESS && result != VK_NOT_READY)
+             return result;
++         if (pipeline_options.geometry_clip_distances && next[j].module) {
++            result = vn_geometry_clip_replace_module(dev, &next[j], distances, fix);
++            if (result != VK_SUCCESS && result != VK_NOT_READY)
++               return result;
++         }
+          if (pipeline_options.tess_isoline_from_evaluation &&
+              next[j].stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) {
+@@ -2408,5 +2493,5 @@ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+
+ static void
+-vn_shader_pipeline_fix_finish(struct vn_shader_pipeline_fix *fix)
++vn_shader_pipeline_fix_finish(struct vn_device *dev, struct vn_shader_pipeline_fix *fix)
+ {
+    if (!fix->alloc)
+@@ -2414,4 +2499,10 @@ vn_shader_pipeline_fix_finish(struct vn_shader_pipeline_fix *fix)
+
+    /* The Venus encoder consumes shader bytes before each pipeline call returns. */
++   while (fix->clip_modules) {
++      struct vn_clip_shader_module *module = fix->clip_modules;
++      fix->clip_modules = module->next;
++      vn_destroy_shader_module(dev, module->module, &dev->base.vk.alloc);
++      vk_free(fix->alloc, module);
++   }
+    vn_int64_free_stage_rewrites(fix->shaders);
+    vk_free(fix->alloc, fix->stages);
+@@ -2622,5 +2713,5 @@ vn_CreateGraphicsPipelines(VkDevice device,
+       result = vn_error(dev->instance, result);
+    }
+-   vn_shader_pipeline_fix_finish(&fix);
++   vn_shader_pipeline_fix_finish(dev, &fix);
+    return result;
+ }
+@@ -2646,5 +2737,5 @@ vn_CreateComputePipelines(VkDevice device,
+       result = vn_error(dev->instance, result);
+    }
+-   vn_shader_pipeline_fix_finish(&fix);
++   vn_shader_pipeline_fix_finish(dev, &fix);
+    return result;
+ }
+@@ -2672,5 +2763,5 @@ vn_CreateRayTracingPipelinesKHR(
+       result = vn_error(dev->instance, result);
+    }
+-   vn_shader_pipeline_fix_finish(&fix);
++   vn_shader_pipeline_fix_finish(dev, &fix);
+    return result;
+ }

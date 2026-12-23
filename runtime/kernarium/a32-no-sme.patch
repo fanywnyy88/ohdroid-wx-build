@@ -1,0 +1,220 @@
+diff --git a/darwin/cpu/arm64/gadgets/a32/a32_builder.hpp b/darwin/cpu/arm64/gadgets/a32/a32_builder.hpp
+index 48ee19b89d97e52faea2c163dd903c152d828e64..f009546169ac6994baa1c4a93dc90aee4dbd7cdc 100644
+--- a/darwin/cpu/arm64/gadgets/a32/a32_builder.hpp
++++ b/darwin/cpu/arm64/gadgets/a32/a32_builder.hpp
+@@ -6,7 +6,6 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
+-#include <memory_resource>
+ #include <optional>
+ #include <span>
+ 
+@@ -62,7 +61,7 @@ inline constexpr std::size_t block_limit = 64;
+  * inside the block always completes there. */
+ [[nodiscard]] BuildOutput build(const BuildInput &input,
+ 	const Builder::LinkResolver &resolve_link,
+-	std::pmr::memory_resource *storage,
++	gadget_pmr::memory_resource *storage,
+ 	const Builder::IndirectLinkResolver &resolve_indirect_link,
+ 	const BuildOptions &options, const aarch32::Profile &profile,
+ 	std::size_t block_instructions);
+diff --git a/darwin/cpu/arm64/gadgets/a32/program_builder_a32.cpp b/darwin/cpu/arm64/gadgets/a32/program_builder_a32.cpp
+index 5e357f4a10231c9f6a2dac817d748327c0b2af2f..10b0e316424c3fa00097b2ecac9237f4a6eb479c 100644
+--- a/darwin/cpu/arm64/gadgets/a32/program_builder_a32.cpp
++++ b/darwin/cpu/arm64/gadgets/a32/program_builder_a32.cpp
+@@ -1434,7 +1434,7 @@ BuildOutput Translator::run()
+ 
+ BuildOutput build(const BuildInput &input,
+ 		  const Builder::LinkResolver &resolve_link,
+-		  std::pmr::memory_resource *storage,
++		  gadget_pmr::memory_resource *storage,
+ 		  const Builder::IndirectLinkResolver &resolve_indirect_link,
+ 		  const BuildOptions &, const Profile &profile,
+ 		  std::size_t block_instructions)
+diff --git a/darwin/cpu/arm64/gadgets/a32/translator.hpp b/darwin/cpu/arm64/gadgets/a32/translator.hpp
+index 9732dbffa50e750d8c200aef7ada8cf5c01468f6..5f01885955d3e55bb223b90c1704562b8b1b974c 100644
+--- a/darwin/cpu/arm64/gadgets/a32/translator.hpp
++++ b/darwin/cpu/arm64/gadgets/a32/translator.hpp
+@@ -92,7 +92,7 @@ class Translator final {
+ public:
+ 	Translator(const BuildInput &input,
+ 		   const Builder::LinkResolver &links,
+-		   std::pmr::memory_resource *storage,
++		   gadget_pmr::memory_resource *storage,
+ 		   const Builder::IndirectLinkResolver &indirects,
+ 		   const Profile &profile, std::size_t block_instructions)
+ 		: input_{input}, links_{links}, indirects_{indirects},
+diff --git a/darwin/cpu/arm64/gadgets/engine.S b/darwin/cpu/arm64/gadgets/engine.S
+index a4c8b5f5eb03a08ebd5af1e64462efcc6ef8dba8..aa089ce42aedf03ec1e3a763ba4116d0d48aa4b7 100644
+--- a/darwin/cpu/arm64/gadgets/engine.S
++++ b/darwin/cpu/arm64/gadgets/engine.S
+@@ -127,13 +127,15 @@ CSYM(uml_arm64_gadget_region_\part):
+ 	.endif
+ 	gadget_bank_bound uml_arm64_gadget_veneer_section_\edge
+ 	.popsection
+-#if !UML_GADGET_A64_ONLY
++#if !UML_GADGET_A64_ONLY && !UML_GADGET_NO_SME
+ 	.pushsection GADGET_SECTION_SME
+ 	.ifc \edge,begin
+ 	gadget_region_start sme, 6, GADGET_PHASE_SME
+ 	.endif
+ 	gadget_bank_bound uml_arm64_gadget_sme_section_\edge
+ 	.popsection
++#endif
++#if !UML_GADGET_A64_ONLY
+ 	.pushsection GADGET_SECTION_A32_BANK
+ 	.ifc \edge,begin
+ 	gadget_region_start a32_bank, 6, GADGET_PHASE_A32_BANK
+@@ -212,9 +214,11 @@ Lveneer_\symbol:
+ #include "engine/return_x30.inc"
+ /* Only into the run part, after every other part. */
+ #include "engine/run_heads.inc"
+-#if !UML_GADGET_A64_ONLY
++#if !UML_GADGET_A64_ONLY && !UML_GADGET_NO_SME
+ /* Only into the SME part, after every base part's code. */
+ #include "engine/sme.inc"
++#endif
++#if !UML_GADGET_A64_ONLY
+ /* Only into the AArch32 part's sections, after every part before it. */
+ #include "engine/a32.inc"
+ #endif
+diff --git a/darwin/cpu/arm64/gadgets/engine/generate_a32.py b/darwin/cpu/arm64/gadgets/engine/generate_a32.py
+index b2e8299e6b234cacfabd64c6ee59335ea612e5af..65375b14de8484861aedfda3a7f28ae47bb33394 100644
+--- a/darwin/cpu/arm64/gadgets/engine/generate_a32.py
++++ b/darwin/cpu/arm64/gadgets/engine/generate_a32.py
+@@ -1577,7 +1577,9 @@ def write_assembly(path: Path, asm: Assembly, hand: list[str]) -> None:
+         "",
+         "/* The widening half-precision multiply-adds (FEAT_FHM) are not in",
+         " * the architecture level the rest of the engine assembles at. */",
++        "#ifndef __ELF__",
+         ".arch_extension fp16fml",
++        "#endif",
+         "",
+     ]
+     out += asm.text
+diff --git a/darwin/cpu/arm64/gadgets/executor.cpp b/darwin/cpu/arm64/gadgets/executor.cpp
+index ed2ff89f6c361bc947d50b437ae17cb02b8d1bf4..de4f70cd095617dcc41d532d5038fa32f5c48b46 100644
+--- a/darwin/cpu/arm64/gadgets/executor.cpp
++++ b/darwin/cpu/arm64/gadgets/executor.cpp
+@@ -3508,7 +3508,7 @@ GadgetExecutor::run_block_body(
+ 	}
+ 	tlb_.tagged_addresses = cpu.tbi_enabled;
+ 	if (cpu.svcr != 0U) [[unlikely]]
+-#if UML_GADGET_A64_ONLY
++#if UML_GADGET_A64_ONLY || UML_GADGET_NO_SME
+ 		return ::uml::cpu::EngineEvent::fatal;
+ #else
+ 		return run_sme_block(cpu, memory, generation,
+@@ -3649,7 +3649,7 @@ constexpr std::uint64_t aot_entry_budget = 16384;
+ 		options.svcr = 0;
+ 		auto built = arm64::gadgets::Builder{}.build(
+ 			cpu.pc, std::span{&instruction, 1}, {},
+-			std::pmr::get_default_resource(), {}, options);
++			gadget_pmr::get_default_resource(), {}, options);
+ 		if (!built.complete || built.program.instruction_count() != 1)
+ 			return run_trap_enabled_instruction(cpu, memory, executed);
+ 		slot.built = std::make_unique<arm64::gadgets::BuildResult>(
+@@ -3713,7 +3713,7 @@ std::optional<::uml::cpu::EngineEvent> GadgetExecutor::run_aot(
+ }
+ #endif
+ 
+-#if !UML_GADGET_A64_ONLY
++#if !UML_GADGET_A64_ONLY && !UML_GADGET_NO_SME
+ /* The SME modes' run_block. Its cache, links and target table are the
+  * mode's own, so everything the program can reach was translated for the
+  * mode it runs in; a guest SVCR write ends its block, and the next run looks
+@@ -3820,6 +3820,9 @@ std::optional<::uml::cpu::EngineEvent> GadgetExecutor::run_aot(
+ 
+ /* ------------------------------------------------------------ AArch32 */
+ 
++#endif
++
++#if !UML_GADGET_A64_ONLY
+ namespace {
+ 
+ /* Restores what an AArch32 entry changes in the TLB that an A64 entry does
+@@ -4100,7 +4103,7 @@ private:
+ 	}
+ 
+ 	auto options = build_options_;
+-#if !UML_GADGET_A64_ONLY
++#if !UML_GADGET_A64_ONLY && !UML_GADGET_NO_SME
+ 	options.svcr = static_cast<std::uint8_t>(cpu.svcr & arm64::svcr_mask);
+ #endif
+ 
+@@ -4111,7 +4114,7 @@ private:
+ 		cpu.pc = built.stop_address;
+ 		return ::uml::cpu::EngineEvent::illegal_instruction;
+ 	}
+-#if !UML_GADGET_A64_ONLY
++#if !UML_GADGET_A64_ONLY && !UML_GADGET_NO_SME
+ 	if (options.svcr != 0U) {
+ 		cpu.access_sme_state();
+ 		if ((options.svcr & arm64::svcr_sm) != 0U) {
+diff --git a/darwin/cpu/arm64/gadgets/program_builder.cpp b/darwin/cpu/arm64/gadgets/program_builder.cpp
+index 45a36a136cd83444202659d4da0fd09f3249ebaf..f9c0494086faedd20fcbd19c5357f52c966414ac 100644
+--- a/darwin/cpu/arm64/gadgets/program_builder.cpp
++++ b/darwin/cpu/arm64/gadgets/program_builder.cpp
+@@ -986,7 +986,7 @@ BuildResult Builder::build(
+ 	 * streaming mode; forwarding contracts do not reach into them, and its
+ 	 * executor loads the FP state before it enters, so it needs no FP link
+ 	 * entry. */
+-#if UML_GADGET_A64_ONLY
++#if UML_GADGET_A64_ONLY || UML_GADGET_NO_SME
+ 	if (options.svcr != 0U)
+ 		return {Program{guest_address, 0, std::move(words), false}, false, guest_address};
+ 	constexpr bool streaming = false;
+@@ -1157,7 +1157,7 @@ BuildResult Builder::build(
+ 		previous_scalar = current_scalar.destination;
+ 		if (vector_mask != 0 && options.vector_forwarding)
+ 			words[emitted_start] = current_vector.contract->entries[vector_mask];
+-#if !UML_GADGET_A64_ONLY
++#if !UML_GADGET_A64_ONLY && !UML_GADGET_NO_SME
+ 		if (streaming && words.size() > emitted_start &&
+ 		    !select_streaming_entries(std::span{words.data(),
+ 			    words.size()}.subspan(emitted_start))) [[unlikely]] {
+diff --git a/darwin/cpu/arm64/gadgets/program_builder_branch_system_impl.ipp b/darwin/cpu/arm64/gadgets/program_builder_branch_system_impl.ipp
+index 478c5fdac080b4257e390a7ce5330af49d9bfd01..1bf1ba5c50071f155b57191b892b804766162921 100644
+--- a/darwin/cpu/arm64/gadgets/program_builder_branch_system_impl.ipp
++++ b/darwin/cpu/arm64/gadgets/program_builder_branch_system_impl.ipp
+@@ -276,7 +276,7 @@ DecodeResult decode_branch_system(DecodeContext &context)
+ 	} else if ((instruction & 0xfff8'f01fU) == 0xd500'401fU) {
+ 		const auto selected = pstate_immediate_gadget(instruction);
+ 		if (!selected.valid) {
+-#if UML_GADGET_A64_ONLY
++#if UML_GADGET_A64_ONLY || UML_GADGET_NO_SME
+ 			return illegal_instruction(context);
+ #else
+ 			return decode_sme_pstate(context);
+@@ -336,7 +336,7 @@ DecodeResult decode_branch_system(DecodeContext &context)
+ 		 * SME's. Unknown 64-bit registers plus FEAT_SYSREG128/SYSINSTR128
+ 		 * operations are inaccessible in the current userspace
+ 		 * architectural profile. */
+-#if UML_GADGET_A64_ONLY
++#if UML_GADGET_A64_ONLY || UML_GADGET_NO_SME
+ 		return illegal_instruction(context);
+ #else
+ 		return decode_sme_system_register(context);
+@@ -401,7 +401,7 @@ DecodeResult decode_branch_system(DecodeContext &context)
+ 		 * implement; DRPS and the ERET forms are not EL0 instructions. */
+ 		return illegal_instruction(context);
+ 	} else {
+-#if UML_GADGET_A64_ONLY
++#if UML_GADGET_A64_ONLY || UML_GADGET_NO_SME
+ 		return illegal_instruction(context);
+ #else
+ 		return decode_sme_space(context);
+diff --git a/darwin/cpu/arm64/gadgets/program_execution.cpp b/darwin/cpu/arm64/gadgets/program_execution.cpp
+index 20a338ee7366412863570ff76d159c9621d1c668..b1bc0362b05de074ddc8d60b02a00be4834e3a6a 100644
+--- a/darwin/cpu/arm64/gadgets/program_execution.cpp
++++ b/darwin/cpu/arm64/gadgets/program_execution.cpp
+@@ -94,7 +94,7 @@ Program::Program(std::uint64_t guest_address, std::size_t instruction_count,
+ 	return event;
+ }
+ 
+-#if !UML_GADGET_A64_ONLY
++#if !UML_GADGET_A64_ONLY && !UML_GADGET_NO_SME
+ ::uml::cpu::EngineEvent execute_streaming_preserving_native_fp_environment(
+ 	const Program &program, CpuState &cpu, ::uml::memory::Tlb &tlb,
+ 	std::size_t &executed, bool zt0) noexcept

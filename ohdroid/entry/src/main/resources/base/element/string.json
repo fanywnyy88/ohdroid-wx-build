@@ -1,0 +1,9 @@
+{
+  "string": [
+    { "name": "module_description", "value": "Android on User Mode Linux" },
+    { "name": "location_reason", "value": "把这台设备的位置提供给 Android 应用" },
+    { "name": "bluetooth_reason", "value": "让 Android 应用使用这台设备的蓝牙" },
+    { "name": "microphone_reason", "value": "让 Android 应用使用这台设备的麦克风" },
+    { "name": "camera_reason", "value": "让 Android 应用使用这台设备的相机" }
+  ]
+}

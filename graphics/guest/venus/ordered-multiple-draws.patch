@@ -1,0 +1,769 @@
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -118,9 +118,8 @@
+    bool xfb_suspending;
+    struct vn_xfb_order xfb_order;
+    bool ordered_record;
+-   bool ordered_shadow_begun;
+    bool ordered_batch_enabled;
+    bool ordered_split;
+    const struct vn_pipeline *ordered_pipeline;
+    struct vn_ordered_query_scope ordered_queries[VN_ORDERED_QUERY_COUNT];
+ };
+@@ -131,6 +128,20 @@
+ struct vn_depth_copy_buffer;
+ struct vn_load_none_attachment;
+ struct vn_viewport_chunk;
++
++struct vn_ordered_cut {
++   struct vn_ordered_cut *next;
++   VkCommandBuffer continuation;
++   VkCommandBuffer batch;
++   struct vn_feedback_buffer *indirect;
++   VkDescriptorSet instance_set;
++   VkDescriptorPool instance_pool;
++#ifdef VN_TESS_EXECUTION_BUILD
++   struct vn_tess_batch tess;
++   VkQueryPipelineStatisticFlags statistics;
++   bool tessellation;
++#endif
++};
+
+ struct vn_command_buffer {
+    struct vn_command_buffer_base base;
+@@ -152,12 +163,14 @@
+
+    struct vn_query_feedback_cmd *linked_qfb_cmd;
+
+-   VkCommandBuffer ordered_suffix;
+-   VkCommandBuffer ordered_batch;
+-   struct vn_feedback_buffer *ordered_indirect;
+-   VkDescriptorSet ordered_instance_set;
+-   VkDescriptorPool ordered_instance_pool;
++   struct vn_ordered_cut *ordered_cuts;
++   struct vn_ordered_cut *ordered_tail;
++   VkCommandPool ordered_pool;
++   VkCommandBuffer ordered_target;
++   void *ordered_state;
++   size_t ordered_state_size;
++   size_t ordered_state_capacity;
+    bool ordered_internal;
+ };
+ VK_DEFINE_HANDLE_CASTS(vn_command_buffer,
+                        base.vk.base,
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -48,10 +48,11 @@
+ vn_cmd_xfb_flush_native_queries(VkCommandBuffer handle);
+ static void
+ vn_cmd_xfb_restart_rendering(VkCommandBuffer handle, const struct vn_xfb_capture *capture);
+-static unsigned
+-vn_ordered_record_shadows(struct vn_command_buffer *cmd,
+-                          VkCommandTypeEXT opcode, bool track_state,
+-                          VkCommandBuffer handles[2]);
++static void
++vn_ordered_record_reset(struct vn_command_buffer *cmd);
++static void
++vn_ordered_record_state(struct vn_command_buffer *cmd, const void *packet,
++                        size_t size, bool track_state);
+ static void
+ vn_ordered_record_flush_queries(VkCommandBuffer handle);
+ static void
+@@ -59,48 +60,30 @@
+ static void
+ vn_cmd_xfb_publish_transfer(VkCommandBuffer handle);
+
+-#define VN_CMD_EMIT_RAW(cmd_name, commandBuffer, track_state, ...)             \
++#define VN_CMD_EMIT_RECORD(cmd_name, commandBuffer, track_state, ordered, ...) \
+    do {                                                                        \
+       struct vn_command_buffer *_cmd =                                         \
+          vn_command_buffer_from_handle(commandBuffer);                         \
+-      const VkCommandBuffer _target = _cmd->builder.ordered_split              \
+-         ? _cmd->ordered_suffix : commandBuffer;                               \
+-      const size_t _cmd_size =                                                 \
+-         vn_sizeof_##cmd_name(_target, ##__VA_ARGS__);                         \
+-                                                                               \
+-      if (likely(vn_cs_encoder_reserve(&_cmd->cs, _cmd_size))) {               \
+-         const void *_start = _cmd->cs.cur;                                    \
+-         vn_encode_##cmd_name(&_cmd->cs, 0, _target, ##__VA_ARGS__);           \
+-         if (track_state)                                                      \
+-            vn_bcn_save_state(_cmd, _start, _cmd->cs.cur - _start);            \
+-         if (unlikely(_cmd->builder.ordered_record)) {                         \
+-            VkCommandBuffer _handles[2];                                       \
+-            const unsigned _count = vn_ordered_record_shadows(                 \
+-               _cmd, VK_COMMAND_TYPE_##cmd_name##_EXT, track_state, _handles); \
+-            for (unsigned _i = 0; _i < _count; _i++) {                         \
+-               struct vn_command_buffer *_shadow =                             \
+-                  vn_command_buffer_from_handle(_handles[_i]);                 \
+-               if (vn_cs_encoder_reserve(&_shadow->cs, _cmd_size)) {           \
+-                  const void *_shadow_start = _shadow->cs.cur;               \
+-                  vn_encode_##cmd_name(&_shadow->cs, 0, _handles[_i],          \
+-                                       ##__VA_ARGS__);                         \
+-                  if (track_state && !_cmd->bcn.internal &&                   \
+-                      _handles[_i] == _cmd->ordered_suffix)                   \
+-                     vn_bcn_save_state(_shadow, _shadow_start,                \
+-                                       _shadow->cs.cur - _shadow_start);      \
+-               } else {                                                        \
+-                  vk_command_buffer_set_error(&_cmd->base.vk,                  \
+-                                              VK_ERROR_OUT_OF_HOST_MEMORY);    \
+-               }                                                               \
+-            }                                                                  \
+-         }                                                                     \
++      const VkCommandBuffer _target = _cmd->builder.ordered_split               \
++         ? _cmd->ordered_target : commandBuffer;                                \
++      const size_t _cmd_size = vn_sizeof_##cmd_name(_target, ##__VA_ARGS__);     \
++      if (likely(vn_cs_encoder_reserve(&_cmd->cs, _cmd_size))) {                 \
++         const void *_start = _cmd->cs.cur;                                     \
++         vn_encode_##cmd_name(&_cmd->cs, 0, _target, ##__VA_ARGS__);             \
++         const size_t _size = _cmd->cs.cur - _start;                             \
++         if (track_state)                                                       \
++            vn_bcn_save_state(_cmd, _start, _size);                             \
++         if ((ordered) && _cmd->builder.ordered_record && !_cmd->bcn.internal)   \
++            vn_ordered_record_state(_cmd, _start, _size, track_state);          \
+       } else {                                                                 \
+-         _cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INVALID;           \
++         _cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INVALID;             \
+       }                                                                        \
+-                                                                               \
+-      if (unlikely(VN_PERF(NO_CMD_BATCHING)))                                  \
+-         vn_cmd_submit(_cmd);                                                  \
++      if (unlikely(VN_PERF(NO_CMD_BATCHING)))                                   \
++         vn_cmd_submit(_cmd);                                                   \
+    } while (0)
++
++#define VN_CMD_EMIT_RAW(cmd_name, commandBuffer, track_state, ...)              \
++   VN_CMD_EMIT_RECORD(cmd_name, commandBuffer, track_state, false, ##__VA_ARGS__)
+
+ static void
+ vn_cmd_emit_deferred_xfb_query(VkCommandBuffer handle)
+@@ -123,13 +106,22 @@
+       vn_cmd_emit_deferred_xfb_query(handle);
+ }
+
+-#define VN_CMD_EMIT(cmd_name, commandBuffer, track_state, ...)               \
+-   do {                                                                      \
+-      vn_cmd_flush_xfb_order(commandBuffer);                                  \
+-      if (unlikely(vn_command_buffer_from_handle(commandBuffer)->builder.ordered_record))       \
+-         vn_ordered_record_flush_queries(commandBuffer);                                              \
+-      VN_CMD_EMIT_RAW(cmd_name, commandBuffer, track_state, ##__VA_ARGS__);    \
++#define VN_CMD_EMIT_AND_FLUSH(cmd_name, commandBuffer, track_state, ordered, ...) \
++   do {                                                                        \
++      vn_cmd_flush_xfb_order(commandBuffer);                                    \
++      if (unlikely(vn_command_buffer_from_handle(commandBuffer)->builder.ordered_record)) \
++         vn_ordered_record_flush_queries(commandBuffer);                        \
++      VN_CMD_EMIT_RECORD(cmd_name, commandBuffer, track_state, ordered, ##__VA_ARGS__); \
+    } while (0)
++
++#define VN_CMD_EMIT(cmd_name, commandBuffer, track_state, ...)                  \
++   VN_CMD_EMIT_AND_FLUSH(cmd_name, commandBuffer, track_state, track_state, ##__VA_ARGS__)
++
++#define VN_CMD_EMIT_STATE(cmd_name, commandBuffer, track_state, ...)            \
++   VN_CMD_EMIT_AND_FLUSH(cmd_name, commandBuffer, track_state, true, ##__VA_ARGS__)
++
++#define VN_CMD_ENQUEUE_STATE(cmd_name, commandBuffer, ...)                      \
++   VN_CMD_EMIT_STATE(cmd_name, commandBuffer, false, ##__VA_ARGS__)
+
+ #define VN_CMD_ENQUEUE(cmd_name, commandBuffer, ...)                          \
+    VN_CMD_EMIT(cmd_name, commandBuffer, false, ##__VA_ARGS__)
+@@ -892,17 +885,7 @@
+                             &cmd->builder.pending_statistics, head)
+       vk_free(&cmd->base.vk.pool->alloc, entry);
+    vn_bcn_cmd_reset(cmd);
+-   if (release_resources && cmd->ordered_indirect) {
+-      struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+-      if (cmd->ordered_instance_pool) {
+-         vn_DestroyDescriptorPool(vn_device_to_handle(dev), cmd->ordered_instance_pool,
+-                                  &cmd->base.vk.pool->alloc);
+-         cmd->ordered_instance_pool = VK_NULL_HANDLE;
+-         cmd->ordered_instance_set = VK_NULL_HANDLE;
+-      }
+-      vn_feedback_buffer_destroy(dev, cmd->ordered_indirect, &cmd->base.vk.pool->alloc);
+-      cmd->ordered_indirect = NULL;
+-   }
++   vn_ordered_record_reset(cmd);
+    vn_cs_encoder_reset(&cmd->cs);
+
+    cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INITIAL;
+@@ -1084,10 +1067,6 @@
+       if (!cmd)
+          continue;
+
+-      if (cmd->ordered_suffix)
+-         vn_FreeCommandBuffers(device, commandPool, 1, &cmd->ordered_suffix);
+-      if (cmd->ordered_batch)
+-         vn_FreeCommandBuffers(device, commandPool, 1, &cmd->ordered_batch);
+       vn_cmd_reset(cmd, true);
+       vn_cs_encoder_fini(&cmd->cs);
+       vn_command_buffer_base_fini(&cmd->base);
+@@ -1107,14 +1086,6 @@
+    vn_cmd_reset(cmd, flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
+
+    vn_async_vkResetCommandBuffer(dev->primary_ring, commandBuffer, flags);
+-   if (cmd->ordered_suffix) {
+-      const VkResult result = vn_ResetCommandBuffer(cmd->ordered_suffix, flags);
+-      if (result != VK_SUCCESS)
+-         return result;
+-   }
+-   if (cmd->ordered_batch)
+-      return vn_ResetCommandBuffer(cmd->ordered_batch, flags);
+-
+    return VK_SUCCESS;
+ }
+
+@@ -1349,7 +1320,10 @@
+       return vn_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+    const VkCommandBuffer target = cmd->builder.ordered_split
+-      ? cmd->ordered_suffix : commandBuffer;
++      ? cmd->ordered_target : commandBuffer;
++   if (cmd->builder.ordered_split &&
++       vn_command_buffer_from_handle(target)->base.vk.state == MESA_VK_COMMAND_BUFFER_STATE_INVALID)
++      return vn_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+    cmd_size = vn_sizeof_vkEndCommandBuffer(target);
+    if (!vn_cs_encoder_reserve(&cmd->cs, cmd_size)) {
+       cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INVALID;
+@@ -1396,7 +1370,7 @@
+       struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+       cmd->builder.local_invocations = vn_pipeline_from_handle(pipeline)->local_invocations;
+    }
+-   VN_CMD_EMIT(vkCmdBindPipeline, commandBuffer,
++   VN_CMD_EMIT_STATE(vkCmdBindPipeline, commandBuffer,
+                pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE,
+                pipelineBindPoint, pipeline);
+ }
+@@ -1496,7 +1470,7 @@
+          return;
+       viewportCount = 1;
+    }
+-   VN_CMD_ENQUEUE(vkCmdSetViewport, commandBuffer, firstViewport,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetViewport, commandBuffer, firstViewport,
+                   viewportCount, pViewports);
+ }
+
+@@ -1514,14 +1488,14 @@
+          return;
+       scissorCount = 1;
+    }
+-   VN_CMD_ENQUEUE(vkCmdSetScissor, commandBuffer, firstScissor, scissorCount,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetScissor, commandBuffer, firstScissor, scissorCount,
+                   pScissors);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetLineWidth, commandBuffer, lineWidth);
++   VN_CMD_ENQUEUE_STATE(vkCmdSetLineWidth, commandBuffer, lineWidth);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -1530,7 +1504,7 @@
+                    float depthBiasClamp,
+                    float depthBiasSlopeFactor)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetDepthBias, commandBuffer, depthBiasConstantFactor,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetDepthBias, commandBuffer, depthBiasConstantFactor,
+                   depthBiasClamp, depthBiasSlopeFactor);
+ }
+
+@@ -1538,7 +1512,7 @@
+ vn_CmdSetBlendConstants(VkCommandBuffer commandBuffer,
+                         const float blendConstants[4])
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetBlendConstants, commandBuffer, blendConstants);
++   VN_CMD_ENQUEUE_STATE(vkCmdSetBlendConstants, commandBuffer, blendConstants);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -1546,7 +1520,7 @@
+                      float minDepthBounds,
+                      float maxDepthBounds)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetDepthBounds, commandBuffer, minDepthBounds,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetDepthBounds, commandBuffer, minDepthBounds,
+                   maxDepthBounds);
+ }
+
+@@ -1555,7 +1529,7 @@
+                             VkStencilFaceFlags faceMask,
+                             uint32_t compareMask)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetStencilCompareMask, commandBuffer, faceMask,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetStencilCompareMask, commandBuffer, faceMask,
+                   compareMask);
+ }
+
+@@ -1564,7 +1538,7 @@
+                           VkStencilFaceFlags faceMask,
+                           uint32_t writeMask)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetStencilWriteMask, commandBuffer, faceMask,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetStencilWriteMask, commandBuffer, faceMask,
+                   writeMask);
+ }
+
+@@ -1573,7 +1547,7 @@
+                           VkStencilFaceFlags faceMask,
+                           uint32_t reference)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetStencilReference, commandBuffer, faceMask,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetStencilReference, commandBuffer, faceMask,
+                   reference);
+ }
+
+@@ -1670,7 +1644,7 @@
+       cmd->vertex_replay.index = (struct vn_vertex_replay_index) {
+          .buffer = buffer, .offset = offset, .type = indexType, .bound = true,
+       };
+-   VN_CMD_ENQUEUE(vkCmdBindIndexBuffer, commandBuffer, buffer, offset,
++   VN_CMD_ENQUEUE_STATE(vkCmdBindIndexBuffer, commandBuffer, buffer, offset,
+                   indexType);
+ }
+
+@@ -1696,7 +1670,7 @@
+       cmd->vertex_replay.index = (struct vn_vertex_replay_index) {
+          .buffer = buffer, .offset = offset, .size = size, .type = indexType, .bound = true, .sized = true,
+       };
+-   VN_CMD_ENQUEUE(vkCmdBindIndexBuffer2, commandBuffer, buffer, offset, size,
++   VN_CMD_ENQUEUE_STATE(vkCmdBindIndexBuffer2, commandBuffer, buffer, offset, size,
+                   indexType);
+ }
+
+@@ -1732,7 +1706,7 @@
+ {
+    vn_cmd_xfb_track_vertex_buffers(vn_command_buffer_from_handle(commandBuffer),
+                                     firstBinding, bindingCount, pBuffers, pOffsets, NULL, NULL);
+-   VN_CMD_ENQUEUE(vkCmdBindVertexBuffers, commandBuffer, firstBinding,
++   VN_CMD_ENQUEUE_STATE(vkCmdBindVertexBuffers, commandBuffer, firstBinding,
+                   bindingCount, pBuffers, pOffsets);
+ }
+
+@@ -3624,7 +3598,7 @@
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(cmd_handle);
+    if (cmd->builder.ordered_split)
+-      cmd = vn_command_buffer_from_handle(cmd->ordered_suffix);
++      cmd = vn_command_buffer_from_handle(cmd->ordered_target);
+    struct vn_command_pool *cmd_pool = vn_cmd_pool(cmd);
+    struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+    struct vn_query_pool *query_pool = vn_query_pool_from_handle(pool_handle);
+@@ -4223,7 +4197,7 @@
+                      uint32_t lineStippleFactor,
+                      uint16_t lineStipplePattern)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetLineStipple, commandBuffer, lineStippleFactor,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetLineStipple, commandBuffer, lineStippleFactor,
+                   lineStipplePattern);
+ }
+
+@@ -4275,7 +4249,7 @@
+          };
+       }
+    }
+-   VN_CMD_ENQUEUE(vkCmdBindTransformFeedbackBuffersEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdBindTransformFeedbackBuffersEXT, commandBuffer,
+                   firstBinding, bindingCount, pBuffers, pOffsets, pSizes);
+ }
+
+@@ -4681,21 +4655,21 @@
+ {
+    vn_cmd_xfb_track_vertex_buffers(vn_command_buffer_from_handle(commandBuffer),
+                                     firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides);
+-   VN_CMD_ENQUEUE(vkCmdBindVertexBuffers2, commandBuffer, firstBinding,
++   VN_CMD_ENQUEUE_STATE(vkCmdBindVertexBuffers2, commandBuffer, firstBinding,
+                   bindingCount, pBuffers, pOffsets, pSizes, pStrides);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdSetCullMode(VkCommandBuffer commandBuffer, VkCullModeFlags cullMode)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetCullMode, commandBuffer, cullMode);
++   VN_CMD_ENQUEUE_STATE(vkCmdSetCullMode, commandBuffer, cullMode);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdSetDepthBoundsTestEnable(VkCommandBuffer commandBuffer,
+                                VkBool32 depthBoundsTestEnable)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetDepthBoundsTestEnable, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetDepthBoundsTestEnable, commandBuffer,
+                   depthBoundsTestEnable);
+ }
+
+@@ -4703,27 +4677,27 @@
+ vn_CmdSetDepthCompareOp(VkCommandBuffer commandBuffer,
+                         VkCompareOp depthCompareOp)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetDepthCompareOp, commandBuffer, depthCompareOp);
++   VN_CMD_ENQUEUE_STATE(vkCmdSetDepthCompareOp, commandBuffer, depthCompareOp);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdSetDepthTestEnable(VkCommandBuffer commandBuffer,
+                          VkBool32 depthTestEnable)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetDepthTestEnable, commandBuffer, depthTestEnable);
++   VN_CMD_ENQUEUE_STATE(vkCmdSetDepthTestEnable, commandBuffer, depthTestEnable);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdSetDepthWriteEnable(VkCommandBuffer commandBuffer,
+                           VkBool32 depthWriteEnable)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetDepthWriteEnable, commandBuffer, depthWriteEnable);
++   VN_CMD_ENQUEUE_STATE(vkCmdSetDepthWriteEnable, commandBuffer, depthWriteEnable);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdSetFrontFace(VkCommandBuffer commandBuffer, VkFrontFace frontFace)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetFrontFace, commandBuffer, frontFace);
++   VN_CMD_ENQUEUE_STATE(vkCmdSetFrontFace, commandBuffer, frontFace);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -4731,7 +4705,7 @@
+                            VkPrimitiveTopology primitiveTopology)
+ {
+    vn_command_buffer_from_handle(commandBuffer)->builder.dynamic_topology = primitiveTopology;
+-   VN_CMD_ENQUEUE(vkCmdSetPrimitiveTopology, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetPrimitiveTopology, commandBuffer,
+                   primitiveTopology);
+ }
+
+@@ -4747,7 +4721,7 @@
+    }
+    if (scissorCount > 1 && vn_cmd_viewport_zero(commandBuffer))
+       scissorCount = 1;
+-   VN_CMD_ENQUEUE(vkCmdSetScissorWithCount, commandBuffer, scissorCount,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetScissorWithCount, commandBuffer, scissorCount,
+                   pScissors);
+ }
+
+@@ -4759,7 +4733,7 @@
+                    VkStencilOp depthFailOp,
+                    VkCompareOp compareOp)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetStencilOp, commandBuffer, faceMask, failOp, passOp,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetStencilOp, commandBuffer, faceMask, failOp, passOp,
+                   depthFailOp, compareOp);
+ }
+
+@@ -4767,7 +4741,7 @@
+ vn_CmdSetStencilTestEnable(VkCommandBuffer commandBuffer,
+                            VkBool32 stencilTestEnable)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetStencilTestEnable, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetStencilTestEnable, commandBuffer,
+                   stencilTestEnable);
+ }
+
+@@ -4783,7 +4757,7 @@
+    }
+    if (viewportCount > 1 && vn_cmd_viewport_zero(commandBuffer))
+       viewportCount = 1;
+-   VN_CMD_ENQUEUE(vkCmdSetViewportWithCount, commandBuffer, viewportCount,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetViewportWithCount, commandBuffer, viewportCount,
+                   pViewports);
+ }
+
+@@ -4791,13 +4765,13 @@
+ vn_CmdSetDepthBiasEnable(VkCommandBuffer commandBuffer,
+                          VkBool32 depthBiasEnable)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetDepthBiasEnable, commandBuffer, depthBiasEnable);
++   VN_CMD_ENQUEUE_STATE(vkCmdSetDepthBiasEnable, commandBuffer, depthBiasEnable);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdSetLogicOpEXT(VkCommandBuffer commandBuffer, VkLogicOp logicOp)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetLogicOpEXT, commandBuffer, logicOp);
++   VN_CMD_ENQUEUE_STATE(vkCmdSetLogicOpEXT, commandBuffer, logicOp);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -4805,7 +4779,7 @@
+                              uint32_t attachmentCount,
+                              const VkBool32 *pColorWriteEnables)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetColorWriteEnableEXT, commandBuffer, attachmentCount,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetColorWriteEnableEXT, commandBuffer, attachmentCount,
+                   pColorWriteEnables);
+ }
+
+@@ -4814,7 +4788,7 @@
+                                uint32_t patchControlPoints)
+ {
+    vn_command_buffer_from_handle(commandBuffer)->builder.dynamic_patch_control_points = patchControlPoints;
+-   VN_CMD_ENQUEUE(vkCmdSetPatchControlPointsEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetPatchControlPointsEXT, commandBuffer,
+                   patchControlPoints);
+ }
+
+@@ -4823,7 +4797,7 @@
+                                 VkBool32 primitiveRestartEnable)
+ {
+    vn_command_buffer_from_handle(commandBuffer)->builder.dynamic_restart = primitiveRestartEnable;
+-   VN_CMD_ENQUEUE(vkCmdSetPrimitiveRestartEnable, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetPrimitiveRestartEnable, commandBuffer,
+                   primitiveRestartEnable);
+ }
+
+@@ -4832,7 +4806,7 @@
+                                  VkBool32 rasterizerDiscardEnable)
+ {
+    vn_command_buffer_from_handle(commandBuffer)->builder.dynamic_rasterizer_discard = rasterizerDiscardEnable;
+-   VN_CMD_ENQUEUE(vkCmdSetRasterizerDiscardEnable, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetRasterizerDiscardEnable, commandBuffer,
+                   rasterizerDiscardEnable);
+ }
+
+@@ -5100,7 +5074,7 @@
+    uint32_t vertexAttributeDescriptionCount,
+    const VkVertexInputAttributeDescription2EXT *pVertexAttributeDescriptions)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetVertexInputEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetVertexInputEXT, commandBuffer,
+                   vertexBindingDescriptionCount, pVertexBindingDescriptions,
+                   vertexAttributeDescriptionCount,
+                   pVertexAttributeDescriptions);
+@@ -5110,7 +5084,7 @@
+ vn_CmdSetAlphaToCoverageEnableEXT(VkCommandBuffer commandBuffer,
+                                   VkBool32 alphaToCoverageEnable)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetAlphaToCoverageEnableEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetAlphaToCoverageEnableEXT, commandBuffer,
+                   alphaToCoverageEnable);
+ }
+
+@@ -5118,7 +5092,7 @@
+ vn_CmdSetAlphaToOneEnableEXT(VkCommandBuffer commandBuffer,
+                              VkBool32 alphaToOneEnable)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetAlphaToOneEnableEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetAlphaToOneEnableEXT, commandBuffer,
+                   alphaToOneEnable);
+ }
+
+@@ -5129,7 +5103,7 @@
+    uint32_t attachmentCount,
+    const VkColorBlendAdvancedEXT *pColorBlendAdvanced)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetColorBlendAdvancedEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetColorBlendAdvancedEXT, commandBuffer,
+                   firstAttachment, attachmentCount, pColorBlendAdvanced);
+ }
+
+@@ -5139,7 +5113,7 @@
+                              uint32_t attachmentCount,
+                              const VkBool32 *pColorBlendEnables)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetColorBlendEnableEXT, commandBuffer, firstAttachment,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetColorBlendEnableEXT, commandBuffer, firstAttachment,
+                   attachmentCount, pColorBlendEnables);
+ }
+
+@@ -5150,7 +5124,7 @@
+    uint32_t attachmentCount,
+    const VkColorBlendEquationEXT *pColorBlendEquations)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetColorBlendEquationEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetColorBlendEquationEXT, commandBuffer,
+                   firstAttachment, attachmentCount, pColorBlendEquations);
+ }
+
+@@ -5160,7 +5134,7 @@
+                            uint32_t attachmentCount,
+                            const VkColorComponentFlags *pColorWriteMasks)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetColorWriteMaskEXT, commandBuffer, firstAttachment,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetColorWriteMaskEXT, commandBuffer, firstAttachment,
+                   attachmentCount, pColorWriteMasks);
+ }
+
+@@ -5169,7 +5143,7 @@
+    VkCommandBuffer commandBuffer,
+    VkConservativeRasterizationModeEXT conservativeRasterizationMode)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetConservativeRasterizationModeEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetConservativeRasterizationModeEXT, commandBuffer,
+                   conservativeRasterizationMode);
+ }
+
+@@ -5178,7 +5152,7 @@
+                              VkBool32 depthClampEnable)
+ {
+    vn_command_buffer_from_handle(commandBuffer)->builder.dynamic_depth_clamp = depthClampEnable;
+-   VN_CMD_ENQUEUE(vkCmdSetDepthClampEnableEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetDepthClampEnableEXT, commandBuffer,
+                   depthClampEnable);
+ }
+
+@@ -5187,7 +5161,7 @@
+                             VkBool32 depthClipEnable)
+ {
+    vn_command_buffer_from_handle(commandBuffer)->builder.dynamic_depth_clip = depthClipEnable;
+-   VN_CMD_ENQUEUE(vkCmdSetDepthClipEnableEXT, commandBuffer, depthClipEnable);
++   VN_CMD_ENQUEUE_STATE(vkCmdSetDepthClipEnableEXT, commandBuffer, depthClipEnable);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -5195,7 +5169,7 @@
+                                       VkBool32 negativeOneToOne)
+ {
+    vn_command_buffer_from_handle(commandBuffer)->builder.dynamic_depth_negative_one_to_one = negativeOneToOne;
+-   VN_CMD_ENQUEUE(vkCmdSetDepthClipNegativeOneToOneEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetDepthClipNegativeOneToOneEXT, commandBuffer,
+                   negativeOneToOne);
+ }
+
+@@ -5203,7 +5177,7 @@
+ vn_CmdSetExtraPrimitiveOverestimationSizeEXT(
+    VkCommandBuffer commandBuffer, float extraPrimitiveOverestimationSize)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetExtraPrimitiveOverestimationSizeEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetExtraPrimitiveOverestimationSizeEXT, commandBuffer,
+                   extraPrimitiveOverestimationSize);
+ }
+
+@@ -5212,7 +5186,7 @@
+    VkCommandBuffer commandBuffer,
+    VkLineRasterizationMode lineRasterizationMode)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetLineRasterizationModeEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetLineRasterizationModeEXT, commandBuffer,
+                   lineRasterizationMode);
+ }
+
+@@ -5220,7 +5194,7 @@
+ vn_CmdSetLineStippleEnableEXT(VkCommandBuffer commandBuffer,
+                               VkBool32 stippledLineEnable)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetLineStippleEnableEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetLineStippleEnableEXT, commandBuffer,
+                   stippledLineEnable);
+ }
+
+@@ -5228,21 +5202,21 @@
+ vn_CmdSetLogicOpEnableEXT(VkCommandBuffer commandBuffer,
+                           VkBool32 logicOpEnable)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetLogicOpEnableEXT, commandBuffer, logicOpEnable);
++   VN_CMD_ENQUEUE_STATE(vkCmdSetLogicOpEnableEXT, commandBuffer, logicOpEnable);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdSetPolygonModeEXT(VkCommandBuffer commandBuffer,
+                         VkPolygonMode polygonMode)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetPolygonModeEXT, commandBuffer, polygonMode);
++   VN_CMD_ENQUEUE_STATE(vkCmdSetPolygonModeEXT, commandBuffer, polygonMode);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdSetProvokingVertexModeEXT(VkCommandBuffer commandBuffer,
+                                 VkProvokingVertexModeEXT provokingVertexMode)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetProvokingVertexModeEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetProvokingVertexModeEXT, commandBuffer,
+                   provokingVertexMode);
+ }
+
+@@ -5250,7 +5224,7 @@
+ vn_CmdSetRasterizationSamplesEXT(VkCommandBuffer commandBuffer,
+                                  VkSampleCountFlagBits rasterizationSamples)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetRasterizationSamplesEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetRasterizationSamplesEXT, commandBuffer,
+                   rasterizationSamples);
+ }
+
+@@ -5258,7 +5232,7 @@
+ vn_CmdSetRasterizationStreamEXT(VkCommandBuffer commandBuffer,
+                                 uint32_t rasterizationStream)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetRasterizationStreamEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetRasterizationStreamEXT, commandBuffer,
+                   rasterizationStream);
+ }
+
+@@ -5266,7 +5240,7 @@
+ vn_CmdSetSampleLocationsEnableEXT(VkCommandBuffer commandBuffer,
+                                   VkBool32 sampleLocationsEnable)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetSampleLocationsEnableEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetSampleLocationsEnableEXT, commandBuffer,
+                   sampleLocationsEnable);
+ }
+
+@@ -5275,14 +5249,14 @@
+                        VkSampleCountFlagBits samples,
+                        const VkSampleMask *pSampleMask)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetSampleMaskEXT, commandBuffer, samples, pSampleMask);
++   VN_CMD_ENQUEUE_STATE(vkCmdSetSampleMaskEXT, commandBuffer, samples, pSampleMask);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdSetTessellationDomainOriginEXT(VkCommandBuffer commandBuffer,
+                                      VkTessellationDomainOrigin domainOrigin)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetTessellationDomainOriginEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetTessellationDomainOriginEXT, commandBuffer,
+                   domainOrigin);
+ }
+
+@@ -5292,7 +5266,7 @@
+    const VkExtent2D *pFragmentSize,
+    const VkFragmentShadingRateCombinerOpKHR combinerOps[2])
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetFragmentShadingRateKHR, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetFragmentShadingRateKHR, commandBuffer,
+                   pFragmentSize, combinerOps);
+ }
+
+@@ -5301,7 +5275,7 @@
+    VkCommandBuffer commandBuffer,
+    const VkSampleLocationsInfoEXT *pSampleLocationsInfo)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetSampleLocationsEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetSampleLocationsEXT, commandBuffer,
+                   pSampleLocationsInfo);
+ }
+
+@@ -5402,7 +5376,7 @@
+ vn_CmdSetRayTracingPipelineStackSizeKHR(VkCommandBuffer commandBuffer,
+                                         uint32_t pipelineStackSize)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetRayTracingPipelineStackSizeKHR, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetRayTracingPipelineStackSizeKHR, commandBuffer,
+                   pipelineStackSize);
+ }
+
+@@ -5449,7 +5423,7 @@
+ vn_CmdSetDepthBias2EXT(VkCommandBuffer commandBuffer,
+                        const VkDepthBiasInfoEXT *pDepthBiasInfo)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetDepthBias2EXT, commandBuffer, pDepthBiasInfo);
++   VN_CMD_ENQUEUE_STATE(vkCmdSetDepthBias2EXT, commandBuffer, pDepthBiasInfo);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -5457,7 +5431,7 @@
+                             VkDepthClampModeEXT depthClampMode,
+                             const VkDepthClampRangeEXT *pDepthClampRange)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetDepthClampRangeEXT, commandBuffer, depthClampMode,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetDepthClampRangeEXT, commandBuffer, depthClampMode,
+                   pDepthClampRange);
+ }
+
+@@ -5465,6 +5439,6 @@
+ vn_CmdSetAttachmentFeedbackLoopEnableEXT(VkCommandBuffer commandBuffer,
+                                          VkImageAspectFlags aspectMask)
+ {
+-   VN_CMD_ENQUEUE(vkCmdSetAttachmentFeedbackLoopEnableEXT, commandBuffer,
++   VN_CMD_ENQUEUE_STATE(vkCmdSetAttachmentFeedbackLoopEnableEXT, commandBuffer,
+                   aspectMask);
+ }

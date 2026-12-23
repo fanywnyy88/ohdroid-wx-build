@@ -1,0 +1,429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Mon, 7 Dec 2026 01:06:26 +0800
+Subject: [PATCH] android: restore ashmem for OpenHarmony shared result sets
+
+Port the shmem-backed ashmem implementation from HarmonyMac 34b2b9d29811cdcc39c642c8fb90b861fe601a6d, ports/kernel/ashmem/hmos_ashmem.c and ashmem-uapi.h. Linux 6.18 shmem uses the VMA mmap hook. Use that hook, retain mapping permissions and file lifetime, and handle the 32-bit size and protection ioctls.
+
+OpenHarmony relational database queries allocate a SharedBlock using /dev/ashmem. Without it, AccessToken reports no HAP records even when the database persisted the tokens, causing AppSpawn to reject SceneBoard.
+---
+ drivers/android/Kconfig     |   7 +
+ drivers/android/Makefile    |   1 +
+ drivers/android/ashmem.c    | 319 ++++++++++++++++++++++++++++++++++++
+ include/uapi/linux/ashmem.h |  54 ++++++
+ 4 files changed, 381 insertions(+)
+ create mode 100644 drivers/android/ashmem.c
+ create mode 100644 include/uapi/linux/ashmem.h
+
+diff --git a/drivers/android/Kconfig b/drivers/android/Kconfig
+index e2e402c9d1759c81591473ad02ab7ad011bc61d0..b1cfc34c5d1bbc579bcf0ae0660813b7b8b469ba 100644
+--- a/drivers/android/Kconfig
++++ b/drivers/android/Kconfig
+@@ -1,6 +1,13 @@
+ # SPDX-License-Identifier: GPL-2.0
+ menu "Android"
+ 
++config ASHMEM
++	bool "Android anonymous shared memory"
++	depends on MMU && SHMEM
++	help
++	  Provide /dev/ashmem for platforms using the Android anonymous
++	  shared memory ioctl ABI.
++
+ config ANDROID_BINDER_IPC
+ 	bool "Android Binder IPC Driver"
+ 	depends on MMU
+diff --git a/drivers/android/Makefile b/drivers/android/Makefile
+index e0c650d3898edeefd66c7d04c28bd1d0f49a76c9..8e0e9a597c291a93776de95b7fbba10b687e58e8 100644
+--- a/drivers/android/Makefile
++++ b/drivers/android/Makefile
+@@ -5,3 +5,4 @@ obj-$(CONFIG_ANDROID_BINDERFS)		+= binderfs.o
+ obj-$(CONFIG_ANDROID_BINDER_IPC)	+= binder.o binder_alloc.o binder_netlink.o
+ obj-$(CONFIG_ANDROID_BINDER_ALLOC_KUNIT_TEST)	+= tests/
+ obj-$(CONFIG_ANDROID_BINDER_IPC_RUST)	+= binder/
++obj-$(CONFIG_ASHMEM)			+= ashmem.o
+diff --git a/drivers/android/ashmem.c b/drivers/android/ashmem.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..273f2d187bd5c410753715e1fcb53bc4b5166dce
+--- /dev/null
++++ b/drivers/android/ashmem.c
+@@ -0,0 +1,319 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Ashmem ABI backed by shmem.
++ * Adapted from HarmonyMac commit 34b2b9d29811cdcc39c642c8fb90b861fe601a6d,
++ * ports/kernel/ashmem/hmos_ashmem.c.
++ * Explicit unpin/pin/purge is supported. No background shrinker is installed;
++ * Unpinned pages can be discarded through the purge ioctl.
++ * Huawei's separate CONFIG_PURGEABLE_ASHMEM extension is not advertised.
++ */
++#include <linux/bitmap.h>
++#include <linux/capability.h>
++#include <linux/compat.h>
++#include <linux/falloc.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/list.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/shmem_fs.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <uapi/linux/ashmem.h>
++
++#define ASHMEM_PROT (PROT_READ | PROT_WRITE | PROT_EXEC)
++
++struct hmos_area {
++	struct list_head entry;
++	struct mutex lock;
++	char name[ASHMEM_NAME_LEN];
++	unsigned long size;
++	unsigned long prot;
++	struct file *backing;
++	unsigned long *unpinned;
++	unsigned long *purged;
++	unsigned int pages;
++};
++
++static LIST_HEAD(areas);
++static DEFINE_MUTEX(areas_lock);
++
++static int hmos_open(struct inode *inode, struct file *file)
++{
++	struct hmos_area *area = kzalloc(sizeof(*area), GFP_KERNEL_ACCOUNT);
++	if (!area)
++		return -ENOMEM;
++	mutex_init(&area->lock);
++	strscpy(area->name, ASHMEM_NAME_DEF, sizeof(area->name));
++	area->prot = ASHMEM_PROT;
++	file->private_data = area;
++	mutex_lock(&areas_lock);
++	list_add_tail(&area->entry, &areas);
++	mutex_unlock(&areas_lock);
++	return 0;
++}
++
++static int hmos_release(struct inode *inode, struct file *file)
++{
++	struct hmos_area *area = file->private_data;
++	mutex_lock(&areas_lock);
++	list_del(&area->entry);
++	mutex_unlock(&areas_lock);
++	if (area->backing)
++		fput(area->backing);
++	bitmap_free(area->unpinned);
++	bitmap_free(area->purged);
++	kfree(area);
++	return 0;
++}
++
++static int hmos_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct hmos_area *area = file->private_data;
++	unsigned long pages;
++	unsigned long length = vma_pages(vma);
++	int ret = 0;
++
++	mutex_lock(&area->lock);
++	pages = DIV_ROUND_UP(area->size, PAGE_SIZE);
++	if (!pages || vma->vm_pgoff > pages || length > pages - vma->vm_pgoff) {
++		ret = -EINVAL;
++		goto out;
++	}
++	if (((vma->vm_flags & VM_READ) && !(area->prot & PROT_READ)) ||
++		((vma->vm_flags & VM_WRITE) && !(area->prot & PROT_WRITE)) ||
++		((vma->vm_flags & VM_EXEC) && !(area->prot & PROT_EXEC))) {
++		ret = -EPERM;
++		goto out;
++	}
++	if (!(area->prot & PROT_READ))
++		vm_flags_clear(vma, VM_MAYREAD);
++	if (!(area->prot & PROT_WRITE))
++		vm_flags_clear(vma, VM_MAYWRITE);
++	if (!(area->prot & PROT_EXEC))
++		vm_flags_clear(vma, VM_MAYEXEC);
++
++	if (!area->backing) {
++		area->backing = shmem_file_setup(area->name, area->size, VM_NORESERVE);
++		if (IS_ERR(area->backing)) {
++			ret = PTR_ERR(area->backing);
++			area->backing = NULL;
++			goto out;
++		}
++	}
++
++	ret = vfs_mmap(area->backing, vma);
++	if (!ret)
++		vma_set_file(vma, area->backing);
++out:
++	mutex_unlock(&area->lock);
++	return ret;
++}
++
++static ssize_t hmos_read_iter(struct kiocb *iocb, struct iov_iter *to)
++{
++	struct hmos_area *area = iocb->ki_filp->private_data;
++	struct file *backing;
++	struct kiocb inner;
++	ssize_t ret;
++	mutex_lock(&area->lock);
++	backing = area->backing ? get_file(area->backing) : NULL;
++	mutex_unlock(&area->lock);
++	if (!backing)
++		return -EBADF;
++	init_sync_kiocb(&inner, backing);
++	inner.ki_pos = iocb->ki_pos;
++	ret = backing->f_op->read_iter ? backing->f_op->read_iter(&inner, to) : -EOPNOTSUPP;
++	iocb->ki_pos = inner.ki_pos;
++	fput(backing);
++	return ret;
++}
++
++static loff_t hmos_llseek(struct file *file, loff_t offset, int origin)
++{
++	struct hmos_area *area = file->private_data;
++	return fixed_size_llseek(file, offset, origin, READ_ONCE(area->size));
++}
++
++static int prepare_bitmaps(struct hmos_area *area)
++{
++	unsigned long pages = DIV_ROUND_UP(area->size, PAGE_SIZE);
++	if (!pages || pages > UINT_MAX)
++		return -EINVAL;
++	if (area->unpinned)
++		return 0;
++	area->unpinned = bitmap_zalloc(pages, GFP_KERNEL_ACCOUNT);
++	area->purged = bitmap_zalloc(pages, GFP_KERNEL_ACCOUNT);
++	if (!area->unpinned || !area->purged) {
++		bitmap_free(area->unpinned);
++		bitmap_free(area->purged);
++		area->unpinned = area->purged = NULL;
++		return -ENOMEM;
++	}
++	area->pages = pages;
++	return 0;
++}
++
++static long pin_range(struct hmos_area *area, unsigned int cmd, unsigned long arg)
++{
++	struct ashmem_pin pin;
++	unsigned long begin, end, length, bytes;
++	int ret;
++	if (copy_from_user(&pin, (void __user *)arg, sizeof(pin)))
++		return -EFAULT;
++	if (!area->backing)
++		return -EINVAL;
++	length = ALIGN(area->size, PAGE_SIZE);
++	if (pin.offset > length)
++		return -EINVAL;
++	bytes = pin.len ? pin.len : length - pin.offset;
++	if (!IS_ALIGNED(pin.offset, PAGE_SIZE) ||
++		!IS_ALIGNED(bytes, PAGE_SIZE) ||
++		bytes > length - pin.offset)
++		return -EINVAL;
++	begin = pin.offset >> PAGE_SHIFT;
++	end = ((unsigned long)pin.offset + bytes) >> PAGE_SHIFT;
++	ret = prepare_bitmaps(area);
++	if (ret)
++		return ret;
++	if (cmd == ASHMEM_GET_PIN_STATUS)
++		return find_next_bit(area->unpinned, end, begin) < end ?
++			ASHMEM_IS_UNPINNED : ASHMEM_IS_PINNED;
++	if (cmd == ASHMEM_UNPIN) {
++		bitmap_set(area->unpinned, begin, end - begin);
++		return 0;
++	}
++	ret = find_next_bit(area->purged, end, begin) < end ? ASHMEM_WAS_PURGED : ASHMEM_NOT_PURGED;
++	bitmap_clear(area->unpinned, begin, end - begin);
++	bitmap_clear(area->purged, begin, end - begin);
++	return ret;
++}
++
++static long purge_all(void)
++{
++	struct hmos_area *area;
++	unsigned long total = 0;
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	mutex_lock(&areas_lock);
++	list_for_each_entry(area, &areas, entry) {
++		unsigned long first = 0;
++		mutex_lock(&area->lock);
++		if (!area->backing || !area->unpinned)
++			goto next;
++		while ((first = find_next_bit(area->unpinned, area->pages, first)) < area->pages) {
++			unsigned long end = find_next_zero_bit(area->unpinned, area->pages, first);
++			int ret = vfs_fallocate(area->backing, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
++								   (loff_t)first << PAGE_SHIFT,
++								   (loff_t)(end - first) << PAGE_SHIFT);
++			if (!ret) {
++				bitmap_set(area->purged, first, end - first);
++				total += end - first;
++			}
++			first = end;
++		}
++next:
++		mutex_unlock(&area->lock);
++	}
++	mutex_unlock(&areas_lock);
++	return total;
++}
++
++static long hmos_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct hmos_area *area = file->private_data;
++	long ret = 0;
++	if (cmd == ASHMEM_PURGE_ALL_CACHES)
++		return purge_all();
++	mutex_lock(&area->lock);
++	switch (cmd) {
++	case ASHMEM_SET_NAME:
++		if (area->backing) {
++			ret = -EINVAL;
++			break;
++		}
++		ret = strncpy_from_user(area->name, (void __user *)arg, sizeof(area->name) - 1);
++		area->name[sizeof(area->name) - 1] = '\0';
++		if (ret >= 0)
++			ret = 0;
++		break;
++	case ASHMEM_GET_NAME:
++		ret = copy_to_user((void __user *)arg, area->name, sizeof(area->name)) ? -EFAULT : 0;
++		break;
++	case ASHMEM_SET_SIZE:
++		if (area->backing || area->unpinned || arg > MAX_LFS_FILESIZE - PAGE_SIZE)
++			ret = -EINVAL;
++		else
++			area->size = arg;
++		break;
++	case ASHMEM_GET_SIZE:
++		ret = area->size;
++		break;
++	case ASHMEM_SET_PROT_MASK:
++		if ((arg & ~ASHMEM_PROT) || (arg & ~area->prot))
++			ret = -EINVAL;
++		else
++			area->prot = arg;
++		break;
++	case ASHMEM_GET_PROT_MASK:
++		ret = area->prot;
++		break;
++	case ASHMEM_PIN:
++	case ASHMEM_UNPIN:
++	case ASHMEM_GET_PIN_STATUS:
++		ret = pin_range(area, cmd, arg);
++		break;
++	default:
++		ret = -ENOTTY;
++	}
++	mutex_unlock(&area->lock);
++	return ret;
++}
++
++#ifdef CONFIG_COMPAT
++static long hmos_compat_ioctl(struct file *file, unsigned int cmd,
++							 unsigned long arg)
++{
++	switch (cmd) {
++	case _IOW(__ASHMEMIOC, 3, compat_size_t):
++		return hmos_ioctl(file, ASHMEM_SET_SIZE, arg);
++	case _IOW(__ASHMEMIOC, 5, compat_ulong_t):
++		return hmos_ioctl(file, ASHMEM_SET_PROT_MASK, arg);
++	case ASHMEM_SET_NAME:
++	case ASHMEM_GET_NAME:
++	case ASHMEM_PIN:
++	case ASHMEM_UNPIN:
++	case ASHMEM_GET_PIN_STATUS:
++		arg = (unsigned long)compat_ptr(arg);
++		break;
++	}
++	return hmos_ioctl(file, cmd, arg);
++}
++#endif
++
++static const struct file_operations hmos_fops = {
++	.owner = THIS_MODULE,
++	.open = hmos_open,
++	.release = hmos_release,
++	.unlocked_ioctl = hmos_ioctl,
++#ifdef CONFIG_COMPAT
++	.compat_ioctl = hmos_compat_ioctl,
++#endif
++	.mmap = hmos_mmap,
++	.read_iter = hmos_read_iter,
++	.llseek = hmos_llseek,
++};
++
++static struct miscdevice hmos_device = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "ashmem",
++	.fops = &hmos_fops,
++	.mode = 0666,
++};
++
++module_misc_device(hmos_device);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Android ashmem ABI using shmem");
+diff --git a/include/uapi/linux/ashmem.h b/include/uapi/linux/ashmem.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d4673b609d6d9ccb830e56346e7a439aedc9d25
+--- /dev/null
++++ b/include/uapi/linux/ashmem.h
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: GPL-2.0 OR Apache-2.0 */
++/*
++ * drivers/staging/android/uapi/ashmem.h
++ *
++ * Copyright 2008 Google Inc.
++ * Author: Robert Love
++ */
++
++#ifndef _UAPI_LINUX_ASHMEM_H
++#define _UAPI_LINUX_ASHMEM_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define ASHMEM_NAME_LEN		256
++
++#define ASHMEM_NAME_DEF		"dev/ashmem"
++
++/* Return values from ASHMEM_PIN: Was the mapping purged while unpinned? */
++#define ASHMEM_NOT_PURGED	0
++#define ASHMEM_WAS_PURGED	1
++
++/* Return values from ASHMEM_GET_PIN_STATUS: Is the mapping pinned? */
++#define ASHMEM_IS_UNPINNED	0
++#define ASHMEM_IS_PINNED	1
++
++struct ashmem_pin {
++	__u32 offset;	/* offset into region, in bytes, page-aligned */
++	__u32 len;	/* length forward from offset, in bytes, page-aligned */
++};
++
++#define __ASHMEMIOC		0x77
++
++#define ASHMEM_SET_NAME		_IOW(__ASHMEMIOC, 1, char[ASHMEM_NAME_LEN])
++#define ASHMEM_GET_NAME		_IOR(__ASHMEMIOC, 2, char[ASHMEM_NAME_LEN])
++#define ASHMEM_SET_SIZE		_IOW(__ASHMEMIOC, 3, size_t)
++#define ASHMEM_GET_SIZE		_IO(__ASHMEMIOC, 4)
++#define ASHMEM_SET_PROT_MASK	_IOW(__ASHMEMIOC, 5, unsigned long)
++#define ASHMEM_GET_PROT_MASK	_IO(__ASHMEMIOC, 6)
++#define ASHMEM_PIN		_IOW(__ASHMEMIOC, 7, struct ashmem_pin)
++#define ASHMEM_UNPIN		_IOW(__ASHMEMIOC, 8, struct ashmem_pin)
++#define ASHMEM_GET_PIN_STATUS	_IO(__ASHMEMIOC, 9)
++#define ASHMEM_PURGE_ALL_CACHES	_IO(__ASHMEMIOC, 10)
++
++#ifdef CONFIG_PURGEABLE_ASHMEM
++#define PM_SUCCESS 0
++#define PM_FAIL	1
++
++#define ASHMEM_SET_PURGEABLE				_IO(__ASHMEMIOC, 11)
++#define ASHMEM_GET_PURGEABLE				_IO(__ASHMEMIOC, 12)
++#define PURGEABLE_ASHMEM_IS_PURGED			_IO(__ASHMEMIOC, 13)
++#define PURGEABLE_ASHMEM_REBUILD_SUCCESS	_IO(__ASHMEMIOC, 14)
++#endif
++#endif	/* _UAPI_LINUX_ASHMEM_H */

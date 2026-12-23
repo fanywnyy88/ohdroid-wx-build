@@ -1,0 +1,212 @@
+diff --git a/darwin/cpu/x86_64/code_page_digest.hpp b/darwin/cpu/x86_64/code_page_digest.hpp
+index 66ea93b5fe4aec5f5245c4e60ea2212500271d67..1acd3ec0a29dff28948e4aac386276d8b63b9d2b 100644
+--- a/darwin/cpu/x86_64/code_page_digest.hpp
++++ b/darwin/cpu/x86_64/code_page_digest.hpp
+@@ -1,8 +1,13 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #pragma once
+ 
++#ifdef __OHOS__
++#include <CryptoArchitectureKit/crypto_digest.h>
++#else
+ #include <CommonCrypto/CommonDigest.h>
++#endif
+ 
++#include <algorithm>
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
+@@ -35,8 +40,28 @@ inline constexpr std::size_t code_page_size = 4096;
+ [[nodiscard]] inline std::uint64_t code_page_digest(
+ 	std::span<const std::byte, code_page_size> page) noexcept
+ {
++#ifdef __OHOS__
++	OH_CryptoDigest *digest = nullptr;
++	if (OH_CryptoDigest_Create("SHA256", &digest) != CRYPTO_SUCCESS)
++		return 0;
++	Crypto_DataBlob source{
++		const_cast<std::uint8_t *>(reinterpret_cast<const std::uint8_t *>(page.data())),
++		page.size()};
++	Crypto_DataBlob result{};
++	const bool ok = OH_CryptoDigest_Update(digest, &source) == CRYPTO_SUCCESS &&
++		OH_CryptoDigest_Final(digest, &result) == CRYPTO_SUCCESS &&
++		result.data != nullptr && result.len == 32;
++	std::array<unsigned char, 8> hash{};
++	if (ok)
++		std::copy_n(result.data, hash.size(), hash.begin());
++	OH_Crypto_FreeDataBlob(&result);
++	OH_DigestCrypto_Destroy(digest);
++	if (!ok)
++		return 0;
++#else
+ 	std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> hash;
+ 	CC_SHA256(page.data(), static_cast<CC_LONG>(page.size()), hash.data());
++#endif
+ 	std::uint64_t value = 0;
+ 	for (std::size_t index = 0; index < 8; ++index)
+ 		value = (value << 8U) | hash[index];
+diff --git a/darwin/cpu/x86_64/jit/fex_engine.cpp b/darwin/cpu/x86_64/jit/fex_engine.cpp
+index 626d37bb9803a894fc1199a27da05f01cf781294..82efe971cd5a5cc5629e98e5fcb38844cf33dea8 100644
+--- a/darwin/cpu/x86_64/jit/fex_engine.cpp
++++ b/darwin/cpu/x86_64/jit/fex_engine.cpp
+@@ -31,11 +31,16 @@
+ #include <array>
+ #include <atomic>
+ #include <cerrno>
++#include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <fcntl.h>
++#ifdef __APPLE__
+ #include <mach/mach_time.h>
++#else
++#include <thread>
++#endif
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
+@@ -120,7 +125,7 @@ void initialize_fex_once()
+ 	std::call_once(once, [] {
+ 		LogMan::Msg::InstallHandler(fex_message);
+ 		LogMan::Throw::InstallHandler(fex_throw);
+-		/* FEXCore maps no executable memory of its own on Apple: the one
++		/* FEXCore delegates executable memory to the embedder: the one
+ 		 * owner in this process serves its code buffers. */
+ 		if (::uml::cpu::jit_memory::debugger_route()) {
+ 			/* A region is a fixed budget written through an alias the
+@@ -156,6 +161,7 @@ void initialize_fex_once()
+ 		/* No second-level lookup cache: its reservation and backing are
+ 		 * address space and memory the engine never uses. */
+ 		Set(C::CONFIG_DISABLEL2CACHE, "1");
++		Set(C::CONFIG_DISKCACHE, "0");
+ 	});
+ }
+ 
+@@ -206,9 +212,22 @@ void initialize_fex_once()
+ 	return features;
+ }
+ 
+-[[nodiscard]] __uint128_t guest_cpuid(void *, std::uint64_t function, std::uint64_t leaf)
++[[nodiscard]] __uint128_t guest_cpuid(void *opaque, std::uint64_t function, std::uint64_t leaf)
+ {
+-	const auto result = cpuid(static_cast<std::uint32_t>(function), static_cast<std::uint32_t>(leaf));
++	const auto &features = *static_cast<const FEXCore::HostFeatures *>(opaque);
++	const auto eax = static_cast<std::uint32_t>(function);
++	const auto ecx = static_cast<std::uint32_t>(leaf);
++	auto result = cpuid(eax, ecx);
++	/* The shared CPUID model also serves the gadget executor. Intersect the
++	 * crypto bits with what the FEX opcode dispatcher can translate here. */
++	if (eax == 1U) {
++		if (!features.SupportsAES)
++			result.ecx &= ~(1U << 25U);
++		if (!features.SupportsPMULL_128Bit)
++			result.ecx &= ~(1U << 1U);
++	}
++	if (eax == 7U && ecx == 0U && !features.SupportsSHA)
++		result.ebx &= ~(1U << 29U);
+ 	const std::uint64_t low = result.eax | (static_cast<std::uint64_t>(result.ebx) << 32U);
+ 	const std::uint64_t high = result.ecx | (static_cast<std::uint64_t>(result.edx) << 32U);
+ 	return (static_cast<__uint128_t>(high) << 64U) | low;
+@@ -941,8 +960,8 @@ bool Space::hold_code_page(std::uint64_t page) noexcept
+ 			registry->remove(page);
+ 			/* An expired epoch can refuse every retry immediately. Pause
+ 			 * before reporting the retryable fault, with our epoch even
+-			 * and the registry unlocked. The Mach wait allows hibernate
+-			 * to suspend this thread while it sleeps. */
++			 * and the registry unlocked. */
++#ifdef __APPLE__
+ 			mach_timebase_info_data_t base{};
+ 			(void)mach_timebase_info(&base);
+ 			const auto deadline = mach_absolute_time() +
+@@ -950,6 +969,9 @@ bool Space::hold_code_page(std::uint64_t page) noexcept
+ 			while (mach_wait_until(deadline) == KERN_ABORTED &&
+ 			       mach_absolute_time() < deadline) {
+ 			}
++#else
++			std::this_thread::sleep_for(std::chrono::milliseconds{1});
++#endif
+ 			return false;
+ 		}
+ 		try {
+@@ -1121,6 +1143,8 @@ std::optional<FEXCore::ExecutableFileSectionInfo> EmbeddedSyscallHandler::Lookup
+ 	 * what the map records. */
+ 	const auto digest = code_page_digest(
+ 		std::span<const std::byte, code_page_size>{host, code_page_size});
++	if (digest == 0)
++		return std::nullopt;
+ 	try {
+ 		const auto *file = recorder->file_of(digest);
+ 		if (file == nullptr)
+@@ -2105,7 +2129,7 @@ Space *FexEngine::Impl::create(unsigned long generation, ExecutionMode mode, boo
+ 	space->thread->CallRetStackBase = space->callret.data();
+ 	frame->State.callret_sp = space->callret.middle();
+ 	auto &pointers = frame->Pointers;
+-	pointers.CPUIDObj = 0;
++	pointers.CPUIDObj = reinterpret_cast<uint64_t>(&host_features);
+ 	pointers.CPUIDFunction = reinterpret_cast<uint64_t>(&guest_cpuid);
+ 	pointers.XCRFunction = reinterpret_cast<uint64_t>(&guest_xgetbv);
+ 	pointers.EmbedderTLBMissHelper = reinterpret_cast<uint64_t>(&embedder_tlb_miss);
+diff --git a/darwin/runtime/x86_jit_runtime.cpp b/darwin/runtime/x86_jit_runtime.cpp
+index bcec51f6c91af52f6df834107752af18d0b8db9e..16c1236625721db45b990967b9521a1dcccbdcee 100644
+--- a/darwin/runtime/x86_jit_runtime.cpp
++++ b/darwin/runtime/x86_jit_runtime.cpp
+@@ -7,7 +7,7 @@
+ #include "cpu/x86_64/jit/fex_engine.hpp"
+ #include "cpu/x86_64/jit/jit_cache_geometry.hpp"
+ #include "cpu/x86_64/jit/jit_memory_preparation.hpp"
+-#include "platform/apple/host_features.hpp"
++#include "x86_fex_host.h"
+ #include "runtime/x86_jit_sync.hpp"
+ #include "runtime/x86_runtime_support.hpp"
+ #include "uml_darwin_static_mmu.h"
+@@ -40,7 +40,7 @@ bool x86_jit_available() noexcept
+ 	 * a debugger prepares it, so a question asked before that must not be
+ 	 * the answer for the rest of the process. */
+ 	static const bool host_supported = x86_64::jit::fex_engine_host_supported(
+-		::uml::platform::apple::probed_host_capabilities());
++		::uml::ohos::x86_fex_host_capabilities());
+ 	return host_supported && x86_64::jit::jit_memory_ready();
+ }
+ 
+@@ -64,7 +64,7 @@ std::size_t x86_jit_preparation_region_bytes(std::size_t budget,
+ 	unsigned executors, std::size_t per_executor_bytes) noexcept
+ {
+ 	return x86_jit_prepare_memory_on(
+-		::uml::platform::apple::probed_host_capabilities(), total_bytes,
++		::uml::ohos::x86_fex_host_capabilities(), total_bytes,
+ 		executors, per_executor_bytes);
+ }
+ 
+@@ -85,7 +85,7 @@ bool x86_jit_memory_prepared_for(std::size_t total_bytes, unsigned executors,
+ 	std::size_t per_executor_bytes) noexcept
+ {
+ 	return x86_jit_memory_prepared_for_on(
+-		::uml::platform::apple::probed_host_capabilities(), total_bytes,
++		::uml::ohos::x86_fex_host_capabilities(), total_bytes,
+ 		executors, per_executor_bytes);
+ }
+ 
+@@ -128,7 +128,7 @@ X86JitEngineStatus x86_jit_ensure_engine(X86JitEngine &engine) noexcept
+ 	options.generation_live = &x86_generation_live;
+ 	options.translated_store = x86_64::jit::process_jit_cache_registry().store();
+ 	engine.reset(new (std::nothrow) x86_64::jit::FexEngine(
+-		::uml::platform::apple::probed_host_capabilities(), options));
++		::uml::ohos::x86_fex_host_capabilities(), options));
+ 	if (!engine) {
+ 		x86_64::jit::release_jit_executor();
+ 		return X86JitEngineStatus::out_of_memory;
+@@ -148,11 +148,11 @@ X86RunResult run_x86_jit(x86_64::CpuState &cpu, StaticGuestMemory &memory,
+ 	case X86JitEngineStatus::ready:
+ 		break;
+ 	case X86JitEngineStatus::unavailable:
+-		std::fputs("Darwin x86 runtime: this host cannot run the "
++		std::fputs("OHOS x86 runtime: this host cannot run the "
+ 			"x86-64 JIT\n", stderr);
+ 		return run;
+ 	case X86JitEngineStatus::no_room:
+-		std::fputs("Darwin x86 runtime: the executable memory the "
++		std::fputs("OHOS x86 runtime: the executable memory the "
+ 			"x86-64 JIT was prepared with holds no more engines\n",
+ 			stderr);
+ 		return run;

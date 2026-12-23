@@ -1,0 +1,11 @@
+{
+  "float": [
+    { "name": "font_caption", "value": "10fp" },
+    { "name": "font_footnote", "value": "12fp" },
+    { "name": "font_body_small", "value": "13fp" },
+    { "name": "font_body", "value": "15fp" },
+    { "name": "font_title", "value": "16fp" },
+    { "name": "font_heading", "value": "18fp" },
+    { "name": "font_display", "value": "22fp" }
+  ]
+}

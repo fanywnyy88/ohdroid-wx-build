@@ -1,0 +1,204 @@
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -110,6 +110,7 @@
+    VkPipeline vertex_statistics;
+    struct vn_tess_execution *tess_execution;
+    VkPipeline ordered_instance_pipeline;
++   VkPipeline ordered_draw_index_pipeline;
+    struct vn_pipeline_layout *ordered_instance_layout;
+    bool ordered_batch_capable;
+    struct vn_pipeline_layout *fragment_statistics_layout;
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -35,6 +35,7 @@
+ #include "vn_render_pass.h"
+
+ #include "vn_ordered_instance.inc"
++#include "vn_tess_execution.h"
+
+ /**
+  * Fields in the VkGraphicsPipelineCreateInfo pNext chain that we must track
+@@ -3277,6 +3278,8 @@
+       vn_DestroyPipeline(device, pipeline->ordered_instance_pipeline, pAllocator);
+    if (pipeline->ordered_instance_layout)
+       vn_pipeline_layout_unref(dev, pipeline->ordered_instance_layout);
++   if (pipeline->ordered_draw_index_pipeline)
++      vn_DestroyPipeline(device, pipeline->ordered_draw_index_pipeline, pAllocator);
+    if (pipeline->fragment_statistics)
+       vn_DestroyPipeline(device, pipeline->fragment_statistics, pAllocator);
+    if (pipeline->fragment_statistics_layout)
+@@ -3960,10 +3963,10 @@
+ }
+
+ static void
+-vn_pipeline_create_ordered_instance(struct vn_device *dev, VkPipelineCache cache,
+-                                     const VkGraphicsPipelineCreateInfo *info,
+-                                     const VkAllocationCallbacks *alloc,
+-                                     struct vn_pipeline *pipeline)
++vn_pipeline_create_ordered_variant(struct vn_device *dev, VkPipelineCache cache,
++                                   const VkGraphicsPipelineCreateInfo *info,
++                                   const VkAllocationCallbacks *alloc,
++                                   struct vn_pipeline *pipeline, bool draw_index)
+ {
+    if (!info->stageCount || !info->layout ||
+        (vn_pipeline_create_flags2(info->pNext, info->flags) &
+@@ -3996,10 +3999,14 @@
+       .codeSize = module ? module->code_size : inline_code ? inline_code->codeSize : 0,
+    };
+    VkShaderModuleCreateInfo instrumented;
+-   VkResult result = vn_ordered_instance_variant(
+-      &source, stage->pName, extended ? extended->ordered_instance_set : 0, &instrumented);
++   const uint32_t set = extended ? extended->ordered_instance_set : 0;
++   const uint32_t index_offset = offsetof(struct vn_tess_count_indirect, draw_index);
++   VkResult result = draw_index
++      ? vn_ordered_uniform_builtin(&source, stage->pName, SpvBuiltInDrawIndex, set, index_offset, &instrumented)
++      : vn_ordered_instance_variant(&source, stage->pName, set, &instrumented);
+    if (result == VK_NOT_READY) {
+-      pipeline->ordered_batch_capable = true;
++      if (!draw_index)
++         pipeline->ordered_batch_capable = true;
+       return;
+    }
+    if (result != VK_SUCCESS)
+@@ -4029,7 +4036,14 @@
+    variant.pStages = stages;
+    VkPipeline companion = VK_NULL_HANDLE;
+    result = vn_create_graphics_pipelines(device, cache, 1, &variant, alloc, &companion, true, NULL);
+-   if (result == VK_SUCCESS) {
++   if (result == VK_SUCCESS && draw_index) {
++      /* Fallback binds the appended DrawIndex set even on a layout
++       * without application push descriptors or push constants. */
++      struct vn_pipeline *draw_index_pipeline = vn_pipeline_from_handle(companion);
++      if (!draw_index_pipeline->layout)
++         draw_index_pipeline->layout = vn_pipeline_layout_ref(dev, extended);
++      pipeline->ordered_draw_index_pipeline = companion;
++   } else if (result == VK_SUCCESS) {
+       pipeline->ordered_instance_pipeline = companion;
+       pipeline->ordered_instance_layout = vn_pipeline_layout_ref(dev, extended);
+       pipeline->ordered_batch_capable = true;
+@@ -4040,7 +4054,6 @@
+    vn_destroy_shader_module(dev, shader, shader_alloc);
+ }
+
+-#include "vn_tess_execution.h"
+ #include "vn_tess_execution_pipeline.inc"
+
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -4077,8 +4090,12 @@
+             }
+             if (VN_DEBUG(TESS_EXECUTION))
+                vn_tess_execution_create(dev, pipelineCache, &pCreateInfos[i], pAllocator, pipeline);
+-            if (dev->ordered_instance_set_layout)
+-               vn_pipeline_create_ordered_instance(dev, pipelineCache, &infos[i], pAllocator, pipeline);
++            if (dev->ordered_instance_set_layout) {
++               vn_pipeline_create_ordered_variant(dev, pipelineCache, &infos[i], pAllocator, pipeline, false);
++               if (VN_DEBUG(ORDERED_COUNT) && pipeline->vertex_statistics &&
++                   !pipeline->assembly.vertex_without_draw_index)
++                  vn_pipeline_create_ordered_variant(dev, pipelineCache, &infos[i], pAllocator, pipeline, true);
++            }
+          }
+       }
+    } else {
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -2164,6 +2164,7 @@
+    VkBuffer buffer;
+    VkDeviceSize offset;
+    uint32_t draw_index;
++   VkDescriptorSet draw_index_set;
+ };
+
+ static void
+@@ -2172,14 +2173,19 @@
+                                     const struct vn_vertex_replay_job *job,
+                                     const struct vn_vertex_indirect_control *control)
+ {
+-   const VkBufferCopy copy = {
+-      .srcOffset = source->offset,
+-      .dstOffset = control->commands * sizeof(uint32_t),
+-      .size = control->indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand),
++   const VkDeviceSize commands = control->commands * sizeof(uint32_t);
++   const VkBufferCopy copies[] = {
++      { .srcOffset = source->offset,
++        .dstOffset = commands,
++        .size = control->indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand) },
++      { .srcOffset = offsetof(struct vn_tess_count_indirect, draw_index),
++        .dstOffset = commands + offsetof(struct vn_vertex_indirect_commands, dispatch),
++        .size = sizeof(uint32_t) },
+    };
+    vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+-   VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, source->buffer, job->buffer, 1, &copy);
++   VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, source->buffer, job->buffer,
++                  source->draw_index_set ? 2 : 1, copies);
+    vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_COMPUTE, dev->vertex_indirect_pipeline);
+@@ -2373,6 +2379,7 @@
+    VkDeviceSize commands_offset = 0;
+    if (source) {
+       indirect.draw_index = source->draw_index;
++      indirect.draw_index_from_buffer = source->draw_index_set != VK_NULL_HANDLE;
+       commands_offset = indirect.commands * sizeof(uint32_t);
+       vn_cmd_prepare_indirect_vertex_draw(handle, dev, source, job, &indirect);
+    } else {
+@@ -2489,10 +2496,19 @@
+                      draw->indexed ? 0 : draw->first_vertex, draw->first_instance);
+    }
+    vn_cmd_end_geometry_output(handle, cmd, geometry);
+-   VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS, render->pipeline);
++   const VkPipeline fallback_pipeline = source && source->draw_index_set
++      ? builder->assembly_pipeline->ordered_draw_index_pipeline : render->pipeline;
++   VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS, fallback_pipeline);
+    /* An oversized indirect draw executes the original shaders. Only the
+     * argument matching the GPU capacity check has a nonzero count. */
+    if (source && pipeline->optional) {
++      if (source->draw_index_set) {
++         const struct vn_pipeline *native = vn_pipeline_from_handle(fallback_pipeline);
++         struct vn_pipeline_layout *layout = native->layout;
++         VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_GRAPHICS,
++                        vn_pipeline_layout_to_handle(layout), layout->ordered_instance_set, 1,
++                        &source->draw_index_set, 0, NULL);
++      }
+       const VkDeviceSize fallback = commands_offset + offsetof(struct vn_vertex_indirect_commands, fallback);
+       if (draw->indexed)
+          VN_CMD_ENQUEUE(vkCmdDrawIndexedIndirect, handle, job->buffer, fallback, 1, 0);
+@@ -3140,7 +3156,9 @@
+
+    for (uint32_t i = 0; i < count; i++) {
+       struct vn_vertex_replay_draw draw = { .indexed = indexed };
+-      const struct vn_vertex_indirect_source source = { buffer, offset + (VkDeviceSize)i * stride, i };
++      const struct vn_vertex_indirect_source source = {
++         .buffer = buffer, .offset = offset + (VkDeviceSize)i * stride, .draw_index = i,
++      };
+       if (!vn_cmd_replay_vertex_draw(handle, &draw, 0, &source)) {
+          if (!i)
+             return false;
+@@ -3705,8 +3723,9 @@
+    builder->render_area = source->render_area;
+
+    vn_CmdResetQueryPool(handle, cut->ordinary_statistics, 0, 1);
+-   vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+-                                VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
++   vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_HOST_BIT,
++                                VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
++                                VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT);
+    vn_ordered_record_resume(handle, &cmd->xfb);
+    builder->in_render_pass = true;
+    vn_CmdBeginQuery(handle, cut->ordinary_statistics, 0, 0);
+@@ -3717,9 +3736,12 @@
+       .count = 1,
+       .indexed = indexed,
+    };
+-   if (!vn_cmd_prepare_indirect_statistics(handle, &draw) ||
+-       !vn_cmd_replay_vertex_indirect(handle, draw.buffer, draw.offset, 1, 0, indexed) ||
+-       builder->statistics_unavailable) {
++   const struct vn_vertex_indirect_source indirect = {
++      .buffer = draw.buffer, .offset = draw.offset, .draw_index_set = cut->instance_set,
++   };
++   struct vn_vertex_replay_draw replay = { .indexed = indexed };
++   if (!vn_cmd_prepare_indirect_statistics(handle, &draw) || !cmd->vertex_replay.pipeline ||
++       !vn_cmd_replay_vertex_draw(handle, &replay, 0, &indirect) || builder->statistics_unavailable) {
+       result = vk_command_buffer_get_record_result(&cmd->base.vk);
+       return result == VK_SUCCESS ? VK_ERROR_FEATURE_NOT_PRESENT : result;
+    }

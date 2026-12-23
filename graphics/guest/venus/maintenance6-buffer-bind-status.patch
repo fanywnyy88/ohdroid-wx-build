@@ -1,0 +1,65 @@
+diff --git a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -500,17 +500,54 @@
+                      const VkBindBufferMemoryInfo *pBindInfos)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+-   vn_async_vkBindBufferMemory2(dev->primary_ring, device, bindInfoCount,
+-                                pBindInfos);
++   const bool maintenance6 = dev->base.vk.enabled_features.maintenance6;
++   bool has_status = false;
++   for (uint32_t i = 0; i < bindInfoCount && !has_status; i++)
++      has_status = vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS) != NULL;
+
++   if (!maintenance6 && !has_status) {
++      vn_async_vkBindBufferMemory2(dev->primary_ring, device, bindInfoCount,
++                                   pBindInfos);
++      return VK_SUCCESS;
++   }
++
++   if (!has_status && dev->physical_device->renderer_extensions.KHR_maintenance6)
++      return vn_call_vkBindBufferMemory2(dev->primary_ring, device,
++                                         bindInfoCount, pBindInfos);
++
++   /* The protocol reply carries the return value, without pNext results.
++    * Each buffer can be bound independently, so recover each status from
++    * its own reply and keep attempting the rest of the binds.
++    */
++   VkResult result = VK_SUCCESS;
+    for (uint32_t i = 0; i < bindInfoCount; i++) {
+-      const VkBindMemoryStatus *bind_status =
+-         vk_find_struct((void *)pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+-      if (bind_status)
+-         *bind_status->pResult = VK_SUCCESS;
++      const VkBindBufferMemoryInfo *bind = &pBindInfos[i];
++      const VkBindMemoryStatus *status =
++         vk_find_struct_const(bind->pNext, BIND_MEMORY_STATUS);
++      VkBindBufferMemoryInfo renderer_bind = *bind;
++      VkBindBufferMemoryDeviceGroupInfo renderer_group;
++      if (status) {
++         /* This is an output pointer, not part of the renderer request.
++          * Preserve the other pNext structure supported by the protocol.
++          */
++         const VkBindBufferMemoryDeviceGroupInfo *group =
++            vk_find_struct_const(bind->pNext, BIND_BUFFER_MEMORY_DEVICE_GROUP_INFO);
++         renderer_bind.pNext = NULL;
++         if (group) {
++            renderer_group = *group;
++            renderer_group.pNext = NULL;
++            renderer_bind.pNext = &renderer_group;
++         }
++      }
++      const VkResult bind_result =
++         vn_call_vkBindBufferMemory2(dev->primary_ring, device, 1, &renderer_bind);
++      if (status)
++         *status->pResult = bind_result;
++      if (result == VK_SUCCESS)
++         result = bind_result;
+    }
+
+-   return VK_SUCCESS;
++   return result;
+ }
+
+ /* buffer view commands */

@@ -1,0 +1,94 @@
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index 3dc3d86..290ea01 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -2819,7 +2819,7 @@ vn_cmd_draw_indirect_individually(VkCommandBuffer handle, const struct vn_xfb_in
+       const uint32_t draw_info[] = { draw->count, size / sizeof(uint32_t) };
+       const VkDeviceSize first_command = sizeof(uint32_t) + sizeof(draw_info);
+       const VkDeviceSize scratch_size = first_command + draw->count * size;
+-      const VkResult result = vn_indirect_draw_scratch_create(cmd, scratch_size, &scratch);
++      const VkResult result = vn_indirect_draw_scratch_create(cmd, scratch_size, state->set_layout, 3, &scratch);
+       if (result != VK_SUCCESS) {
+          vk_command_buffer_set_error(&cmd->base.vk, result);
+          return true;
+@@ -4773,6 +4773,68 @@ vn_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
+                                uint32_t counterOffset,
+                                uint32_t vertexStride)
+ {
++   if (!instanceCount)
++      return;
++
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   const bool native = dev->physical_device->base.vk.properties.transformFeedbackDraw;
++   const bool statistics = cmd->builder.statistics_mask & VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT;
++   if (native && (!statistics || !dev->xfb_byte_count_pipeline))
++      goto native_draw;
++
++   const struct vn_buffer *counter = vn_buffer_from_handle(counterBuffer);
++   if (!dev->xfb_byte_count_pipeline || cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++       !cmd->builder.in_render_pass || cmd->xfb.conditional || !vn_cmd_can_capture_statistics(cmd) ||
++       (firstInstance && !dev->base.vk.enabled_features.drawIndirectFirstInstance) ||
++       !vertexStride || !counter->indirect_transfer_source || counterBufferOffset > counter->size ||
++       sizeof(uint32_t) > counter->size - counterBufferOffset) {
++      if (native)
++         goto native_draw;
++      if (VN_DEBUG(RESULT))
++         vn_log(dev->instance, "WINETONG_VENUS_DRAW_AUTO incompatible-render-scope");
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return;
++   }
++
++   const struct vn_indirect_draw_scratch *scratch;
++   const VkDeviceSize argument_offset = sizeof(uint32_t);
++   const VkDeviceSize scratch_size = argument_offset + sizeof(VkDrawIndirectCommand);
++   const VkResult result = vn_indirect_draw_scratch_create(cmd, scratch_size,
++                                                          dev->xfb_byte_count_set_layout, 1, &scratch);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->base.vk, result);
++      return;
++   }
++
++   /* The argument is produced after the application's XFB counter writes
++    * and consumed by the same indirect draw path used for application buffers. */
++   VN_CMD_ENQUEUE(vkCmdEndRendering, commandBuffer);
++   vn_cmd_xfb_before_transfer(commandBuffer);
++   const VkBufferCopy copy = { .srcOffset = counterBufferOffset, .size = argument_offset };
++   VN_CMD_ENQUEUE(vkCmdCopyBuffer, commandBuffer, counterBuffer, scratch->buffer, 1, &copy);
++   vn_cmd_xfb_publish_transfer(commandBuffer);
++
++   const uint32_t args[] = { counterOffset, vertexStride, instanceCount, firstInstance };
++   VN_CMD_ENQUEUE(vkCmdBindPipeline, commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, dev->xfb_byte_count_pipeline);
++   VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
++                  dev->xfb_byte_count_layout, 0, 1, &scratch->set, 0, NULL);
++   VN_CMD_ENQUEUE(vkCmdPushConstants, commandBuffer, dev->xfb_byte_count_layout, VK_SHADER_STAGE_COMPUTE_BIT,
++                  0, sizeof(args), args);
++   VN_CMD_ENQUEUE(vkCmdDispatch, commandBuffer, 1, 1, 1);
++   vn_cmd_vertex_replay_barrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                                VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
++                                VK_ACCESS_SHADER_WRITE_BIT,
++                                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
++   cmd->bcn.dirty = true;
++   vn_cmd_xfb_restart_rendering(commandBuffer, &cmd->xfb);
++
++   if (VN_DEBUG(RESULT))
++      vn_log(dev->instance, "WINETONG_VENUS_DRAW_AUTO converted native=%d statistics=%d", native, statistics);
++   vn_CmdDrawIndirect(commandBuffer, scratch->buffer, argument_offset, 1, 0);
++   return;
++
++native_draw:
+    if (vn_cmd_reject_untracked_draw(commandBuffer))
+       return;
+    VN_CMD_DRAW(vkCmdDrawIndirectByteCountEXT, commandBuffer, instanceCount,
+diff --git a/src/virtio/vulkan/vn_device.h b/src/virtio/vulkan/vn_device.h
+index b87cb84..9dda850 100644
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -49,4 +49,7 @@ struct vn_device {
+    struct vn_blend_render *blend;
+    struct vn_xfb_device *xfb;
++   VkDescriptorSetLayout xfb_byte_count_set_layout;
++   VkPipelineLayout xfb_byte_count_layout;
++   VkPipeline xfb_byte_count_pipeline;
+    VkBuffer null_index_buffer;
+    VkDeviceMemory null_index_memory;

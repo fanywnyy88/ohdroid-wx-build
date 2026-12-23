@@ -1,0 +1,24 @@
+#!/bin/busybox sh
+
+PATH=/bin
+PS1='uml# '
+export PATH PS1
+
+if /bin/busybox mount -t proc proc /proc &&
+   /bin/busybox mount -t sysfs sysfs /sys &&
+   /bin/busybox mount -t devtmpfs devtmpfs /dev; then
+    printf '%s\n' UML_SHELL_READY
+    status=0
+    /bin/busybox sh -i || status=$?
+else
+    printf '%s\n' UML_INIT_MOUNT_FAILED >&2
+    status=125
+fi
+
+printf 'UML_SHELL_EXIT=%s\n' "$status"
+/bin/busybox sync
+/bin/busybox poweroff -f
+printf '%s\n' UML_POWEROFF_RETURNED >&2
+while :; do
+    /bin/busybox sleep 60
+done

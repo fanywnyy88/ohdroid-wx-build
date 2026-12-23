@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: MIT
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer Arguments {
+    uint byte_count;
+    uint vertex_count;
+    uint instance_count;
+    uint first_vertex;
+    uint first_instance;
+} args;
+
+layout(push_constant) uniform Draw {
+    uint counter_offset;
+    uint vertex_stride;
+    uint instance_count;
+    uint first_instance;
+} draw;
+
+void main()
+{
+    uint bytes = args.byte_count - min(args.byte_count, draw.counter_offset);
+    args.vertex_count = bytes / draw.vertex_stride;
+    args.instance_count = draw.instance_count;
+    args.first_vertex = 0;
+    args.first_instance = draw.first_instance;
+}

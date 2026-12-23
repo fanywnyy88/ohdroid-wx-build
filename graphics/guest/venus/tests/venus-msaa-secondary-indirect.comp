@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#version 450
+
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer DrawArguments {
+    uint words[];
+} args;
+layout(push_constant) uniform DrawType {
+    uint indexed;
+    uint counted;
+} draw;
+
+void main()
+{
+    // Separate the input used by the compute pass from the actual GPU count.
+    if (draw.counted != 0)
+        args.words[1] = args.words[0];
+
+    uint commands = draw.counted != 0 ? 3 : 1;
+    for (uint i = 0; i < commands; ++i) {
+        // Both the command offset and indexed firstIndex are nonzero.
+        uint base = 4 + 6 * i;
+        args.words[base] = 3;
+        args.words[base + 1] = 1;
+        args.words[base + 2] = draw.indexed;
+        args.words[base + 3] = draw.indexed != 0 ? uint(-2) : 0;
+        args.words[base + 4] = 0;
+    }
+}

@@ -1,0 +1,55 @@
+diff --git a/src/slirp.c b/src/slirp.c
+--- a/src/slirp.c
++++ b/src/slirp.c
+@@ -85,6 +85,7 @@
+ 
+ unsigned curtime;
+ 
++#ifndef __OHOS__
+ static struct in_addr dns_addr;
+ static struct in6_addr dns6_addr;
+ static uint16_t dns_port;
+@@ -92,6 +93,7 @@
+ static uint32_t dns6_scope_id;
+ static unsigned dns_addr_time;
+ static unsigned dns6_addr_time;
++#endif
+ 
+ #define TIMEOUT_FAST 2 /* milliseconds */
+ #define TIMEOUT_SLOW 499 /* milliseconds */
+@@ -381,6 +383,25 @@
+                                   sizeof(dns6_addr),
+                                   pdns6_port, &dns6_port,
+                                   scope_id, &dns6_scope_id, &dns6_addr_time);
++}
++
++#elif defined(__OHOS__)
++
++extern int uml_ohos_default_dns(struct in_addr *address);
++
++int get_dns_addr(struct in_addr *address, uint16_t *port)
++{
++    *port = htons(53);
++    return uml_ohos_default_dns(address);
++}
++
++int get_dns6_addr(struct in6_addr *address, uint16_t *port, uint32_t *scope_id)
++{
++    /* The OHOS virtual network currently exposes IPv4. */
++    (void)address;
++    (void)port;
++    (void)scope_id;
++    return -1;
+ }
+ 
+ #else // !defined(_WIN32) && !defined(__APPLE__)
+@@ -1725,6 +1746,9 @@
+         return -1;
+     }
+ 
++#ifdef __OHOS__
++    flags |= MSG_NOSIGNAL;
++#endif
+     return send(so->s, buf, len, flags);
+ }
+ 

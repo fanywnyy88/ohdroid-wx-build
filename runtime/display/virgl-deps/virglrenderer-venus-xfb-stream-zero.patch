@@ -1,0 +1,238 @@
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -20,6 +20,7 @@
+
+    VkExtensionProperties *extensions;
+    uint32_t extension_count;
++   bool xfb_stream_zero;
+
+    bool KHR_external_memory_fd;
+    bool EXT_external_memory_dma_buf;
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -16,6 +16,7 @@
+    struct vkr_object base;
+
+    struct vkr_physical_device *physical_device;
++   bool xfb_stream_zero;
+
+    struct vn_device_proc_table proc_table;
+
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -379,6 +379,43 @@
+    physical_dev->extension_count = advertised_count;
+ }
+
++static bool
++vkr_physical_device_supports_xfb_stream_zero(struct vkr_physical_device *physical_dev)
++{
++   if (physical_dev->api_version < VK_API_VERSION_1_1)
++      return false;
++
++   bool has_xfb = false;
++   for (uint32_t i = 0; i < physical_dev->extension_count; i++)
++      has_xfb |= strcmp(physical_dev->extensions[i].extensionName,
++                        VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME) == 0;
++   if (!has_xfb)
++      return false;
++
++   struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
++   VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
++   VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
++   };
++   VkPhysicalDeviceFeatures2 features = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
++      .pNext = &xfb,
++   };
++   vk->GetPhysicalDeviceFeatures2(handle, &features);
++   if (!features.features.geometryShader || !xfb.transformFeedback || xfb.geometryStreams)
++      return false;
++
++   VkPhysicalDeviceTransformFeedbackPropertiesEXT xfb_props = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT,
++   };
++   VkPhysicalDeviceProperties2 properties = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
++      .pNext = &xfb_props,
++   };
++   vk->GetPhysicalDeviceProperties2(handle, &properties);
++   return xfb_props.maxTransformFeedbackStreams == 1;
++}
++
+ static void
+ vkr_physical_device_init_properties(struct vkr_physical_device *physical_dev)
+ {
+@@ -479,6 +516,8 @@
+       physical_dev->api_version =
+          MIN2(physical_dev->properties.apiVersion, instance->api_version);
+       vkr_physical_device_init_extensions(physical_dev);
++      physical_dev->xfb_stream_zero =
++         vkr_physical_device_supports_xfb_stream_zero(physical_dev);
+       vkr_physical_device_init_memory_properties(physical_dev);
+       vkr_physical_device_init_id_properties(physical_dev);
+       vkr_physical_device_init_queue_family_properties(physical_dev);
+@@ -712,6 +751,12 @@
+
+    vn_replace_vkGetPhysicalDeviceFeatures2_args_handle(args);
+    vk->GetPhysicalDeviceFeatures2(args->physicalDevice, args->pFeatures);
++   if (physical_dev->xfb_stream_zero) {
++      VkPhysicalDeviceTransformFeedbackFeaturesEXT *xfb = vkr_find_struct(
++         args->pFeatures->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT);
++      if (xfb)
++         xfb->geometryStreams = VK_TRUE;
++   }
+ }
+
+ static void
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -173,6 +173,16 @@
+       return;
+    }
+
++   if (physical_dev->xfb_stream_zero) {
++      VkPhysicalDeviceTransformFeedbackFeaturesEXT *xfb = vkr_find_struct(
++         args->pCreateInfo->pNext,
++         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT);
++      if (xfb && xfb->geometryStreams) {
++         dev->xfb_stream_zero = true;
++         xfb->geometryStreams = VK_FALSE;
++      }
++   }
++
+    vn_replace_vkCreateDevice_args_handle(args);
+    args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
+                                 &dev->base.handle.device);
+diff --git a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -6,6 +6,93 @@
+ #include "vkr_pipeline.h"
+
+ #include "vkr_pipeline_gen.h"
++
++/* SPIR-V 1.6 binary encoding and enumerants from the Khronos specification. */
++enum {
++   VKR_SPV_MAGIC = 0x07230203,
++   VKR_SPV_HEADER_WORDS = 5,
++   VKR_SPV_OP_CAPABILITY = 17,
++   VKR_SPV_OP_DECORATE = 71,
++   VKR_SPV_OP_MEMBER_DECORATE = 72,
++   VKR_SPV_OP_EMIT_VERTEX = 218,
++   VKR_SPV_OP_END_PRIMITIVE = 219,
++   VKR_SPV_OP_EMIT_STREAM_VERTEX = 220,
++   VKR_SPV_OP_END_STREAM_PRIMITIVE = 221,
++   VKR_SPV_DECORATION_STREAM = 29,
++   VKR_SPV_CAPABILITY_GEOMETRY_STREAMS = 54,
++};
++
++static bool
++vkr_xfb_lower_stream_zero(VkShaderModuleCreateInfo *info)
++{
++   const size_t words = info->codeSize / sizeof(uint32_t);
++   /* The protocol decoder owns writable temporary storage for pCode. */
++   uint32_t *code = (uint32_t *)info->pCode;
++   if (info->codeSize % sizeof(uint32_t) || !code || words < VKR_SPV_HEADER_WORDS ||
++       code[0] != VKR_SPV_MAGIC)
++      return false;
++
++   size_t dst = VKR_SPV_HEADER_WORDS;
++   for (size_t src = dst; src < words;) {
++      const uint32_t op = code[src] & 0xffff;
++      const uint32_t length = code[src] >> 16;
++      if (!length || length > words - src)
++         return false;
++
++      if (op == VKR_SPV_OP_EMIT_STREAM_VERTEX || op == VKR_SPV_OP_END_STREAM_PRIMITIVE) {
++         if (length != 2)
++            return false;
++
++         /* Vulkan requires the stream, after specialization, to be below
++          * maxTransformFeedbackStreams. A valid pipeline here uses only zero.
++          */
++         const uint32_t lowered = op == VKR_SPV_OP_EMIT_STREAM_VERTEX ?
++            VKR_SPV_OP_EMIT_VERTEX : VKR_SPV_OP_END_PRIMITIVE;
++         code[dst++] = (1u << 16) | lowered;
++      } else {
++         const uint32_t decoration = op == VKR_SPV_OP_MEMBER_DECORATE ? 3 : 2;
++         if ((op == VKR_SPV_OP_DECORATE || op == VKR_SPV_OP_MEMBER_DECORATE) &&
++             length > decoration && code[src + decoration] == VKR_SPV_DECORATION_STREAM) {
++            if (length != decoration + 2 || code[src + decoration + 1])
++               return false;
++         } else if (op != VKR_SPV_OP_CAPABILITY || length != 2 ||
++                    code[src + 1] != VKR_SPV_CAPABILITY_GEOMETRY_STREAMS) {
++            if (dst != src)
++               memmove(&code[dst], &code[src], length * sizeof(*code));
++            dst += length;
++         }
++      }
++      src += length;
++   }
++   info->codeSize = dst * sizeof(*code);
++   return true;
++}
++
++static bool
++vkr_xfb_lower_graphics_pipeline(const VkGraphicsPipelineCreateInfo *info)
++{
++   for (uint32_t i = 0; i < info->stageCount; i++) {
++      VkShaderModuleCreateInfo *module = vkr_find_struct(
++         info->pStages[i].pNext, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
++      if (module && !vkr_xfb_lower_stream_zero(module))
++         return false;
++   }
++
++   const VkPipelineRasterizationStateCreateInfo *raster = info->pRasterizationState;
++   if (raster) {
++      void *prev = vkr_find_prev_struct(raster,
++         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT);
++      if (prev) {
++         const VkPipelineRasterizationStateStreamCreateInfoEXT *stream =
++            vkr_pnext_get_next(prev);
++         if (stream->rasterizationStream)
++            return false;
++         /* Stream zero is the native default. */
++         vkr_pnext_set_next(prev, stream->pNext);
++      }
++   }
++   return true;
++}
+
+ static void
+ vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
+@@ -41,6 +128,13 @@
+       return;
+    }
+
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (dev->xfb_stream_zero &&
++       !vkr_xfb_lower_stream_zero((VkShaderModuleCreateInfo *)args->pCreateInfo)) {
++      args->ret = VK_ERROR_UNKNOWN;
++      return;
++   }
++
+    vkr_shader_module_create_and_add(dispatch->data, args);
+ }
+
+@@ -113,6 +207,15 @@
+    struct vkr_context *ctx = dispatch->data;
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
++
++   if (dev->xfb_stream_zero) {
++      for (uint32_t i = 0; i < args->createInfoCount; i++) {
++         if (!vkr_xfb_lower_graphics_pipeline(&args->pCreateInfos[i])) {
++            args->ret = VK_ERROR_UNKNOWN;
++            return;
++         }
++      }
++   }
+
+    if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
+       return;

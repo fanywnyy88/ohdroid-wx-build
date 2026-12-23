@@ -1,0 +1,579 @@
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -126,6 +126,15 @@
+   'venus_compute_statistics_shader',
+   input : 'compute-statistics.comp',
+   output : 'vn_compute_statistics.spv.h',
++  command : [bcn_glslc, '--target-env=vulkan1.1', '-O', '-mfmt=c', '-c',
++             '@INPUT@', '-o', '@OUTPUT@'],
++)
++
++clipping_statistics_shader = custom_target(
++  'venus_clipping_statistics_shader',
++  input : 'clipping-statistics.comp',
++  output : 'vn_clipping_statistics.spv.h',
++  depend_files : files('vn_clipping_statistics.h'),
+   command : [bcn_glslc, '--target-env=vulkan1.1', '-O', '-mfmt=c', '-c',
+              '@INPUT@', '-o', '@OUTPUT@'],
+ )
+@@ -190,7 +199,7 @@
+   'vn_renderer_util.c',
+ ) + [bcn_shaders, blend_transfer, blend_transfer_f32, blend_transfer_unorm, xfb_scatter,
+      vertex_index_shader, vertex_restart_shader, vertex_indirect_shader, compute_statistics_shader,
+-     statistics_restart_shader, indirect_draw_mask_shader]
++     statistics_restart_shader, indirect_draw_mask_shader, clipping_statistics_shader]
+
+ vn_incs = [
+   inc_include,
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -33,7 +33,7 @@
+    struct list_head head;
+    const struct vn_query_pool *pool;
+    uint32_t query;
+-   uint64_t counts[8];
++   uint64_t counts[9];
+    struct vn_compute_statistics_batch *batch;
+ };
+
+@@ -104,11 +104,12 @@
+
+ static bool vn_cmd_prepare_viewports(VkCommandBuffer handle);
+ static bool vn_cmd_begin_geometry_output(VkCommandBuffer handle, struct vn_command_buffer *cmd,
++                                         uint32_t elements, uint32_t instances,
+                                          struct vn_compute_statistics_batch **batch);
+ static void vn_cmd_end_geometry_output(VkCommandBuffer handle, const struct vn_command_buffer *cmd,
+                                        const struct vn_compute_statistics_batch *batch);
+
+-#define VN_CMD_DRAW(cmd_name, commandBuffer, ...)                            \
++#define VN_CMD_DRAW_WITH_BOUND(cmd_name, commandBuffer, elements, instances, ...)                            \
+    do {                                                                      \
+       struct vn_command_buffer *draw_cmd =                                   \
+          vn_command_buffer_from_handle(commandBuffer);                       \
+@@ -122,7 +123,7 @@
+       const bool split = draw_cmd->blend.pipeline;                           \
+       if (!split || vn_blend_begin_draw(draw_cmd)) {                          \
+          struct vn_compute_statistics_batch *capture;                       \
+-         if (!vn_cmd_begin_geometry_output(commandBuffer, draw_cmd, &capture)) \
++         if (!vn_cmd_begin_geometry_output(commandBuffer, draw_cmd, elements, instances, &capture)) \
+             break;                                                           \
+          VN_CMD_ENQUEUE(cmd_name, commandBuffer, __VA_ARGS__);                 \
+          vn_cmd_end_geometry_output(commandBuffer, draw_cmd, capture);        \
+@@ -130,6 +131,9 @@
+             vn_blend_end_draw(draw_cmd);                                      \
+       }                                                                      \
+    } while (0)
++
++#define VN_CMD_DRAW(cmd_name, commandBuffer, ...) \
++   VN_CMD_DRAW_WITH_BOUND(cmd_name, commandBuffer, UINT32_MAX, UINT32_MAX, __VA_ARGS__)
+
+ static bool
+ vn_image_memory_barriers_needs_present_fix(
+@@ -2014,15 +2018,21 @@
+                        uint32_t indices, uint32_t instances, uint32_t first_index);
+
+ static bool
+-vn_cmd_count_clipping_input(const struct vn_command_buffer_builder *builder)
+-{
+-   if (!(builder->statistics_mask & VN_QUERY_STATISTICS_CLIPPING_INPUT) || !builder->assembly_pipeline)
++vn_cmd_rasterizes(const struct vn_command_buffer_builder *builder)
++{
++   if (!builder->assembly_pipeline)
+       return false;
+    const struct vn_pipeline_assembly *assembly = &builder->assembly_pipeline->assembly;
+    return !(assembly->dynamic_rasterizer_discard ? builder->dynamic_rasterizer_discard : assembly->rasterizer_discard);
+ }
+
+ static bool
++vn_cmd_count_clipping_input(const struct vn_command_buffer_builder *builder)
++{
++   return (builder->statistics_mask & VN_QUERY_STATISTICS_CLIPPING_INPUT) && vn_cmd_rasterizes(builder);
++}
++
++static bool
+ vn_cmd_track_assembly(const struct vn_command_buffer_builder *builder)
+ {
+    return (builder->statistics_mask & VN_QUERY_STATISTICS_DRAWS) ||
+@@ -2039,7 +2049,9 @@
+    const struct vn_pipeline_assembly *assembly = &builder->assembly_pipeline->assembly;
+    if (!assembly->has_geometry)
+       mask &= ~VN_QUERY_STATISTICS_GS_OUTPUT;
+-   if (assembly->vertex_only || !vn_cmd_count_clipping_input(builder))
++   if (!vn_cmd_rasterizes(builder))
++      mask &= ~(VN_QUERY_STATISTICS_CLIPPING_INPUT | VN_QUERY_STATISTICS_CLIPPING_OUTPUT);
++   if (assembly->vertex_only)
+       mask &= ~VN_QUERY_STATISTICS_CLIPPING_INPUT;
+    return mask;
+ }
+@@ -2053,6 +2065,7 @@
+    if ((builder->statistics_mask & VN_QUERY_STATISTICS_PRIMITIVE_CAPTURE) &&
+        (!pipeline || !pipeline->assembly.valid ||
+         (vn_cmd_count_clipping_input(builder) && !pipeline->assembly.clipping_input) ||
++        ((capture & VN_QUERY_STATISTICS_CLIPPING_OUTPUT) && !pipeline->assembly.clipping_output) ||
+         (capture && (!pipeline->assembly.primitive_output || cmd->xfb.active ||
+           builder->xfb_order.active || cmd->vertex_replay.pipeline || cmd->blend.pipeline ||
+           cmd->viewport_pipeline)))) {
+@@ -2160,8 +2173,8 @@
+       }
+       return;
+    }
+-   VN_CMD_DRAW(vkCmdDraw, commandBuffer, vertexCount, instanceCount,
+-               firstVertex, firstInstance);
++   VN_CMD_DRAW_WITH_BOUND(vkCmdDraw, commandBuffer, vertexCount, instanceCount,
++                          vertexCount, instanceCount, firstVertex, firstInstance);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2234,8 +2247,8 @@
+       }
+       return;
+    }
+-   VN_CMD_DRAW(vkCmdDrawIndexed, commandBuffer, indexCount, instanceCount,
+-               firstIndex, vertexOffset, firstInstance);
++   VN_CMD_DRAW_WITH_BOUND(vkCmdDrawIndexed, commandBuffer, indexCount, instanceCount,
++                          indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+ }
+
+ static bool
+@@ -2282,8 +2295,81 @@
+           !cmd->blend.pipeline;
+ }
+
++static uint32_t
++vn_cmd_clipping_vertices(const struct vn_pipeline_assembly *assembly, VkPrimitiveTopology topology)
++{
++   if (!assembly->vertex_only)
++      return assembly->clipping_vertices;
++   switch (topology) {
++   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
++      return 1;
++   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
++   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
++   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
++   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
++      return 2;
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
++      return 3;
++   default:
++      return 0;
++   }
++}
++
++static bool
++vn_cmd_clipping_capture(const struct vn_command_buffer *cmd, uint32_t elements, uint32_t instances,
++                        struct vn_clipping_statistics_push *clipping)
++{
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   const struct vk_properties *props = &dev->physical_device->base.vk.properties;
++   const struct vn_command_buffer_builder *builder = &cmd->builder;
++   const struct vn_pipeline_assembly *assembly = &builder->assembly_pipeline->assembly;
++   const VkPrimitiveTopology topology = assembly->dynamic_topology ? builder->dynamic_topology : assembly->topology;
++   const uint32_t vertices = vn_cmd_clipping_vertices(assembly, topology);
++   if (!vertices)
++      return false;
++
++   const VkDeviceSize bytes = vertices * 4 * sizeof(uint32_t);
++   const VkDeviceSize buffer_size = MIN2(props->maxTransformFeedbackBufferSize,
++                                        props->maxStorageBufferRange - 2 * sizeof(uint64_t));
++   const VkDeviceSize limit = MIN2(buffer_size / bytes,
++                                  (VkDeviceSize)props->maxComputeWorkGroupCount[0] * VN_CLIPPING_GROUP_SIZE);
++   /* An indirect draw has no record-time bound. The native written/needed
++    * query reports incomplete captures without publishing a partial value.
++    */
++   const uint32_t capacity = MIN2(limit, 32768);
++   if (!capacity)
++      return false;
++   uint64_t needed = capacity;
++   if (elements != UINT32_MAX && topology != VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {
++      needed = (uint64_t)vn_assembled_primitive_count(topology, elements, 0) * instances;
++      if (assembly->has_geometry) {
++         const uint64_t expansion = (uint64_t)assembly->geometry_invocations * props->maxGeometryOutputVertices;
++         needed = expansion && needed > capacity / expansion ? capacity : needed * expansion;
++      }
++   }
++
++   const bool clamp = assembly->dynamic_depth_clamp ? builder->dynamic_depth_clamp : assembly->depth_clamp;
++   const bool clip = assembly->dynamic_depth_clip ? builder->dynamic_depth_clip :
++                     assembly->depth_clip_override ? (assembly->clipping_flags & VN_CLIPPING_DEPTH) : !clamp;
++   const bool negative_one = assembly->dynamic_depth_convention ? builder->dynamic_depth_negative_one_to_one :
++                             (assembly->clipping_flags & VN_CLIPPING_NEGATIVE_ONE_TO_ONE);
++   *clipping = (struct vn_clipping_statistics_push) {
++      .primitive_capacity = CLAMP(needed, 1, capacity),
++      .vertices_per_primitive = vertices,
++      .flags = (clip ? VN_CLIPPING_DEPTH : 0) | (negative_one ? VN_CLIPPING_NEGATIVE_ONE_TO_ONE : 0) |
++               (props->pointClippingBehavior == VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY ?
++                VN_CLIPPING_POINT_USER_PLANES_ONLY : 0),
++   };
++   return true;
++}
++
+ static bool
+ vn_cmd_begin_geometry_output(VkCommandBuffer handle, struct vn_command_buffer *cmd,
++                             uint32_t elements, uint32_t instances,
+                              struct vn_compute_statistics_batch **out)
+ {
+    *out = NULL;
+@@ -2298,7 +2384,15 @@
+
+    const struct vn_query_pool *pool = vn_query_pool_from_handle(cmd->builder.statistics_pool);
+    struct vn_compute_statistics_batch *batch;
+-   const VkResult result = vn_compute_statistics_batch(cmd, pool, VN_STATISTICS_GEOMETRY_OUTPUT, capture, NULL, &batch);
++   const bool clipping = capture & VN_QUERY_STATISTICS_CLIPPING_OUTPUT;
++   struct vn_clipping_statistics_push clip;
++   if (clipping && !vn_cmd_clipping_capture(cmd, elements, instances, &clip)) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return false;
++   }
++   const VkResult result = clipping ?
++      vn_compute_statistics_capture(cmd, pool, capture, &clip, &batch) :
++      vn_compute_statistics_batch(cmd, pool, VN_STATISTICS_GEOMETRY_OUTPUT, capture, NULL, &batch);
+    if (result != VK_SUCCESS) {
+       vk_command_buffer_set_error(&cmd->base.vk, result);
+       return false;
+@@ -2306,12 +2400,14 @@
+
+    if (!batch->count) {
+       VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
+-      VN_CMD_ENQUEUE(vkCmdResetQueryPool, handle, batch->query_pool, 0, VN_COMPUTE_STATISTICS_BATCH_SIZE);
++      VN_CMD_ENQUEUE(vkCmdResetQueryPool, handle, batch->query_pool, 0,
++                     clipping ? 1 : VN_COMPUTE_STATISTICS_BATCH_SIZE);
+       vn_cmd_xfb_restart_rendering(handle, &cmd->xfb);
+    }
+    const uint32_t slot = batch->count++;
+-   const VkDeviceSize size = VN_GEOMETRY_CAPTURE_STRIDE;
+-   const VkDeviceSize offset = sizeof(struct vn_statistics_parameters) + slot * size;
++   const VkDeviceSize size = clipping ? (VkDeviceSize)clip.primitive_capacity * clip.vertices_per_primitive *
++                                       4 * sizeof(uint32_t) : VN_GEOMETRY_CAPTURE_STRIDE;
++   const VkDeviceSize offset = clipping ? 2 * sizeof(uint64_t) : sizeof(struct vn_statistics_parameters) + slot * size;
+    VN_CMD_ENQUEUE(vkCmdBindTransformFeedbackBuffersEXT, handle, 0, 1, &batch->buffer, &offset, &size);
+    VN_CMD_ENQUEUE(vkCmdBeginQuery, handle, batch->query_pool, slot, 0);
+    VN_CMD_ENQUEUE(vkCmdBeginTransformFeedbackEXT, handle, 0, 0, NULL, NULL);
+@@ -2582,7 +2678,7 @@
+       vn_log(dev->instance, "WINETONG_VENUS_INDIVIDUAL_DRAWS indexed=%d counted=%d slots=%u",
+              draw->indexed, !!draw->count_buffer, draw->count);
+    struct vn_compute_statistics_batch *capture;
+-   if (!vn_cmd_begin_geometry_output(handle, cmd, &capture))
++   if (!vn_cmd_begin_geometry_output(handle, cmd, UINT32_MAX, UINT32_MAX, &capture))
+       return true;
+    for (uint32_t i = 0; i < draw->count; ++i) {
+       const VkDeviceSize begin = offset + i * stride;
+@@ -3531,7 +3627,8 @@
+
+ static void
+ vn_cmd_finish_indirect_statistics(VkCommandBuffer handle, struct vn_command_buffer *cmd,
+-                                  const struct vn_statistics_result *result, uint32_t first_word)
++                                  const struct vn_statistics_result *result, uint32_t first_word,
++                                  uint32_t clipping_status_word)
+ {
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+    const struct vn_compute_statistics *state = dev->compute_statistics;
+@@ -3540,25 +3637,42 @@
+       .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+       .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+    };
+-   VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_COMPUTE, state->pipeline);
+    const VkQueryPipelineStatisticFlags mask = result->pool->emulated_statistics;
+    const bool has_vertices = mask & VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT;
+    const bool has_primitives = mask & VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT;
+    for (const struct vn_compute_statistics_batch *batch = result->batch; batch; batch = batch->previous_batch) {
+-      if (batch->type == VN_STATISTICS_GEOMETRY_OUTPUT) {
++      const bool clipping = batch->type == VN_STATISTICS_CLIPPING_OUTPUT;
++      const bool capture = batch->type == VN_STATISTICS_GEOMETRY_OUTPUT || clipping;
++      if (capture) {
+          VN_CMD_ENQUEUE(vkCmdCopyQueryPoolResults, handle, batch->query_pool, 0, batch->count,
+                         batch->buffer, 0, 2 * sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+          vn_cmd_xfb_publish_transfer(handle);
+       }
++      if (clipping) {
++         const VkMemoryBarrier positions = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT,
++            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
++         };
++         VN_CMD_ENQUEUE(vkCmdPipelineBarrier, handle, VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
++                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &positions, 0, NULL, 0, NULL);
++         struct vn_clipping_statistics_push clip = batch->clipping;
++         clip.count_word = first_word + 2 * util_bitcount(mask & (VN_QUERY_STATISTICS_CLIPPING_OUTPUT - 1));
++         clip.availability_word = clipping_status_word;
++         VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_COMPUTE, state->clipping_pipeline);
++         VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_COMPUTE,
++                        state->layout, 0, 1, &batch->set, 0, NULL);
++         VN_CMD_ENQUEUE(vkCmdPushConstants, handle, state->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(clip), &clip);
++         VN_CMD_ENQUEUE(vkCmdDispatch, handle, DIV_ROUND_UP(clip.primitive_capacity, VN_CLIPPING_GROUP_SIZE), 1, 1);
++      }
++      VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_COMPUTE, state->pipeline);
+       const struct vn_compute_statistics_push args = {
+          .compute_word = batch->type == VN_STATISTICS_DISPATCH ?
+                         first_word + 2 * (result->pool->result_array_size - 1) : UINT32_MAX,
+          .vertices_word = has_vertices ? first_word : UINT32_MAX,
+          .primitives_word = has_primitives ? first_word + 2 * has_vertices : UINT32_MAX,
+-         .clipping_word = (batch->type == VN_STATISTICS_GEOMETRY_OUTPUT ?
+-                           batch->captured_statistics : mask) & VN_QUERY_STATISTICS_CLIPPING_INPUT ?
++         .clipping_word = (capture ? batch->captured_statistics : mask) & VN_QUERY_STATISTICS_CLIPPING_INPUT ?
+             first_word + 2 * util_bitcount(mask & (VN_QUERY_STATISTICS_CLIPPING_INPUT - 1)) : UINT32_MAX,
+-         .geometry_word = batch->type == VN_STATISTICS_GEOMETRY_OUTPUT ?
++         .geometry_word = capture ?
+             ((batch->captured_statistics & VN_QUERY_STATISTICS_GS_OUTPUT) ?
+                first_word + 2 * util_bitcount(mask & (VN_QUERY_STATISTICS_GS_OUTPUT - 1)) : UINT32_MAX) :
+             mask & VN_QUERY_STATISTICS_GS ?
+@@ -3566,7 +3680,7 @@
+          .tcs_word = mask & VN_QUERY_STATISTICS_TCS ?
+                      first_word + 2 * util_bitcount(mask & (VN_QUERY_STATISTICS_TCS - 1)) : UINT32_MAX,
+          .count = batch->count,
+-         .reduction = batch->type == VN_STATISTICS_GEOMETRY_OUTPUT ? VN_STATISTICS_REDUCE_GEOMETRY_OUTPUT :
++         .reduction = capture ? VN_STATISTICS_REDUCE_GEOMETRY_OUTPUT :
+                       batch->restart ? VN_STATISTICS_REDUCE_RESTART : VN_STATISTICS_REDUCE_ASSEMBLY,
+       };
+       VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_COMPUTE,
+@@ -3599,8 +3713,12 @@
+    const VkDeviceSize offset = slot + vn_query_feedback_prefix(pool);
+    const VkDeviceSize size = pool->result_array_size * sizeof(uint64_t);
+    const uint64_t available = 1;
++   const bool clipping = pool->emulated_statistics & VN_QUERY_STATISTICS_CLIPPING_OUTPUT;
++   const VkDeviceSize clipping_status = clipping ? offset - sizeof(uint64_t) : 0;
+    vn_cmd_xfb_before_transfer(handle);
+    VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, buffer, offset, size, result->counts);
++   if (clipping)
++      VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, buffer, clipping_status, sizeof(available), &available);
+    vn_cmd_xfb_publish_transfer(handle);
+    if (pool->emulated_statistics & VN_QUERY_STATISTICS_FRAGMENT) {
+       const uint32_t index = util_bitcount(pool->emulated_statistics & (VN_QUERY_STATISTICS_FRAGMENT - 1));
+@@ -3610,8 +3728,13 @@
+       vn_cmd_xfb_publish_transfer(handle);
+    }
+    if (result->batch)
+-      vn_cmd_finish_indirect_statistics(handle, cmd, result, offset / sizeof(uint32_t));
+-   VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, buffer, offset + size, sizeof(available), &available);
++      vn_cmd_finish_indirect_statistics(handle, cmd, result, offset / sizeof(uint32_t), clipping_status / sizeof(uint32_t));
++   if (clipping) {
++      const VkBufferCopy copy = { .srcOffset = clipping_status, .dstOffset = offset + size, .size = sizeof(available) };
++      VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, buffer, buffer, 1, &copy);
++   } else {
++      VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, buffer, offset + size, sizeof(available), &available);
++   }
+    vn_cmd_xfb_publish_transfer(handle);
+ }
+
+@@ -3651,6 +3774,8 @@
+       result.counts[next++] = 0; /* Reduced from the native XFB queries. */
+    if (flags & VN_QUERY_STATISTICS_CLIPPING_INPUT)
+       result.counts[next++] = builder->clipping_invocations;
++   if (flags & VN_QUERY_STATISTICS_CLIPPING_OUTPUT)
++      result.counts[next++] = 0; /* Reduced from the captured positions. */
+    if (flags & VN_QUERY_STATISTICS_FRAGMENT)
+       result.counts[next++] = 0; /* Published from the shader's counter. */
+    if (flags & VN_QUERY_STATISTICS_TCS)
+@@ -4923,6 +5048,7 @@
+ vn_CmdSetDepthClampEnableEXT(VkCommandBuffer commandBuffer,
+                              VkBool32 depthClampEnable)
+ {
++   vn_command_buffer_from_handle(commandBuffer)->builder.dynamic_depth_clamp = depthClampEnable;
+    VN_CMD_ENQUEUE(vkCmdSetDepthClampEnableEXT, commandBuffer,
+                   depthClampEnable);
+ }
+@@ -4931,6 +5057,7 @@
+ vn_CmdSetDepthClipEnableEXT(VkCommandBuffer commandBuffer,
+                             VkBool32 depthClipEnable)
+ {
++   vn_command_buffer_from_handle(commandBuffer)->builder.dynamic_depth_clip = depthClipEnable;
+    VN_CMD_ENQUEUE(vkCmdSetDepthClipEnableEXT, commandBuffer, depthClipEnable);
+ }
+
+@@ -4938,6 +5065,7 @@
+ vn_CmdSetDepthClipNegativeOneToOneEXT(VkCommandBuffer commandBuffer,
+                                       VkBool32 negativeOneToOne)
+ {
++   vn_command_buffer_from_handle(commandBuffer)->builder.dynamic_depth_negative_one_to_one = negativeOneToOne;
+    VN_CMD_ENQUEUE(vkCmdSetDepthClipNegativeOneToOneEXT, commandBuffer,
+                   negativeOneToOne);
+ }
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -84,6 +84,9 @@
+    uint32_t dynamic_patch_control_points;
+    bool dynamic_restart;
+    bool dynamic_rasterizer_discard;
++   bool dynamic_depth_clamp;
++   bool dynamic_depth_clip;
++   bool dynamic_depth_negative_one_to_one;
+    uint64_t ia_vertices;
+    uint64_t ia_primitives;
+    uint64_t tcs_patches;
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -49,6 +49,7 @@
+    { "indirect_draws", VN_DEBUG_INDIRECT_DRAWS },
+    { "geometry_output", VN_DEBUG_GEOMETRY_OUTPUT },
+    { "clipping_input", VN_DEBUG_CLIPPING_INPUT },
++   { "clipping_output", VN_DEBUG_CLIPPING_OUTPUT },
+    { "int64_lower", VN_DEBUG_INT64_LOWER },
+    { "viewport_zero", VN_DEBUG_VIEWPORT_ZERO },
+    { "viewport_remap", VN_DEBUG_VIEWPORT_REMAP },
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -146,6 +146,7 @@
+    VN_DEBUG_INDIRECT_DRAWS = 1ull << 28,
+    VN_DEBUG_GEOMETRY_OUTPUT = 1ull << 29,
+    VN_DEBUG_CLIPPING_INPUT = 1ull << 30,
++   VN_DEBUG_CLIPPING_OUTPUT = 1ull << 31,
+ };
+
+ enum vn_perf {
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -2919,6 +2919,7 @@
+    const bool geometry_output = type == VN_PIPELINE_TYPE_GRAPHICS && dev->compute_statistics &&
+                                 dev->compute_statistics->geometry_output;
+    const bool clipping_input = geometry_output && dev->compute_statistics->clipping_input;
++   const bool clipping_output = clipping_input && dev->compute_statistics->clipping_pipeline;
+    if (!options.int64 && !options.tess_isoline && !geometry_clip && !viewport_remap && !logic_op_tile && !geometry_output)
+       return VK_SUCCESS;
+
+@@ -2954,7 +2955,7 @@
+             (options.tess_isoline && stages[j].stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT);
+          const struct vn_shader_module *mod = vn_shader_module_from_handle(stages[j].module);
+          needs_rewrite = (geometry_output && stages[j].stage == VK_SHADER_STAGE_GEOMETRY_BIT) ||
+-                         (capture == &stages[j] && capture->stage != VK_SHADER_STAGE_VERTEX_BIT) ||
++                         (capture == &stages[j] && (clipping_output || capture->stage != VK_SHADER_STAGE_VERTEX_BIT)) ||
+                          (can_inline && vn_int64_inline_module(&stages[j])) ||
+                          (options.tess_isoline && mod && mod->isoline_variant) ||
+                          (options.int64 && spec && spec->mapEntryCount && vn_int64_stage_spec_map(&stages[j]));
+@@ -3025,7 +3026,7 @@
+                next[j].module = mod->isoline_variant;
+          }
+          if ((geometry_output && next[j].stage == VK_SHADER_STAGE_GEOMETRY_BIT) ||
+-             (capture == &stages[j] && capture->stage != VK_SHADER_STAGE_VERTEX_BIT)) {
++             (capture == &stages[j] && (clipping_output || capture->stage != VK_SHADER_STAGE_VERTEX_BIT))) {
+             result = vn_mark_primitive_statistics_module(dev, &next[j], fix);
+             if (result != VK_SUCCESS && result != VK_NOT_READY)
+                return result;
+@@ -3562,6 +3563,20 @@
+                                  !vn_shader_has_cull_distance(&code) &&
+                                  (!stream || stream->rasterizationStream == 0);
+       assembly->rasterizer_discard = info->pRasterizationState->rasterizerDiscardEnable;
++      assembly->clipping_vertices = vn_xfb_primitive_vertices(&code, last->stage, last->pName);
++      assembly->clipping_output = assembly->primitive_output && assembly->clipping_input &&
++                                  !vn_shader_has_clip_distance(&code) &&
++                                  (assembly->vertex_only || assembly->clipping_vertices);
++      const VkPipelineRasterizationDepthClipStateCreateInfoEXT *depth_clip =
++         vk_find_struct_const(info->pRasterizationState->pNext, PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT);
++      const VkPipelineViewportDepthClipControlCreateInfoEXT *depth_convention = info->pViewportState ?
++         vk_find_struct_const(info->pViewportState->pNext, PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT) : NULL;
++      assembly->depth_clamp = info->pRasterizationState->depthClampEnable;
++      assembly->depth_clip_override = depth_clip != NULL;
++      if (depth_clip ? depth_clip->depthClipEnable : !assembly->depth_clamp)
++         assembly->clipping_flags |= VN_CLIPPING_DEPTH;
++      if (depth_convention && depth_convention->negativeOneToOne)
++         assembly->clipping_flags |= VN_CLIPPING_NEGATIVE_ONE_TO_ONE;
+    }
+    if (geometry && VN_DEBUG(INDIRECT_DRAWS))
+       assembly->vertex_without_draw_index = vn_vertex_without_draw_index(vertex);
+@@ -3585,6 +3600,15 @@
+             break;
+          case VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE:
+             assembly->dynamic_rasterizer_discard = true;
++            break;
++         case VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT:
++            assembly->dynamic_depth_clamp = true;
++            break;
++         case VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT:
++            assembly->dynamic_depth_clip = true;
++            break;
++         case VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT:
++            assembly->dynamic_depth_convention = true;
+             break;
+          case VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT:
+             assembly->dynamic_patch_control_points = true;
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -71,6 +71,14 @@
+    bool primitive_output;
+    bool vertex_only;
+    bool clipping_input;
++   bool clipping_output;
++   uint8_t clipping_vertices;
++   uint8_t clipping_flags;
++   bool depth_clamp;
++   bool depth_clip_override;
++   bool dynamic_depth_clamp;
++   bool dynamic_depth_clip;
++   bool dynamic_depth_convention;
+    bool rasterizer_discard;
+    bool dynamic_rasterizer_discard;
+    bool vertex_without_draw_index;
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -32,16 +32,19 @@
+    const bool compute_statistics = dev->compute_statistics && pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS;
+    const VkQueryPipelineStatisticFlags statistics = compute_statistics ? pCreateInfo->pipelineStatistics : 0;
+    const bool fragment = statistics & VN_QUERY_STATISTICS_FRAGMENT;
++   const bool clipping = statistics & VN_QUERY_STATISTICS_CLIPPING_OUTPUT;
+    const VkQueryPipelineStatisticFlags supported = VN_QUERY_STATISTICS_DRAWS | VN_QUERY_STATISTICS_COMPUTE |
+       (compute_statistics && dev->compute_statistics->fragment_layout ? VN_QUERY_STATISTICS_FRAGMENT : 0) |
+       (compute_statistics && dev->compute_statistics->geometry_output ? VN_QUERY_STATISTICS_GS_OUTPUT : 0) |
+-      (compute_statistics && dev->compute_statistics->clipping_input ? VN_QUERY_STATISTICS_CLIPPING_INPUT : 0);
++      (compute_statistics && dev->compute_statistics->clipping_input ? VN_QUERY_STATISTICS_CLIPPING_INPUT : 0) |
++      (compute_statistics && dev->compute_statistics->clipping_pipeline ? VN_QUERY_STATISTICS_CLIPPING_OUTPUT : 0);
+    if (compute_statistics && (pCreateInfo->pNext || !statistics || (statistics & ~supported)))
+       return vn_error(dev->instance, VK_ERROR_FEATURE_NOT_PRESENT);
+    const struct vk_properties *props = &dev->physical_device->base.vk.properties;
+    const VkDeviceSize payload = (util_bitcount(statistics) + 1) * sizeof(uint64_t);
++   const VkDeviceSize prefix = (fragment + clipping) * sizeof(uint64_t);
+    const VkDeviceSize slot_size = fragment ?
+-      align64(payload + sizeof(uint64_t), MAX2(8, props->minStorageBufferOffsetAlignment)) : payload;
++      align64(payload + prefix, MAX2(8, props->minStorageBufferOffsetAlignment)) : payload + prefix;
+    if (compute_statistics && pCreateInfo->queryCount > props->maxStorageBufferRange / slot_size)
+       return vn_error(dev->instance, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+@@ -163,7 +166,8 @@
+
+    pool->xfb_inline = dev->xfb && pool->type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
+    pool->emulated_statistics = statistics;
+-   pool->fragment_stride = fragment ? slot_size : 0;
++   pool->statistics_stride = statistics ? slot_size : 0;
++   pool->statistics_prefix = prefix;
+    if (pool->emulated_statistics)
+       pool->saturate_on_overflow = false;
+    if (pool->xfb_inline || pool->emulated_statistics) {
+--- a/src/virtio/vulkan/vn_query_pool.h
++++ b/src/virtio/vulkan/vn_query_pool.h
+@@ -24,7 +24,9 @@
+ #define VN_QUERY_STATISTICS_GS VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT
+ #define VN_QUERY_STATISTICS_GS_OUTPUT VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT
+ #define VN_QUERY_STATISTICS_CLIPPING_INPUT VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT
+-#define VN_QUERY_STATISTICS_PRIMITIVE_CAPTURE (VN_QUERY_STATISTICS_GS_OUTPUT | VN_QUERY_STATISTICS_CLIPPING_INPUT)
++#define VN_QUERY_STATISTICS_CLIPPING_OUTPUT VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT
++#define VN_QUERY_STATISTICS_PRIMITIVE_CAPTURE (VN_QUERY_STATISTICS_GS_OUTPUT | VN_QUERY_STATISTICS_CLIPPING_INPUT | \
++                                              VN_QUERY_STATISTICS_CLIPPING_OUTPUT)
+ #define VN_QUERY_STATISTICS_DRAWS (VN_QUERY_STATISTICS_IA | VN_QUERY_STATISTICS_TCS | VN_QUERY_STATISTICS_GS)
+
+ struct vn_query_pool {
+@@ -42,7 +44,8 @@
+    bool saturate_on_overflow;
+    bool xfb_inline;
+    VkQueryPipelineStatisticFlags emulated_statistics;
+-   VkDeviceSize fragment_stride;
++   VkDeviceSize statistics_stride;
++   VkDeviceSize statistics_prefix;
+    VkDescriptorPool fragment_pool;
+    VkDescriptorSet *fragment_sets;
+ };
+@@ -60,13 +63,13 @@
+ static inline VkDeviceSize
+ vn_query_feedback_stride(const struct vn_query_pool *pool)
+ {
+-   return pool->fragment_stride ? pool->fragment_stride : vn_query_feedback_payload(pool);
++   return pool->statistics_stride ? pool->statistics_stride : vn_query_feedback_payload(pool);
+ }
+
+ static inline VkDeviceSize
+ vn_query_feedback_prefix(const struct vn_query_pool *pool)
+ {
+-   return pool->fragment_stride ? sizeof(uint64_t) : 0;
++   return pool->statistics_prefix;
+ }
+
+ VkResult

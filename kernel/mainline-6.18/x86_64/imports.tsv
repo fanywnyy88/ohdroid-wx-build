@@ -1,0 +1,2 @@
+# Symbol	Binding	Relocated	Provider	Role
+darwin_uml_vm_invalidate_code_frames	GLOBAL	yes	runtime-mmu	Publish writes to executable file-backed and anonymous guest frames

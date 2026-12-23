@@ -1,0 +1,101 @@
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+index 1767ddf..363db94 100644
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -2288,5 +2288,6 @@ static VkResult
+ vn_create_xfb_graphics_pipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                  const VkGraphicsPipelineCreateInfo *infos,
+-                                 const VkAllocationCallbacks *allocator, VkPipeline *pipelines)
++                                 const VkAllocationCallbacks *allocator, VkPipeline *pipelines,
++                                 struct vn_viewport_plan *const *viewport_plans)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+@@ -2297,4 +2298,6 @@ vn_create_xfb_graphics_pipelines(VkDevice device, VkPipelineCache cache, uint32_
+
+    for (uint32_t i = 0; i < count; ++i) {
++      if (viewport_plans && viewport_plans[i])
++         continue;
+       struct vn_xfb_pipeline_link *link = NULL;
+       result = vn_link_xfb_pipeline(dev, alloc, &infos[i], &link);
+@@ -2321,5 +2324,5 @@ vn_create_xfb_graphics_pipelines(VkDevice device, VkPipelineCache cache, uint32_
+       /* Temporary modules must remain alive until pipeline creation completes. */
+       result = vn_create_graphics_pipelines(device, cache, count, linked_infos ? linked_infos : infos,
+-                                            allocator, pipelines, links != NULL, NULL);
++                                            allocator, pipelines, links || viewport_plans, viewport_plans);
+    } else {
+       memset(pipelines, 0, count * sizeof(*pipelines));
+@@ -2530,4 +2533,5 @@ vn_viewport_prepare_plan(const VkGraphicsPipelineCreateInfo *info,
+
+    uint32_t kept = 0;
++   plan->app.depth_clamp = info->pRasterizationState->depthClampEnable;
+    for (uint32_t i = 0; i < dynamic_count; ++i) {
+       const VkDynamicState state = dynamic->pDynamicStates[i];
+@@ -2545,4 +2549,10 @@ vn_viewport_prepare_plan(const VkGraphicsPipelineCreateInfo *info,
+          plan->app.scissor_mode = VN_VIEWPORT_DYNAMIC_COUNT;
+          break;
++      case VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT:
++      case VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT:
++      case VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT:
++      case VK_DYNAMIC_STATE_DEPTH_CLAMP_RANGE_EXT:
++         vk_free(alloc, plan);
++         return VK_ERROR_FEATURE_NOT_PRESENT;
+       default:
+          plan->states[kept++] = state;
+@@ -2571,4 +2581,14 @@ vn_viewport_prepare_plan(const VkGraphicsPipelineCreateInfo *info,
+ }
+
++static bool
++vn_viewport_has_depth_clip(const VkPipelineRasterizationStateCreateInfo *raster)
++{
++   if (!raster->pNext)
++      return !raster->depthClampEnable;
++   const VkPipelineRasterizationDepthClipStateCreateInfoEXT *clip = raster->pNext;
++   return clip->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT &&
++          !clip->pNext && clip->depthClipEnable;
++}
++
+ static VkResult
+ vn_viewport_prepare_pipeline(struct vn_device *dev, VkGraphicsPipelineCreateInfo *info,
+@@ -2579,8 +2599,8 @@ vn_viewport_prepare_pipeline(struct vn_device *dev, VkGraphicsPipelineCreateInfo
+    if ((flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) ||
+        vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR) ||
+-       dev->xfb || VN_DEBUG(BLEND_PIPELINE) || vn_xfb_position_enabled(dev))
++       vn_pipeline_uses_dual_source(info))
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkPipelineRasterizationStateCreateInfo *raster = info->pRasterizationState;
+-   if (!raster || raster->pNext || raster->depthClampEnable ||
++   if (!raster || !vn_viewport_has_depth_clip(raster) ||
+        raster->polygonMode != VK_POLYGON_MODE_FILL ||
+        !info->pMultisampleState || info->pMultisampleState->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT)
+@@ -2780,5 +2800,6 @@ vn_dispatch_graphics_pipelines(VkDevice device,
+                            const VkGraphicsPipelineCreateInfo *pCreateInfos,
+                            const VkAllocationCallbacks *pAllocator,
+-                           VkPipeline *pPipelines)
++                           VkPipeline *pPipelines,
++                           struct vn_viewport_plan *const *viewport_plans)
+ {
+    if (VN_DEBUG(BLEND_PIPELINE)) {
+@@ -2796,7 +2817,7 @@ vn_dispatch_graphics_pipelines(VkDevice device,
+    if (dev->xfb || vn_xfb_position_enabled(dev))
+       return vn_create_xfb_graphics_pipelines(device, pipelineCache, createInfoCount,
+-                                              pCreateInfos, pAllocator, pPipelines);
++                                              pCreateInfos, pAllocator, pPipelines, viewport_plans);
+    return vn_create_graphics_pipelines(device, pipelineCache, createInfoCount, pCreateInfos,
+-                                       pAllocator, pPipelines, false, NULL);
++                                       pAllocator, pPipelines, viewport_plans != NULL, viewport_plans);
+ }
+
+@@ -2972,11 +2993,6 @@ vn_CreateGraphicsPipelines(VkDevice device,
+    if (result == VK_SUCCESS) {
+       const VkGraphicsPipelineCreateInfo *infos = fix.infos ? fix.infos : pCreateInfos;
+-      if (fix.viewport_plans) {
+-         result = vn_create_graphics_pipelines(device, pipelineCache, createInfoCount, infos,
+-                                               pAllocator, pPipelines, true, fix.viewport_plans);
+-      } else {
+-         result = vn_dispatch_graphics_pipelines(device, pipelineCache, createInfoCount,
+-                                                 infos, pAllocator, pPipelines);
+-      }
++      result = vn_dispatch_graphics_pipelines(device, pipelineCache, createInfoCount,
++                                              infos, pAllocator, pPipelines, fix.viewport_plans);
+    } else {
+       memset(pPipelines, 0, sizeof(*pPipelines) * createInfoCount);

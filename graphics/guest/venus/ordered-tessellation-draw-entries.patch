@@ -1,0 +1,42 @@
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -2232,6 +2232,13 @@
+            uint32_t firstVertex,
+            uint32_t firstInstance)
+ {
++#ifdef VN_TESS_EXECUTION_BUILD
++   if (VN_DEBUG(TESS_EXECUTION)) {
++      const VkDrawIndirectCommand args = { vertexCount, instanceCount, firstVertex, firstInstance };
++      if (vn_ordered_record_draw(commandBuffer, VK_NULL_HANDLE, 0, 1, 0, false, &args))
++         return;
++   }
++#endif
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    if (!vn_cmd_prepare_fragment_statistics(commandBuffer, cmd))
+       return;
+@@ -2306,6 +2313,13 @@
+                   int32_t vertexOffset,
+                   uint32_t firstInstance)
+ {
++#ifdef VN_TESS_EXECUTION_BUILD
++   if (VN_DEBUG(TESS_EXECUTION)) {
++      const VkDrawIndexedIndirectCommand args = { indexCount, instanceCount, firstIndex, vertexOffset, firstInstance };
++      if (vn_ordered_record_draw(commandBuffer, VK_NULL_HANDLE, 0, 1, 0, true, &args))
++         return;
++   }
++#endif
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    if (!vn_cmd_prepare_fragment_statistics(commandBuffer, cmd))
+       return;
+@@ -2778,6 +2792,11 @@
+                    uint32_t drawCount,
+                    uint32_t stride)
+ {
++#ifdef VN_TESS_EXECUTION_BUILD
++   if (VN_DEBUG(TESS_EXECUTION) &&
++       vn_ordered_record_draw(commandBuffer, buffer, offset, drawCount, stride, false, NULL))
++      return;
++#endif
+    const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = drawCount, .stride = stride };
+    if (!vn_cmd_prepare_fragment_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer)))
+       return;

@@ -1,0 +1,109 @@
+virglrenderer e0a1caf3b147bb26dfe524dbb85ded1177e7e49e with the OHOS Venus overlay
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/tree/e0a1caf3b147bb26dfe524dbb85ded1177e7e49e
+
+Diagnostic for stock Mesa X11 PRIME. Translate export and log the resulting
+texture import request. This probe does not implement a GL view of the buffer.
+
+diff --git a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
+old mode 100755
+new mode 100644
+index 9f62509..a1e44eb
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -39,9 +39,16 @@ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
+     */
+
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
++   VkExternalMemoryBufferCreateInfo *requested = vkr_find_struct(
++      args->pCreateInfo->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   if (dev->physical_device->native_image_dma_buf && requested &&
++       requested->handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
++      requested->handleTypes = virgl_native_memory->handle_type;
++      vkr_buffer_create_and_add(dispatch->data, args);
++      return;
++   }
+    if (dev->physical_device->native_memory_export &&
+-       !vkr_find_struct(args->pCreateInfo->pNext,
+-                        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO)) {
++       !requested) {
+       const VkExternalMemoryBufferCreateInfo external = {
+          .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+          .pNext = args->pCreateInfo->pNext,
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+old mode 100755
+new mode 100644
+index de408c4..47853a1
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -336,6 +336,9 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    const struct vkr_image *image = dedicated && dedicated->image ?
+       vkr_image_from_handle(dedicated->image) : NULL;
+    const VkDeviceSize native_blob_size = image ? image->native_blob_size : 0;
++   const bool native_prime_buffer = physical_dev->native_image_dma_buf &&
++      !res_info && !image && might_export &&
++      export_info->handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+    struct virgl_renderer_image_memory native = {0};
+    VkMemoryDedicatedAllocateInfo native_dedicated;
+@@ -379,8 +382,9 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       alloc_info->pNext = &native_dedicated;
+       if (!native_resource)
+          valid_fd_types = 1 << VIRGL_RESOURCE_FD_NATIVE_BUFFER;
+-   } else if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info &&
+-              physical_dev->native_memory_export && !might_export) {
++   } else if (native_prime_buffer ||
++              ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info &&
++               physical_dev->native_memory_export && !might_export)) {
+       if (export_info) {
+          export_info->handleTypes = virgl_native_memory->handle_type;
+       } else {
+@@ -391,7 +395,12 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+          };
+          alloc_info->pNext = &local_native_export;
+       }
+-      if (!vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)) {
++      if (native_prime_buffer && dedicated) {
++         void *previous = vkr_find_prev_struct(
++            alloc_info, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
++         vkr_pnext_set_next(previous, dedicated->pNext);
++      }
++      if (native_prime_buffer || !dedicated) {
+          const uint64_t alignment = virgl_native_memory->map_alignment;
+          if (alloc_info->allocationSize > UINT64_MAX - alignment + 1) {
+             args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+@@ -399,6 +408,9 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+          }
+          alloc_info->allocationSize = (alloc_info->allocationSize + alignment - 1) & ~(alignment - 1);
+       }
++      if (native_prime_buffer)
++         vkr_log("probe: PRIME buffer allocated with native export size=%llu type=%u",
++                 (unsigned long long)alloc_info->allocationSize, alloc_info->memoryTypeIndex);
+       valid_fd_types = 1 << VIRGL_RESOURCE_FD_NATIVE_BUFFER;
+    } else if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
+       /* An implementation can support dma_buf import along with opaque fd export/import.
+@@ -701,6 +713,9 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+          vkr_log("native memory export failed");
+          return false;
+       }
++      if (mem->might_export)
++         vkr_log("probe: PRIME buffer exported resource=%u size=%llu flags=%u",
++                 resource_id, (unsigned long long)blob_size, blob_flags);
+       mem->exported = true;
+       *out_blob = (struct virgl_context_blob){
+          .type = VIRGL_RESOURCE_FD_NATIVE_BUFFER,
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+old mode 100755
+new mode 100644
+index d9bc857..3cdc77b
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -13660,6 +13660,9 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+
+       if (res->fd_type == VIRGL_RESOURCE_FD_NATIVE_BUFFER) {
+          res->pipe_resource = vrend_import_native_gl_image(res_id, args, &create_args);
++         if (!res->pipe_resource)
++            virgl_error("probe: NativeBuffer cannot be imported as texture resource=%u %ux%u stride=%u\n",
++                        res_id, args->width, args->height, args->plane_strides[0]);
+          if (!res->pipe_resource)
+             return EINVAL;
+          goto attach;

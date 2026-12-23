@@ -1,0 +1,119 @@
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -45,6 +45,7 @@
+    { "xfb_indirect", VN_DEBUG_XFB_INDIRECT },
+    { "ordered_submit", VN_DEBUG_ORDERED_SUBMIT },
+    { "ordered_record", VN_DEBUG_ORDERED_RECORD },
++   { "ordered_batch", VN_DEBUG_ORDERED_BATCH },
+    { "null_index", VN_DEBUG_NULL_INDEX },
+    { "load_none", VN_DEBUG_LOAD_NONE },
+    { "compute_statistics", VN_DEBUG_COMPUTE_STATISTICS },
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -149,6 +149,7 @@
+    VN_DEBUG_CLIPPING_OUTPUT = 1ull << 31,
+    VN_DEBUG_ORDERED_SUBMIT = 1ull << 32,
+    VN_DEBUG_ORDERED_RECORD = 1ull << 33,
++   VN_DEBUG_ORDERED_BATCH = 1ull << 34,
+ };
+
+ enum vn_perf {
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -47,9 +47,10 @@
+ vn_cmd_xfb_flush_native_queries(VkCommandBuffer handle);
+ static void
+ vn_cmd_xfb_restart_rendering(VkCommandBuffer handle, const struct vn_xfb_capture *capture);
+-static struct vn_command_buffer *
+-vn_ordered_record_shadow(struct vn_command_buffer *cmd,
+-                         VkCommandTypeEXT opcode, bool track_state);
++static unsigned
++vn_ordered_record_shadows(struct vn_command_buffer *cmd,
++                          VkCommandTypeEXT opcode, bool track_state,
++                          VkCommandBuffer handles[2]);
+ static void
+ vn_ordered_record_flush_query(VkCommandBuffer handle);
+ static void
+@@ -72,11 +73,14 @@
+          if (track_state)                                                      \
+             vn_bcn_save_state(_cmd, _start, _cmd->cs.cur - _start);            \
+          if (unlikely(_cmd->builder.ordered_record)) {                         \
+-            struct vn_command_buffer *_shadow = vn_ordered_record_shadow(      \
+-               _cmd, VK_COMMAND_TYPE_##cmd_name##_EXT, track_state);           \
+-            if (_shadow) {                                                     \
++            VkCommandBuffer _handles[2];                                       \
++            const unsigned _count = vn_ordered_record_shadows(                 \
++               _cmd, VK_COMMAND_TYPE_##cmd_name##_EXT, track_state, _handles); \
++            for (unsigned _i = 0; _i < _count; _i++) {                         \
++               struct vn_command_buffer *_shadow =                             \
++                  vn_command_buffer_from_handle(_handles[_i]);                 \
+                if (vn_cs_encoder_reserve(&_shadow->cs, _cmd_size))             \
+-                  vn_encode_##cmd_name(&_shadow->cs, 0, _cmd->ordered_suffix,  \
++                  vn_encode_##cmd_name(&_shadow->cs, 0, _handles[_i],          \
+                                        ##__VA_ARGS__);                         \
+                else                                                            \
+                   vk_command_buffer_set_error(&_cmd->base.vk,                  \
+@@ -1069,6 +1073,8 @@
+
+       if (cmd->ordered_suffix)
+          vn_FreeCommandBuffers(device, commandPool, 1, &cmd->ordered_suffix);
++      if (cmd->ordered_batch)
++         vn_FreeCommandBuffers(device, commandPool, 1, &cmd->ordered_batch);
+       vn_cmd_reset(cmd, true);
+       vn_cs_encoder_fini(&cmd->cs);
+       vn_command_buffer_base_fini(&cmd->base);
+@@ -1088,8 +1094,13 @@
+    vn_cmd_reset(cmd, flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
+
+    vn_async_vkResetCommandBuffer(dev->primary_ring, commandBuffer, flags);
+-   if (cmd->ordered_suffix)
+-      return vn_ResetCommandBuffer(cmd->ordered_suffix, flags);
++   if (cmd->ordered_suffix) {
++      const VkResult result = vn_ResetCommandBuffer(cmd->ordered_suffix, flags);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   if (cmd->ordered_batch)
++      return vn_ResetCommandBuffer(cmd->ordered_batch, flags);
+
+    return VK_SUCCESS;
+ }
+@@ -1228,6 +1239,8 @@
+       !dev->bcn && !dev->vertex_replay && !dev->xfb && !dev->blend && !dev->viewport_remap &&
+       !dev->compute_statistics && cmd->base.vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+       !(pBeginInfo->flags & ~VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
++   cmd->builder.ordered_batch_enabled = cmd->builder.ordered_record &&
++      VN_DEBUG(ORDERED_BATCH) && dev->base.vk.enabled_features.drawIndirectFirstInstance;
+
+    vn_encode_vkBeginCommandBuffer(&cmd->cs, 0, commandBuffer, pBeginInfo);
+
+@@ -2760,8 +2773,9 @@
+                           uint32_t drawCount,
+                           uint32_t stride)
+ {
+-   if (VN_DEBUG(ORDERED_RECORD))
+-      vn_ordered_record_split(commandBuffer, buffer, offset, drawCount);
++   if (VN_DEBUG(ORDERED_RECORD) &&
++       vn_ordered_record_split(commandBuffer, buffer, offset, drawCount, stride))
++      return;
+    const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = drawCount,
+       .stride = stride, .indexed = true };
+    if (!vn_cmd_prepare_fragment_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer)))
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -103,6 +103,7 @@
+    struct vn_xfb_order xfb_order;
+    bool ordered_record;
+    bool ordered_shadow_begun;
++   bool ordered_batch_enabled;
+    bool ordered_split;
+    VkQueryPool ordered_query_pool;
+    uint32_t ordered_query;
+@@ -135,6 +136,7 @@
+    struct vn_query_feedback_cmd *linked_qfb_cmd;
+
+    VkCommandBuffer ordered_suffix;
++   VkCommandBuffer ordered_batch;
+    struct vn_feedback_buffer *ordered_indirect;
+    bool ordered_internal;
+ };

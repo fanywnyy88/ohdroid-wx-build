@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Sat, 21 Nov 2026 17:55:40 +0800
+Subject: [PATCH] um: release reported free RAM on HarmonyOS
+
+---
+ arch/um/kernel/physmem.c | 10 +++++-----
+ arch/um/os-OHOS/Makefile |  1 +
+ arch/um/os-OHOS/memory.c | 40 +++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 45 insertions(+), 6 deletions(-)
+
+diff --git a/arch/um/kernel/physmem.c b/arch/um/kernel/physmem.c
+index daf13f6494c4a8f46bd2facb192132c1c63a951b..47eca2da78b1ac726b421e76df9f276d529ba590 100644
+--- a/arch/um/kernel/physmem.c
++++ b/arch/um/kernel/physmem.c
+@@ -443,7 +443,7 @@ static void physmem_commit_failed(unsigned long long offset,
+ 	 * The pages are usable either way; the host only failed to count or
+ 	 * wire them. Say so once rather than on every allocation.
+ 	 */
+-	pr_warn_once("Darwin guest RAM: host could not commit %llu bytes at %llx (%d)\n",
++	pr_warn_once("UML guest RAM: host could not commit %llu bytes at %llx (%d)\n",
+ 		     length, offset, err);
+ }
+ 
+@@ -458,7 +458,7 @@ void __init uml_physmem_commit_init(void)
+ 		BITS_TO_LONGS(physmem_chunks) * sizeof(unsigned long),
+ 		SMP_CACHE_BYTES);
+ 	if (!physmem_uncommitted)
+-		panic("Darwin guest RAM: no chunk map for %lu chunks\n",
++		panic("UML guest RAM: no chunk map for %lu chunks\n",
+ 		      physmem_chunks);
+ 	bitmap_fill(physmem_uncommitted, physmem_chunks);
+ }
+@@ -603,7 +603,7 @@ static int uml_report_free_pages(struct page_reporting_dev_info *prdev,
+ 			 * else.
+ 			 */
+ 			WRITE_ONCE(physmem_release_failed, true);
+-			pr_warn("Darwin free-page reporting disabled: host refused to release %x bytes at %llx (%d)\n",
++			pr_warn("UML free-page reporting disabled: host refused to release %x bytes at %llx (%d)\n",
+ 				sg->length, offset, err);
+ 			return 0;
+ 		}
+@@ -621,11 +621,11 @@ static int __init uml_page_reporting_init(void)
+ 	int err = page_reporting_register(&uml_page_reporting);
+ 
+ 	if (err) {
+-		pr_warn("Darwin free-page reporting unavailable (%d)\n", err);
++		pr_warn("UML free-page reporting unavailable (%d)\n", err);
+ 		return 0;
+ 	}
+ 	WRITE_ONCE(physmem_reporting, true);
+-	pr_info("Darwin free-page reporting returns free guest memory to the host\n");
++	pr_info("UML free-page reporting returns free guest memory to the host\n");
+ 	return 0;
+ }
+ late_initcall(uml_page_reporting_init);
+diff --git a/arch/um/os-OHOS/Makefile b/arch/um/os-OHOS/Makefile
+index ca8d7f9217fbd88b6b34fe3625bb1870bf4a5005..00f672349832d9c703c1fae50e4d7344713d1f2a 100644
+--- a/arch/um/os-OHOS/Makefile
++++ b/arch/um/os-OHOS/Makefile
+@@ -6,5 +6,6 @@ obj-$(CONFIG_UML_OHOS_HVC) += hvc.o
+ obj-$(CONFIG_SMP) += smp.o
+ USER_OBJS := $(obj-y)
+ CFLAGS_file.o += $(if $(CONFIG_BLK_DEV_UBD),-DUML_OHOS_UBD)
++CFLAGS_memory.o += $(if $(CONFIG_PAGE_REPORTING),-DUML_OHOS_PAGE_REPORTING)
+ 
+ include $(srctree)/arch/um/scripts/Makefile.rules
+diff --git a/arch/um/os-OHOS/memory.c b/arch/um/os-OHOS/memory.c
+index 4fb2a9590f1bbc83069a948e0fd92da513b5cb04..2451818a23f19d4fcccf8c9d996a1fb0b3387df8 100644
+--- a/arch/um/os-OHOS/memory.c
++++ b/arch/um/os-OHOS/memory.c
+@@ -3,12 +3,17 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <limits.h>
++#include <linux/falloc.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ #include <os.h>
+ #include "../os-Darwin/uml_darwin_host.h"
+ #include "../os-Darwin/uml_darwin_memory.h"
+ 
++#ifdef UML_OHOS_PAGE_REPORTING
++static int ram_fd = -1;
++#endif
++
+ int create_mem_file(unsigned long long length)
+ {
+ 	int fd, error;
+@@ -21,14 +26,47 @@ int create_mem_file(unsigned long long length)
+ 			    0600);
+ 	if (fd < 0)
+ 		return -errno;
+-	if (ftruncate(fd, (off_t)length) == 0)
++	if (ftruncate(fd, (off_t)length) == 0) {
++#ifdef UML_OHOS_PAGE_REPORTING
++		ram_fd = fd;
++#endif
+ 		return fd;
++	}
+ 
+ 	error = errno;
+ 	darwin_uml_close(fd);
+ 	return -error;
+ }
+ 
++#ifdef UML_OHOS_PAGE_REPORTING
++int os_physmem_release(unsigned long long offset, unsigned long long length)
++{
++	int result;
++
++	if (!length)
++		return 0;
++	if (ram_fd < 0)
++		return -EBADF;
++	if (length > LLONG_MAX || offset > LLONG_MAX - length)
++		return -EOVERFLOW;
++
++	/*
++	 * Page reporting has isolated this free range. Punch the RAM backing
++	 * so every shared view can fault the range back in when reused.
++	 */
++	CATCH_EINTR(result = fallocate(ram_fd, FALLOC_FL_PUNCH_HOLE |
++				      FALLOC_FL_KEEP_SIZE, (off_t)offset,
++				      (off_t)length));
++	return result < 0 ? -errno : 0;
++}
++
++int os_physmem_commit(unsigned long long offset, unsigned long long length)
++{
++	/* OHOS materializes sparse MAP_SHARED pages on access. */
++	return 0;
++}
++#endif
++
+ static int host_protection(int read, int write, int execute)
+ {
+ 	return (read ? PROT_READ : 0) | (write ? PROT_WRITE : 0) |

@@ -1,0 +1,48 @@
+diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -1271,34 +1271,22 @@
+    vn_wsi_flush(queue);
+ 
+    if (VN_DEBUG(ORDERED_SUBMIT) && dev->has_sync2) {
+-      const struct vn_command_buffer *recorded = NULL;
+-      uint32_t prefix_command_count = 0;
+       if (VN_DEBUG(ORDERED_RECORD)) {
+-         for (uint32_t i = 0; i < submitCount; i++) {
+-            const VkSubmitInfo2 *batch = &pSubmits[i];
+-            for (uint32_t j = 0; j < batch->commandBufferInfoCount; j++) {
+-               const struct vn_command_buffer *cmd =
+-                  vn_command_buffer_from_handle(batch->pCommandBufferInfos[j].commandBuffer);
+-               if (!cmd->builder.ordered_split)
+-                  continue;
+-               if (recorded || submitCount != 1)
+-                  return VK_ERROR_FEATURE_NOT_PRESENT;
+-               recorded = cmd;
+-               prefix_command_count = j + 1;
+-            }
+-         }
++         bool handled;
++         result = vn_ordered_submit_group(queue, submitCount, pSubmits, fence, false, &handled);
++         if (handled)
++            return result;
+       }
+ 
+       if (vn_ordered_submit_supported(queue, submitCount, pSubmits, fence)) {
+-         if (!recorded && pSubmits->commandBufferInfoCount >= 2 &&
+-             pSubmits->waitSemaphoreInfoCount && pSubmits->signalSemaphoreInfoCount &&
+-             vn_ordered_signals_end_batch(pSubmits))
+-            prefix_command_count = 1;
++         const bool split = pSubmits->commandBufferInfoCount >= 2 &&
++            pSubmits->waitSemaphoreInfoCount && pSubmits->signalSemaphoreInfoCount &&
++            vn_ordered_waits_whole_batch(pSubmits) && vn_ordered_signals_end_batch(pSubmits) &&
++            !vn_ordered_submit_has_suspended_rendering(pSubmits);
++         const uint32_t prefix_command_count = split ? 1 : 0;
+          if (prefix_command_count || queue->ordered_submit)
+             return vn_ordered_submit_enqueue(queue, pSubmits, fence,
+-                                             prefix_command_count, recorded, false);
+-      } else if (recorded) {
+-         return VK_ERROR_FEATURE_NOT_PRESENT;
++                                             prefix_command_count, NULL, false);
+       }
+       result = vn_ordered_submit_drain(queue);
+       if (result != VK_SUCCESS)

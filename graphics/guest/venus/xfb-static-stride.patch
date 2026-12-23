@@ -1,0 +1,270 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -106,6 +106,7 @@
+   'vn_xfb_position.c',
+   'vn_xfb_streams.c',
+   'vn_xfb_capture.c',
++  'vn_xfb_vertex.c',
+   'vn_buffer.c',
+   'vn_command_buffer.c',
+   'vn_common.c',
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -14,6 +14,7 @@
+ #include "vn_blend_render.h"
+ #include "vn_xfb_position.h"
+ #include "vn_xfb_capture.h"
++#include "vn_xfb_vertex.h"
+
+ #include "venus-protocol/vn_protocol_driver_pipeline.h"
+ #include "venus-protocol/vn_protocol_driver_pipeline_cache.h"
+@@ -266,7 +267,7 @@
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+
+    const bool deferred = dev->xfb && vn_xfb_shader_has_multistream(pCreateInfo);
+-   const bool save_code = deferred || VN_DEBUG(BLEND_PIPELINE) || vn_xfb_position_enabled(dev);
++   const bool save_code = dev->xfb || VN_DEBUG(BLEND_PIPELINE) || vn_xfb_position_enabled(dev);
+    const size_t code_size = save_code ? pCreateInfo->codeSize : 0;
+    if (code_size > SIZE_MAX - sizeof(struct vn_shader_module))
+       return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+@@ -629,6 +630,7 @@
+          vn_pipeline_from_handle(pipeline_handles[i]);
+
+       if (!failed_only || pipeline->base.id == 0) {
++         vn_xfb_vertex_pipeline_destroy(dev, pipeline->xfb_vertex);
+          if (pipeline->layout) {
+             vn_pipeline_layout_unref(dev, pipeline->layout);
+          }
+@@ -1925,11 +1927,19 @@
+    return result;
+ }
+
++VkResult
++vn_xfb_create_native_pipeline(struct vn_device *dev, const VkGraphicsPipelineCreateInfo *info, VkPipeline *out)
++{
++   return vn_create_graphics_pipelines(vn_device_to_handle(dev), VK_NULL_HANDLE, 1, info,
++                                       &dev->base.vk.alloc, out, true);
++}
++
+ struct vn_xfb_pipeline_link {
+    struct vn_xfb_pipeline_link *next;
+    VkShaderModule module;
+    VkShaderModuleCreateInfo code;
+    struct vn_xfb_stream_layout *xfb;
++   struct vn_xfb_vertex_pipeline *vertex;
+    uint32_t index;
+    VkPipelineShaderStageCreateInfo stages[];
+ };
+@@ -1984,6 +1994,7 @@
+    VkShaderModuleCreateInfo lowered = { 0 };
+    struct vn_xfb_stream_layout layout;
+    uint32_t location;
++   bool dynamic_stride = false;
+    VkResult result = VK_NOT_READY;
+    if (producer && vn_xfb_position_enabled(dev)) {
+       const VkShaderModuleCreateInfo producer_code = vn_xfb_stage_code(producer);
+@@ -2006,6 +2017,9 @@
+       if (info->pDynamicState) {
+          for (uint32_t i = 0; i < info->pDynamicState->dynamicStateCount; ++i) {
+             VkDynamicState state = info->pDynamicState->pDynamicStates[i];
++            dynamic_stride |= state == VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
++            if (state == VK_DYNAMIC_STATE_VERTEX_INPUT_EXT)
++               supported = false;
+             if (state == VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE || state == VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY)
+                supported = false;
+          }
+@@ -2068,6 +2082,26 @@
+       if (inline_code)
+          stage->pNext = NULL;
+    }
++   if (dynamic_stride) {
++      if (info->stageCount != 2) {
++         result = VK_ERROR_FEATURE_NOT_PRESENT;
++      } else {
++         VkGraphicsPipelineCreateInfo native = *info;
++         native.pStages = link->stages;
++         const VkShaderModuleCreateInfo source[2] = {
++            vn_xfb_stage_code(&link->stages[0]), vn_xfb_stage_code(&link->stages[1]),
++         };
++         result = vn_xfb_vertex_pipeline_create(dev, &native, source, &link->vertex);
++      }
++      if (result != VK_SUCCESS) {
++         vn_log(dev->instance, "xfb static vertex template result=%d", result);
++         vn_DestroyShaderModule(vn_device_to_handle(dev), link->module, alloc);
++         free((void *)link->code.pCode);
++         vk_free(alloc, link->xfb);
++         vk_free(alloc, link);
++         return result;
++      }
++   }
+    *out = link;
+    return VK_SUCCESS;
+ }
+@@ -2119,10 +2153,13 @@
+       struct vn_pipeline *pipeline = vn_pipeline_from_handle(pipelines[link->index]);
+       if (pipeline && link->xfb) {
+          pipeline->xfb = link->xfb;
++         pipeline->xfb_vertex = link->vertex;
++         link->vertex = NULL;
+          vn_log(dev->instance, "xfb multistream pipeline fields=%u record_words=%u max_vertices=%u",
+                 link->xfb->field_count, link->xfb->record_words, link->xfb->max_vertices);
+          link->xfb = NULL;
+       }
++      vn_xfb_vertex_pipeline_destroy(dev, link->vertex);
+       vn_DestroyShaderModule(device, link->module, alloc);
+       free((void *)link->code.pCode);
+       vk_free(alloc, link->xfb);
+@@ -2233,6 +2270,7 @@
+    if (!pipeline)
+       return;
+
++   vn_xfb_vertex_pipeline_destroy(dev, pipeline->xfb_vertex);
+    if (pipeline->layout) {
+       vn_pipeline_layout_unref(dev, pipeline->layout);
+    }
+diff --git a/src/virtio/vulkan/vn_pipeline.h b/src/virtio/vulkan/vn_pipeline.h
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -55,6 +55,7 @@
+    enum vn_pipeline_type type;
+    bool blend_render;
+    struct vn_xfb_stream_layout *xfb;
++   struct vn_xfb_vertex_pipeline *xfb_vertex;
+
+    /**
+     * The VkPipelineLayout provided directly (without linking) at pipeline
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1230,6 +1230,7 @@
+       struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+       const struct vn_pipeline *state = vn_pipeline_from_handle(pipeline);
+       cmd->xfb.layout = state->xfb;
++      cmd->xfb.pipeline = pipeline;
+       if (VN_DEBUG(BLEND_PIPELINE))
+          cmd->blend.pipeline = state->blend_render;
+    }
+@@ -1362,6 +1363,29 @@
+                   indexType);
+ }
+
++static void
++vn_cmd_xfb_track_vertex_buffers(struct vn_command_buffer *cmd, uint32_t first, uint32_t count,
++                                const VkBuffer *buffers, const VkDeviceSize *offsets,
++                                const VkDeviceSize *sizes, const VkDeviceSize *strides)
++{
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   if (!dev->xfb)
++      return;
++   struct vn_xfb_vertex_state *state = &cmd->xfb.vertex;
++   for (uint32_t i = 0; i < count && first + i < VN_XFB_VERTEX_BINDINGS; ++i) {
++      const uint32_t binding = first + i;
++      struct vn_xfb_vertex_binding *entry = &state->bindings[binding];
++      entry->buffer = buffers[i];
++      entry->offset = offsets[i];
++      entry->sized = sizes != NULL;
++      entry->size = sizes ? sizes[i] : 0;
++      if (strides) {
++         entry->stride = strides[i];
++         state->stride_mask |= 1u << binding;
++      }
++   }
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdBindVertexBuffers(VkCommandBuffer commandBuffer,
+                         uint32_t firstBinding,
+@@ -1369,12 +1393,18 @@
+                         const VkBuffer *pBuffers,
+                         const VkDeviceSize *pOffsets)
+ {
++   vn_cmd_xfb_track_vertex_buffers(vn_command_buffer_from_handle(commandBuffer),
++                                    firstBinding, bindingCount, pBuffers, pOffsets, NULL, NULL);
+    VN_CMD_ENQUEUE(vkCmdBindVertexBuffers, commandBuffer, firstBinding,
+                   bindingCount, pBuffers, pOffsets);
+ }
+
+ static void
+ vn_cmd_xfb_finish_draw(VkCommandBuffer handle, struct vn_command_buffer *cmd);
++static void
++vn_cmd_xfb_rebind_vertex_buffers(VkCommandBuffer handle, const struct vn_xfb_vertex_state *state,
++                                 bool dynamic);
++
+
+ static bool
+ vn_cmd_xfb_begin_draw(VkCommandBuffer handle, uint32_t count, uint32_t instances)
+@@ -1387,11 +1417,21 @@
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return false;
+    }
+-   VkResult result = vn_xfb_prepare_job(cmd, count, instances);
++   struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   const struct vn_pipeline *pipeline = vn_pipeline_from_handle(capture->pipeline);
++   VkPipeline variant = VK_NULL_HANDLE;
++   VkResult result = pipeline->xfb_vertex ?
++      vn_xfb_vertex_pipeline_get(dev, pipeline->xfb_vertex, &capture->vertex, &variant) : VK_SUCCESS;
++   if (result == VK_SUCCESS)
++      result = vn_xfb_prepare_job(cmd, count, instances);
+    if (result != VK_SUCCESS) {
+       vk_command_buffer_set_error(&cmd->base.vk, result);
+       return false;
+    }
++   if (variant) {
++      VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS, variant);
++      vn_cmd_xfb_rebind_vertex_buffers(handle, &capture->vertex, false);
++   }
+    const struct vn_xfb_job *job = capture->active_job;
+    const VkDeviceSize zero = 0;
+    VN_CMD_ENQUEUE(vkCmdBindTransformFeedbackBuffersEXT, handle, 0, 1, job->buffers, &zero, &job->record_size);
+@@ -2372,6 +2412,8 @@
+       vn_command_buffer_from_handle(commandBuffer);
+    primary_cmd->blend.pipeline = false;
+    primary_cmd->xfb.layout = NULL;
++   primary_cmd->xfb.pipeline = VK_NULL_HANDLE;
++   primary_cmd->xfb.vertex.stride_mask = 0;
+    primary_cmd->bcn.state_size = 0;
+    primary_cmd->bcn.dirty = false;
+    for (uint32_t i = 0; i < commandBufferCount; i++) {
+@@ -2636,6 +2678,19 @@
+ }
+
+ static void
++vn_cmd_xfb_rebind_vertex_buffers(VkCommandBuffer handle, const struct vn_xfb_vertex_state *state,
++                                 bool dynamic)
++{
++   uint32_t mask = state->stride_mask;
++   while (mask) {
++      const uint32_t binding = u_bit_scan(&mask);
++      const struct vn_xfb_vertex_binding *entry = &state->bindings[binding];
++      VN_CMD_ENQUEUE(vkCmdBindVertexBuffers2, handle, binding, 1, &entry->buffer, &entry->offset,
++                     entry->sized ? &entry->size : NULL, dynamic ? &entry->stride : NULL);
++   }
++}
++
++static void
+ vn_cmd_xfb_finish_draw(VkCommandBuffer handle, struct vn_command_buffer *cmd)
+ {
+    struct vn_xfb_capture *capture = &cmd->xfb;
+@@ -2653,6 +2708,11 @@
+     */
+    VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
+    vn_cmd_xfb_scatter(handle, cmd, job);
++   const struct vn_pipeline *pipeline = vn_pipeline_from_handle(capture->pipeline);
++   if (pipeline->xfb_vertex) {
++      VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS, capture->pipeline);
++      vn_cmd_xfb_rebind_vertex_buffers(handle, &capture->vertex, true);
++   }
+    VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
+ }
+
+@@ -2735,6 +2795,8 @@
+                          const VkDeviceSize *pSizes,
+                          const VkDeviceSize *pStrides)
+ {
++   vn_cmd_xfb_track_vertex_buffers(vn_command_buffer_from_handle(commandBuffer),
++                                    firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides);
+    VN_CMD_ENQUEUE(vkCmdBindVertexBuffers2, commandBuffer, firstBinding,
+                   bindingCount, pBuffers, pOffsets, pSizes, pStrides);
+ }

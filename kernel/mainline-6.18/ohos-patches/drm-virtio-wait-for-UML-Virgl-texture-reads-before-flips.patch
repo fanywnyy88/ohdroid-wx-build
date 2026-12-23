@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Mon, 23 Nov 2026 17:28:27 +0800
+Subject: [PATCH] drm/virtio: wait for UML Virgl texture reads before flips
+
+---
+ drivers/gpu/drm/virtio/virtgpu_drv.c    |  1 +
+ drivers/gpu/drm/virtio/virtgpu_drv.h    |  1 +
+ drivers/gpu/drm/virtio/virtgpu_object.c |  1 +
+ drivers/gpu/drm/virtio/virtgpu_plane.c  | 11 ++++++++---
+ drivers/gpu/drm/virtio/virtgpu_uml.h    |  2 ++
+ 5 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/virtio/virtgpu_drv.c b/drivers/gpu/drm/virtio/virtgpu_drv.c
+index 1436b16768ed36ae9b9d0c4058e29e06143cc60f..984548a14c3df0800ec160b5a708618b6f51edaa 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_drv.c
++++ b/drivers/gpu/drm/virtio/virtgpu_drv.c
+@@ -196,6 +196,7 @@ static unsigned int features[] = {
+ 	VIRTIO_GPU_F_UML_SCANOUT_10BIT,
+ #endif
+ 	VIRTIO_GPU_F_UML_SCANOUT_FENCE,
++	VIRTIO_GPU_F_UML_VIRGL_SCANOUT_FENCE,
+ };
+ static struct virtio_driver virtio_gpu_driver = {
+ 	.feature_table = features,
+diff --git a/drivers/gpu/drm/virtio/virtgpu_drv.h b/drivers/gpu/drm/virtio/virtgpu_drv.h
+index 0493ba5f902314b02331225718fde9e49b736e68..a86d8a900b7edce7e419a8b969c70041151833dc 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_drv.h
++++ b/drivers/gpu/drm/virtio/virtgpu_drv.h
+@@ -140,6 +140,7 @@ struct virtio_gpu_object {
+ 	struct sg_table *sgt;
+ 	uint32_t hw_res_handle;
+ 	bool dumb;
++	bool virgl;
+ 	bool created;
+ 	bool attached;
+ 	/* a guest-bound transfer is queued and its mapping not yet synced */
+diff --git a/drivers/gpu/drm/virtio/virtgpu_object.c b/drivers/gpu/drm/virtio/virtgpu_object.c
+index e96a06241f0886dc33a28132763607e9ad2c8959..b90307e30ccada2baf0b8ef30faec67dcd7eceea 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_object.c
++++ b/drivers/gpu/drm/virtio/virtgpu_object.c
+@@ -261,6 +261,7 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
+ 		goto err_free_gem;
+ 
+ 	bo->dumb = params->dumb;
++	bo->virgl = params->virgl && !params->blob;
+ 
+ 	ret = virtio_gpu_object_shmem_init(vgdev, bo, &ents, &nents);
+ 	if (ret != 0)
+diff --git a/drivers/gpu/drm/virtio/virtgpu_plane.c b/drivers/gpu/drm/virtio/virtgpu_plane.c
+index 83faf48ec80c7b25acd2f2bdcec4126a73c8b393..ef725f9a2582142498d363ddd3329650324d33ae 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_plane.c
++++ b/drivers/gpu/drm/virtio/virtgpu_plane.c
+@@ -414,10 +414,15 @@ static int virtio_gpu_plane_prepare_fb(struct drm_plane *plane,
+ 	vgplane_st = to_virtio_gpu_plane_state(new_state);
+ 	bo = gem_to_virtio_gpu_obj(vgfb->base.obj[0]);
+ 
+-	drm_gem_plane_helper_prepare_fb(plane, new_state);
++	ret = drm_gem_plane_helper_prepare_fb(plane, new_state);
++	if (ret)
++		return ret;
+ 
+-	if (bo && bo->host3d_blob && plane->type == DRM_PLANE_TYPE_PRIMARY &&
+-	    virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_UML_SCANOUT_FENCE)) {
++	if (bo && plane->type == DRM_PLANE_TYPE_PRIMARY &&
++	    ((bo->host3d_blob &&
++	      virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_UML_SCANOUT_FENCE)) ||
++	     (bo->virgl &&
++	      virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_UML_VIRGL_SCANOUT_FENCE)))) {
+ 		vgplane_st->fence = virtio_gpu_fence_alloc(vgdev,
+ 							 vgdev->fence_drv.scanout_context, 0);
+ 		return vgplane_st->fence ? 0 : -ENOMEM;
+diff --git a/drivers/gpu/drm/virtio/virtgpu_uml.h b/drivers/gpu/drm/virtio/virtgpu_uml.h
+index c3a54dee36bd3f5d425d12cbc1198f5756259b4f..468de8fa52a27ab8ed70727874f8b6bac0db6318 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_uml.h
++++ b/drivers/gpu/drm/virtio/virtgpu_uml.h
+@@ -75,6 +75,8 @@ struct virtio_gpu_ctrl_hdr {
+ #define VIRTIO_GPU_F_UML_SCANOUT_10BIT 21
+ /* A fenced HOST3D RESOURCE_FLUSH completes after the host stops reading it. */
+ #define VIRTIO_GPU_F_UML_SCANOUT_FENCE 24
++/* The same completion contract for a Virgl 3D texture. */
++#define VIRTIO_GPU_F_UML_VIRGL_SCANOUT_FENCE 25
+ 
+ /* events_read bit 1; VIRTIO_GPU_EVENT_DISPLAY is bit 0. */
+ #define VIRTIO_GPU_EVENT_UML_MEMORY (1 << 1)

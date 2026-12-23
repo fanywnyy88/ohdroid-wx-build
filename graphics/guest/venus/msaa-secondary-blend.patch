@@ -1,0 +1,88 @@
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1082,20 +1082,42 @@
+    if (!cmd->builder.defer_secondary)
+       return;
+
+-   /* Existing inherited-rendering statistics can stay in the native secondary.
+-    * Vertex statistics require the primary's attachment-preserving cuts.
++   /* Vertex statistics need the primary's attachment-preserving cuts.
++    * Draws implemented by the blend renderer own their separate attachments.
+     */
++   bool needs_replay = false;
++   bool transformed_blend = false;
+    list_for_each_entry(struct vk_cmd_queue_entry, packet, &cmd->base.vk.cmd_queue.cmds, cmd_link) {
+-      if (packet->type != VK_CMD_BEGIN_QUERY)
+-         continue;
+-      const struct vn_query_pool *pool =
+-         vn_query_pool_from_handle(packet->u.begin_query.query_pool);
+-      if (pool->emulated_statistics & VN_QUERY_STATISTICS_VS) {
+-         cmd->builder.defer_secondary = false;
+-         cmd->builder.replay_secondary = true;
+-         return;
++      switch (packet->type) {
++      case VK_CMD_BIND_PIPELINE: {
++         const struct vk_cmd_bind_pipeline *bind = &packet->u.bind_pipeline;
++         if (bind->pipeline_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
++            transformed_blend = vn_pipeline_from_handle(bind->pipeline)->blend_render;
++         break;
+       }
+-   }
++      case VK_CMD_DRAW:
++      case VK_CMD_DRAW_INDEXED:
++      case VK_CMD_DRAW_INDIRECT:
++      case VK_CMD_DRAW_INDEXED_INDIRECT:
++         if (transformed_blend)
++            goto native;
++         break;
++      case VK_CMD_BEGIN_QUERY: {
++         const struct vn_query_pool *pool = vn_query_pool_from_handle(packet->u.begin_query.query_pool);
++         needs_replay |= (pool->emulated_statistics & VN_QUERY_STATISTICS_VS) != 0;
++         break;
++      }
++      default:
++         break;
++      }
++   }
++   if (needs_replay) {
++      cmd->builder.defer_secondary = false;
++      cmd->builder.replay_secondary = true;
++      return;
++   }
++
++native:
+    vn_cmd_materialize_secondary(cmd);
+ }
+
+@@ -1497,7 +1519,7 @@
+                !inheritance_info->pipelineStatistics && !inheritance_info->occlusionQueryEnable &&
+                inheritance_rendering_info->rasterizationSamples > VK_SAMPLE_COUNT_1_BIT;
+             cmd->builder.defer_secondary = VN_DEBUG(MSAA_SECONDARY_REPLAY) &&
+-               !VN_DEBUG(BLEND_PIPELINE) && dev->compute_statistics && dev->vertex_replay &&
++               dev->compute_statistics && dev->vertex_replay &&
+                cmd->builder.secondary_statistics && !inheritance_rendering_info->viewMask &&
+                inheritance_rendering_info->colorAttachmentCount == 1 &&
+                inheritance_rendering_info->depthAttachmentFormat == VK_FORMAT_UNDEFINED &&
+@@ -2636,7 +2658,7 @@
+ vn_cmd_defer_secondary_rendering(struct vn_command_buffer *cmd,
+                                  const VkRenderingInfo *info)
+ {
+-   if (!VN_DEBUG(MSAA_SECONDARY_REPLAY) || VN_DEBUG(BLEND_PIPELINE) ||
++   if (!VN_DEBUG(MSAA_SECONDARY_REPLAY) ||
+        cmd->builder.is_simultaneous || cmd->builder.statistics_pool ||
+        (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) ||
+        info->flags != VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT ||
+@@ -2663,7 +2685,11 @@
+         color->resolveMode != VK_RESOLVE_MODE_AVERAGE_BIT))
+       return false;
+
+-   const struct vk_image *image = &vn_image_view_from_handle(color->imageView)->image->base.vk;
+-   if (image->samples == VK_SAMPLE_COUNT_1_BIT ||
++   const struct vn_image_view *view = vn_image_view_from_handle(color->imageView);
++   const struct vk_image *image = &view->image->base.vk;
++   /* The internal passes clear CONTENTS_SECONDARY_COMMAND_BUFFERS. Keep
++    * targets eligible for blend writeback on the original rendering path.
++    */
++   if (view->blend_storage || image->samples == VK_SAMPLE_COUNT_1_BIT ||
+        (image->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
+       return false;

@@ -1,0 +1,30 @@
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index 158c908..6eb450c 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -917,6 +917,8 @@ vn_cmd_secondary_enqueue(struct vk_command_buffer *base, enum vk_cmd_type type)
+    case VK_CMD_DRAW_INDEXED:
+    case VK_CMD_DRAW_INDIRECT:
+    case VK_CMD_DRAW_INDEXED_INDIRECT:
++   case VK_CMD_DRAW_INDIRECT_COUNT:
++   case VK_CMD_DRAW_INDEXED_INDIRECT_COUNT:
+    case VK_CMD_DRAW_MULTI_EXT:
+    case VK_CMD_DRAW_MULTI_INDEXED_EXT:
+    case VK_CMD_CLEAR_ATTACHMENTS:
+@@ -1107,6 +1109,8 @@ vn_cmd_finish_secondary_recording(struct vn_command_buffer *cmd)
+       case VK_CMD_DRAW_INDEXED:
+       case VK_CMD_DRAW_INDIRECT:
+       case VK_CMD_DRAW_INDEXED_INDIRECT:
++      case VK_CMD_DRAW_INDIRECT_COUNT:
++      case VK_CMD_DRAW_INDEXED_INDIRECT_COUNT:
+       case VK_CMD_DRAW_MULTI_EXT:
+       case VK_CMD_DRAW_MULTI_INDEXED_EXT:
+          if (transformed_blend)
+@@ -1535,6 +1539,7 @@ vn_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+                inheritance_rendering_info->rasterizationSamples > VK_SAMPLE_COUNT_1_BIT;
+             cmd->builder.defer_secondary = VN_DEBUG(MSAA_SECONDARY_REPLAY) &&
+                dev->compute_statistics && dev->vertex_replay &&
++               !dev->base.vk.enabled_features.nestedCommandBuffer &&
+                cmd->builder.secondary_statistics && !inheritance_rendering_info->viewMask &&
+                inheritance_rendering_info->colorAttachmentCount <= ARRAY_SIZE(cmd->builder.deferred_rendering.colors);
+          }

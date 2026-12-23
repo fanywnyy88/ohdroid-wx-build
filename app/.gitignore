@@ -1,0 +1,11 @@
+.env
+.certs/
+.local/
+.hvigor/
+oh_modules/
+build/
+entry/build/
+entry/.cxx/
+entry/.preview/
+entry/oh_modules/
+*.hap

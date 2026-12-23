@@ -1,0 +1,118 @@
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -92,6 +92,7 @@
+    VkRect2D render_area;
+    /* track if VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT was set */
+    bool is_simultaneous;
++   bool secondary_statistics;
+    VkQueryPool statistics_pool;
+    uint32_t statistics_index;
+    VkQueryPipelineStatisticFlags statistics_mask;
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1258,8 +1258,16 @@
+             *inheritance_rendering_info = vk_find_struct_const(
+                inheritance_info->pNext,
+                COMMAND_BUFFER_INHERITANCE_RENDERING_INFO);
+-         if (inheritance_rendering_info)
++         if (inheritance_rendering_info) {
+             cmd->builder.view_mask = inheritance_rendering_info->viewMask;
++            cmd->builder.secondary_statistics = local_begin_info.in_render_pass &&
++               !cmd->builder.is_simultaneous &&
++               !(cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) &&
++               inheritance_info->pNext == inheritance_rendering_info &&
++               !inheritance_rendering_info->pNext && !inheritance_rendering_info->flags &&
++               !inheritance_info->pipelineStatistics && !inheritance_info->occlusionQueryEnable &&
++               inheritance_rendering_info->rasterizationSamples > VK_SAMPLE_COUNT_1_BIT;
++         }
+       }
+    }
+
+@@ -2353,6 +2361,11 @@
+       pRenderingInfo = vn_blend_begin_rendering(cmd, pRenderingInfo);
+    vn_cmd_begin_rendering(cmd, pRenderingInfo);
+    cmd->builder.xfb_suspending = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
++   cmd->builder.secondary_statistics =
++      cmd->base.vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++      !(cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) &&
++      pRenderingInfo->flags == VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT &&
++      !cmd->builder.is_simultaneous && !pRenderingInfo->pNext && !pRenderingInfo->viewMask;
+
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+    cmd->xfb.can_restart_rendering = (dev->xfb || dev->vertex_replay ||
+@@ -2368,6 +2381,7 @@
+
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    vn_cmd_end_rendering(cmd);
++   cmd->builder.secondary_statistics = false;
+    if (!cmd->builder.xfb_suspending) {
+       vn_cmd_xfb_flush_native_queries(commandBuffer);
+       vn_cmd_flush_statistics(commandBuffer);
+@@ -3665,8 +3679,18 @@
+    const struct vn_query_pool *state = vn_query_pool_from_handle(pool);
+    if (!state->emulated_statistics)
+       return false;
++   /* Inherited rendering permits the tracked direct draws and fragment
++    * counters. Vertex replay, index scans and captures require a general
++    * render-scope lowering that is not available from a secondary.
++    */
++   const VkQueryPipelineStatisticFlags secondary_mask =
++      VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
++      VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
++      VN_QUERY_STATISTICS_GS | VN_QUERY_STATISTICS_TCS |
++      VN_QUERY_STATISTICS_FRAGMENT | VN_QUERY_STATISTICS_COMPUTE;
+    if (cmd->builder.statistics_pool || flags || index || cmd->builder.view_mask ||
+-       cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++       (cmd->base.vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
++        (!cmd->builder.secondary_statistics || (state->emulated_statistics & ~secondary_mask))) ||
+        ((state->emulated_statistics & VN_QUERY_STATISTICS_FRAGMENT) &&
+         (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT))) {
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+@@ -4263,6 +4287,38 @@
+    vn_cmd_flush_statistics(commandBuffer);
+ }
+
++static bool
++vn_cmd_merge_secondary_statistics(struct vn_command_buffer *primary,
++                                  const struct vn_command_buffer *secondary)
++{
++   if (list_is_empty(&secondary->builder.pending_statistics))
++      return true;
++   if (!primary->builder.secondary_statistics || !primary->builder.in_render_pass ||
++       primary->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
++      vk_command_buffer_set_error(&primary->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return false;
++   }
++
++   /* Keep ownership on each recording. The same executable secondary can
++    * be submitted again; its results are materialized in the new primary
++    * scope, after the native rendering instance has ended.
++    */
++   const VkAllocationCallbacks *alloc = &primary->base.vk.pool->alloc;
++   list_for_each_entry(struct vn_statistics_result, source,
++                       &secondary->builder.pending_statistics, head) {
++      struct vn_statistics_result *copy =
++         vk_alloc(alloc, sizeof(*copy), VN_DEFAULT_ALIGN, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (!copy) {
++         vk_command_buffer_set_error(&primary->base.vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++         return false;
++      }
++      assert(!source->batch);
++      *copy = *source;
++      list_addtail(&copy->head, &primary->builder.pending_statistics);
++   }
++   return true;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+                       uint32_t commandBufferCount,
+@@ -4296,6 +4352,8 @@
+    for (uint32_t i = 0; i < commandBufferCount; i++) {
+       struct vn_command_buffer *secondary_cmd =
+          vn_command_buffer_from_handle(pCommandBuffers[i]);
++      if (!vn_cmd_merge_secondary_statistics(primary_cmd, secondary_cmd))
++         return;
+       vn_cmd_merge_query_list(primary_cmd, &primary_cmd->builder.query_records,
+                               &secondary_cmd->builder.query_records);
+       vn_cmd_merge_query_list(primary_cmd, &primary_cmd->builder.xfb_native_results,

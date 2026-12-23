@@ -1,0 +1,16 @@
+diff --git a/src/dispatch_common.c b/src/dispatch_common.c
+--- a/src/dispatch_common.c
++++ b/src/dispatch_common.c
+@@ -178,6 +178,12 @@
+ #define OPENGL_LIB "/System/Library/Frameworks/OpenGL.framework/Versions/Current/OpenGL"
+ #define GLES1_LIB "libGLESv1_CM.so"
+ #define GLES2_LIB "libGLESv2.so"
++#elif defined(__OHOS__)
++#define GLX_LIB "libGLv4.so"
++#define OPENGL_LIB "libGLv4.so"
++#define EGL_LIB "libEGL.so"
++#define GLES1_LIB "libGLESv1_CM.so"
++#define GLES2_LIB "libGLESv3.so"
+ #elif defined(__ANDROID__)
+ #define GLX_LIB "libGLESv2.so"
+ #define EGL_LIB "libEGL.so"

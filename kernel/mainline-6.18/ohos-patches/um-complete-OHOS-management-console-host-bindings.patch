@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Fri, 20 Nov 2026 02:47:45 +0800
+Subject: [PATCH] um: complete OHOS management console host bindings
+
+---
+ arch/um/drivers/mconsole_user.c | 10 ++++++----
+ arch/um/os-OHOS/memory.c        |  6 ++++++
+ 2 files changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/arch/um/drivers/mconsole_user.c b/arch/um/drivers/mconsole_user.c
+index bd54f272ebca3ca297699601ef8c8bf800113862..5c0a86ccd0ddc47f3857fd97551ba5dc82146b5b 100644
+--- a/arch/um/drivers/mconsole_user.c
++++ b/arch/um/drivers/mconsole_user.c
+@@ -187,10 +187,15 @@ static int notify_sock = -1;
+ 
+ int mconsole_notify(char *sock_name, int type, const void *data, int len)
+ {
+-	struct sockaddr_un target;
++	struct sockaddr_un target = { .sun_family = AF_UNIX };
+ 	struct mconsole_notify packet;
++	size_t path_len = strlen(sock_name);
+ 	int n, err = 0;
+ 
++	if (path_len >= sizeof(target.sun_path))
++		return -ENAMETOOLONG;
++	memcpy(target.sun_path, sock_name, path_len + 1);
++
+ 	lock_notify();
+ 	if (notify_sock < 0) {
+ 		notify_sock = socket(PF_UNIX, SOCK_DGRAM, 0);
+@@ -205,9 +210,6 @@ int mconsole_notify(char *sock_name, int type, const void *data, int len)
+ 	if (err)
+ 		return err;
+ 
+-	target.sun_family = AF_UNIX;
+-	strcpy(target.sun_path, sock_name);
+-
+ 	packet.magic = MCONSOLE_MAGIC;
+ 	packet.version = MCONSOLE_VERSION;
+ 	packet.type = type;
+diff --git a/arch/um/os-OHOS/memory.c b/arch/um/os-OHOS/memory.c
+index 584a12f78eaf4653c7df97dc26f55c0282aeb03f..4fb2a9590f1bbc83069a948e0fd92da513b5cb04 100644
+--- a/arch/um/os-OHOS/memory.c
++++ b/arch/um/os-OHOS/memory.c
+@@ -74,3 +74,9 @@ int os_drop_memory(void *address, int length)
+ 	result = darwin_uml_vm_drop(address, length);
+ 	return result < 0 ? -errno : result;
+ }
++
++int can_drop_memory(void)
++{
++	/* The management console cannot resize the worker's RAM backing. */
++	return 0;
++}

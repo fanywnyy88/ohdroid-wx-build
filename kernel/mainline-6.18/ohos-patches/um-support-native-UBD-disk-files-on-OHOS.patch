@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Thu, 19 Nov 2026 23:54:50 +0800
+Subject: [PATCH] um: support native UBD disk files on OHOS
+
+---
+ arch/um/drivers/Makefile   |  5 ++++-
+ arch/um/drivers/ubd_kern.c | 21 ++++++++++++++-----
+ arch/um/os-OHOS/Makefile   |  1 +
+ arch/um/os-OHOS/file.c     | 43 +++++++++++++++++++++++++++++++++++++-
+ 4 files changed, 63 insertions(+), 7 deletions(-)
+
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index 587a373cd9a96b724c315a9a7f80c4e2694f2cec..391e5e0231c11a023fbc3f6b1c6a8239eb6d81e7 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -9,7 +9,10 @@
+ vector-objs := vector_kern.o vector_user.o vector_transports.o
+ mconsole-objs := mconsole_kern.o mconsole_user.o
+ hostaudio-objs := hostaudio_kern.o
+-ubd-objs := ubd_kern.o ubd_user.o
++ubd-objs := ubd_kern.o
++ifeq ($(filter Darwin OHOS,$(UML_HOST_OS)),)
++ubd-objs += ubd_user.o
++endif
+ port-objs := port_kern.o port_user.o
+ harddog-objs := harddog_kern.o
+ harddog-builtin-$(CONFIG_UML_WATCHDOG) := harddog_user.o harddog_user_exp.o
+diff --git a/arch/um/drivers/ubd_kern.c b/arch/um/drivers/ubd_kern.c
+index 2c5777427ed2b4ea8fd940e129818a89d305c6d7..b31716a4e032811b63c667b1c7197cb5b0c24356 100644
+--- a/arch/um/drivers/ubd_kern.c
++++ b/arch/um/drivers/ubd_kern.c
+@@ -84,6 +84,7 @@ struct io_thread_req {
+ static void do_io(struct io_thread_req *req, struct io_desc *desc);
+ 
+ 
++#ifndef UML_HOST_EMBEDDED
+ static struct io_thread_req * (*irq_req_buffer)[];
+ static struct io_thread_req *irq_remainder;
+ static int irq_remainder_size;
+@@ -91,6 +92,7 @@ static int irq_remainder_size;
+ static struct io_thread_req * (*io_req_buffer)[];
+ static struct io_thread_req *io_remainder;
+ static int io_remainder_size;
++#endif
+ 
+ 
+ 
+@@ -404,6 +406,7 @@ __uml_help(udb_setup,
+ "    in the boot output.\n\n"
+ );
+ 
++#ifndef UML_HOST_EMBEDDED
+ /* Only changed by ubd_init, which is an initcall. */
+ static int thread_fd = -1;
+ 
+@@ -459,6 +462,7 @@ static int bulk_req_safe_read(
+ 	}
+ 	return n;
+ }
++#endif
+ 
+ static void ubd_end_request(struct io_thread_req *io_req)
+ {
+@@ -474,6 +478,7 @@ static void ubd_end_request(struct io_thread_req *io_req)
+ #endif
+ }
+ 
++#ifndef UML_HOST_EMBEDDED
+ static irqreturn_t ubd_intr(int irq, void *dev)
+ {
+ 	int len, i;
+@@ -492,6 +497,7 @@ static irqreturn_t ubd_intr(int irq, void *dev)
+ 
+ /* Only changed by ubd_init, which is an initcall. */
+ static struct os_helper_thread *io_td;
++#endif
+ 
+ #ifdef UML_HOST_EMBEDDED
+ static struct workqueue_struct *darwin_ubd_wq;
+@@ -531,10 +537,11 @@ static void darwin_ubd_stop(void)
+ 
+ static void kill_io_thread(void)
+ {
+-	if (io_td)
+-		os_kill_helper_thread(io_td);
+ #ifdef UML_HOST_EMBEDDED
+ 	darwin_ubd_stop();
++#else
++	if (io_td)
++		os_kill_helper_thread(io_td);
+ #endif
+ }
+ 
+@@ -1138,6 +1145,7 @@ static int __init ubd_init(void)
+ 	if (register_blkdev(UBD_MAJOR, "ubd"))
+ 		return -1;
+ 
++#ifndef UML_HOST_EMBEDDED
+ 	irq_req_buffer = kmalloc_array(UBD_REQ_BUFFER_SIZE,
+ 				       sizeof(struct io_thread_req *),
+ 				       GFP_KERNEL
+@@ -1159,6 +1167,7 @@ static int __init ubd_init(void)
+ 		printk(KERN_ERR "Failed to initialize ubd buffering\n");
+ 		return -ENOMEM;
+ 	}
++#endif
+ 	platform_driver_register(&ubd_driver);
+ 	mutex_lock(&ubd_lock);
+ 	for (i = 0; i < MAX_DEV; i++){
+@@ -1175,8 +1184,6 @@ late_initcall(ubd_init);
+ 
+ static int __init ubd_driver_init(void)
+ {
+-	int err;
+-
+ #ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * queue_rq() must return before blk_mq_end_request().  An ordered
+@@ -1188,7 +1195,8 @@ static int __init ubd_driver_init(void)
+ 	if (!darwin_ubd_wq)
+ 		return -ENOMEM;
+ 	return 0;
+-#endif
++#else
++	int err;
+ 
+ 	/* Set by CONFIG_BLK_DEV_UBD_SYNC or ubd=sync.*/
+ 	if(global_openflags.s){
+@@ -1208,6 +1216,7 @@ static int __init ubd_driver_init(void)
+ 	if(err < 0)
+ 		printk(KERN_ERR "um_request_irq failed - errno = %d\n", -err);
+ 	return 0;
++#endif
+ }
+ 
+ device_initcall(ubd_driver_init);
+@@ -1779,6 +1788,7 @@ static void do_io(struct io_thread_req *req, struct io_desc *desc)
+ 	req->error = update_bitmap(req, desc);
+ }
+ 
++#ifndef UML_HOST_EMBEDDED
+ /* Changed in start_io_thread, which is serialized by being called only
+  * from ubd_init, which is an initcall.
+  */
+@@ -1835,3 +1845,4 @@ void *io_thread(void *arg)
+ 
+ 	return NULL;
+ }
++#endif
+diff --git a/arch/um/os-OHOS/Makefile b/arch/um/os-OHOS/Makefile
+index 1d89d44a8d5ea121e9d02657a52bca01c7c3a7e7..ba391f11d0cb2888d99e29a1fb9b08415d33d26a 100644
+--- a/arch/um/os-OHOS/Makefile
++++ b/arch/um/os-OHOS/Makefile
+@@ -3,5 +3,6 @@
+ obj-y := carrier.o clock.o file.o irq.o main.o memory.o fault_context.o \
+ 	 signal.o skas_mem.o start_up.o time.o umid.o util.o
+ USER_OBJS := $(obj-y)
++CFLAGS_file.o += $(if $(CONFIG_BLK_DEV_UBD),-DUML_OHOS_UBD)
+ 
+ include $(srctree)/arch/um/scripts/Makefile.rules
+diff --git a/arch/um/os-OHOS/file.c b/arch/um/os-OHOS/file.c
+index 10a797e90780a0e6e07a2ee0f0ae2dd34c4fbebe..ff433c76570b82133b8a1ba60f7c3fe429130311 100644
+--- a/arch/um/os-OHOS/file.c
++++ b/arch/um/os-OHOS/file.c
+@@ -6,6 +6,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <linux/falloc.h>
+ #include <limits.h>
+ #include <stddef.h>
+ #include <stdio.h>
+@@ -63,6 +64,18 @@ int os_stat_file(const char *path, struct uml_stat *out)
+ 	return 0;
+ }
+ 
++#ifdef UML_OHOS_UBD
++int os_file_modtime(const char *path, long long *modtime)
++{
++	struct uml_stat info;
++	int err = os_stat_file(path, &info);
++
++	if (!err)
++		*modtime = info.ust_mtime;
++	return err;
++}
++#endif
++
+ int os_access(const char *path, int mode)
+ {
+ 	int host_mode = (mode & OS_ACC_R_OK ? R_OK : 0) |
+@@ -170,8 +183,36 @@ int os_error_is_disconnect(int error)
+ 
+ int os_sync_file(int fd)
+ {
+-	return fsync(fd) < 0 ? -errno : 0;
++	int result;
++
++	CATCH_EINTR(result = fsync(fd));
++	return result < 0 ? -errno : 0;
++}
++
++#ifdef UML_OHOS_UBD
++static int ohos_fallocate(int fd, int mode, unsigned long long offset, int count)
++{
++	int result;
++
++	if (count <= 0)
++		return -EINVAL;
++	if (offset > LLONG_MAX - (unsigned long long)count)
++		return -EOVERFLOW;
++	CATCH_EINTR(result = fallocate(fd, mode | FALLOC_FL_KEEP_SIZE,
++				      (off_t)offset, (off_t)count));
++	return result < 0 ? -errno : 0;
++}
++
++int os_falloc_punch(int fd, unsigned long long offset, int count)
++{
++	return ohos_fallocate(fd, FALLOC_FL_PUNCH_HOLE, offset, count);
++}
++
++int os_falloc_zeroes(int fd, unsigned long long offset, int count)
++{
++	return ohos_fallocate(fd, FALLOC_FL_ZERO_RANGE, offset, count);
+ }
++#endif
+ 
+ int os_file_size(const char *path, unsigned long long *size)
+ {

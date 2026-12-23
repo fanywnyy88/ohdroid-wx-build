@@ -1,0 +1,308 @@
+virglrenderer e0a1caf3b147bb26dfe524dbb85ded1177e7e49e with the OHOS Venus overlay
+https://gitlab.freedesktop.org/virgl/virglrenderer/-/tree/e0a1caf3b147bb26dfe524dbb85ded1177e7e49e
+
+Queue PRIME copy waits and capture completion in the GL context that reads
+the image. Set the actual mip range for mutable EGLImage textures.
+
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+index 4056bd2..0db3b9a 100644
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -196,7 +196,10 @@ struct virgl_renderer_gl_image {
+    void *image;
+    void *lease;
+    void (*release)(void *lease);
++   /* Enqueue any producer wait before reading, then export completion in the
++    * same GL context after the read is enqueued. */
+    bool (*refresh)(void *lease);
++   void (*finish_read)(void *lease);
+ };
+ 
+ /* Configured for the lifetime of a same-process renderer. Exported FDs belong
+diff --git a/src/vrend/vrend_blitter.c b/src/vrend/vrend_blitter.c
+index eed56e4..9884722 100644
+--- a/src/vrend/vrend_blitter.c
++++ b/src/vrend/vrend_blitter.c
+@@ -786,7 +786,7 @@ static void vrend_set_vertex_param(GLuint prog_id)
+ }
+ 
+ /* implement blitting using OpenGL. */
+-void vrend_renderer_blit_gl(ASSERTED struct vrend_context *ctx,
++bool vrend_renderer_blit_gl(ASSERTED struct vrend_context *ctx,
+                             struct vrend_resource *src_res,
+                             struct vrend_resource *dst_res,
+                             const struct vrend_blit_info *info)
+@@ -811,3 +811,3 @@ bool vrend_renderer_blit_gl(ASSERTED struct vrend_context *ctx,
+    if (!vrend_renderer_init_blit_ctx(blit_ctx))
+-      return;
++      return false;
+    blitter_set_points(blit_ctx, &info->b, src_res, dst_res, &src0, &src1);
+@@ -840,8 +840,10 @@ void vrend_renderer_blit_gl(ASSERTED struct vrend_context *ctx,
+    }
+    if (!prog_id) {
+       virgl_error("Blitter: unable to create or find shader program\n");
+-      return;
++      return true;
+    }
++   if (!vrend_begin_native_read(src_res))
++      return false;
+ 
+    glUseProgram(prog_id);
+ 
+@@ -904,6 +906,8 @@ void vrend_renderer_blit_gl(ASSERTED struct vrend_context *ctx,
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                              GL_TEXTURE_2D, 0, 0);
+    glBindTexture(src_res->target, 0);
++   vrend_finish_native_read(src_res);
++   return true;
+ }
+ 
+ static void delete_program_cb(struct hash_entry *entry)
+diff --git a/src/vrend/vrend_blitter.h b/src/vrend/vrend_blitter.h
+index 91e2435..d00afdd 100644
+--- a/src/vrend/vrend_blitter.h
++++ b/src/vrend/vrend_blitter.h
+@@ -182,7 +182,7 @@ struct vrend_blit_info;
+ #define FS_TEXFETCH_DS_MSAA_ARRAY_GLES HEADER_GLES_MS_ARRAY FS_TEXFETCH_DS_MSAA_BODY_GLES
+ 
+ /* implement blitting using OpenGL. */
+-void vrend_renderer_blit_gl(ASSERTED struct vrend_context *ctx,
++bool vrend_renderer_blit_gl(ASSERTED struct vrend_context *ctx,
+                             struct vrend_resource *src_res,
+                             struct vrend_resource *dst_res,
+                             const struct vrend_blit_info *info);
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 6d34cb6..499d46d 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -5270,19 +5270,20 @@ static void vrend_draw_bind_vertex_binding(struct vrend_context *ctx,
+    }
+ }
+ 
+-static bool vrend_refresh_native_read(struct vrend_resource *res)
++static bool vrend_sync_native_sampler_reads(struct vrend_sub_context *sub_ctx,
++                                            enum pipe_shader_type first,
++                                            enum pipe_shader_type end,
++                                            bool finish)
+ {
+-   return !res || !res->native_gl_image.refresh ||
+-      res->native_gl_image.refresh(res->native_gl_image.lease);
+-}
+-
+-static bool vrend_refresh_draw_native_images(struct vrend_sub_context *sub_ctx)
+-{
+-   for (enum pipe_shader_type shader = PIPE_SHADER_VERTEX; shader < PIPE_SHADER_COMPUTE; ++shader) {
++   for (enum pipe_shader_type shader = first; shader < end; ++shader) {
+       uint32_t mask = sub_ctx->prog->samplers_used_mask[shader];
+       while (mask) {
+          struct vrend_sampler_view *view = sub_ctx->views[shader].views[u_bit_scan(&mask)];
+-         if (view && !vrend_refresh_native_read(view->texture))
++         if (!view)
++            continue;
++         if (finish)
++            vrend_finish_native_read(view->texture);
++         else if (!vrend_begin_native_read(view->texture))
+             return false;
+       }
+    }
+@@ -6085,7 +6086,7 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+       }
+    }
+ 
+-   if (!vrend_refresh_draw_native_images(sub_ctx))
++   if (!vrend_sync_native_sampler_reads(sub_ctx, PIPE_SHADER_VERTEX, PIPE_SHADER_COMPUTE, false))
+       return EIO;
+    vrend_draw_bind_objects(sub_ctx, program_select_result == PROGRAMM_NEW);
+    vrend_fill_sysval_uniform_block(sub_ctx, program_select_result == PROGRAMM_NEW);
+@@ -6274,6 +6275,7 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+ 
+    if (use_advanced_blending)
+       glDisable(GL_BLEND);
++   vrend_sync_native_sampler_reads(sub_ctx, PIPE_SHADER_VERTEX, PIPE_SHADER_COMPUTE, true);
+    return 0;
+ }
+ 
+@@ -6343,6 +6345,10 @@ void vrend_launch_grid(struct vrend_context *ctx,
+ 
+    vrend_use_program(sub_ctx->prog);
+ 
++   if (!vrend_sync_native_sampler_reads(sub_ctx, PIPE_SHADER_COMPUTE, PIPE_SHADER_TYPES, false)) {
++      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, 0);
++      return;
++   }
+    vrend_set_active_pipeline_stage(sub_ctx->prog, PIPE_SHADER_COMPUTE);
+    vrend_draw_bind_ubo_shader(sub_ctx, PIPE_SHADER_COMPUTE, 0);
+    vrend_draw_bind_const_shader(sub_ctx, PIPE_SHADER_COMPUTE, new_program);
+@@ -6369,6 +6375,7 @@ void vrend_launch_grid(struct vrend_context *ctx,
+    } else {
+       glDispatchCompute(grid[0], grid[1], grid[2]);
+    }
++   vrend_sync_native_sampler_reads(sub_ctx, PIPE_SHADER_COMPUTE, PIPE_SHADER_TYPES, true);
+ }
+ 
+ static GLenum translate_blend_func(uint32_t pipe_blend)
+@@ -8953,7 +8960,8 @@ static int vrend_resource_alloc_texture(struct vrend_resource *gr,
+       }
+    }
+ 
+-   if (!format_can_texture_storage) {
++   /* Importing an EGLImage can replace immutable storage with a mutable level. */
++   if (!has_bit(gr->storage_bits, VREND_STORAGE_GL_IMMUTABLE)) {
+       glTexParameteri(gr->target, GL_TEXTURE_BASE_LEVEL, 0);
+       glTexParameteri(gr->target, GL_TEXTURE_MAX_LEVEL, pr->last_level);
+    }
+@@ -10862,7 +10870,7 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
+                                    util_format_name(dst_res->base.format), dst_res->base.nr_samples,
+                                    dstx, dsty, dstz);
+ 
+-   if (!vrend_refresh_native_read(src_res)) {
++   if (!vrend_begin_native_read(src_res)) {
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, src_handle);
+       return;
+    }
+@@ -10872,7 +10880,7 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
+                   src_box->x, src_box->width);
+       vrend_resource_buffer_copy(ctx, src_res, dst_res, dstx,
+                                  src_box->x, src_box->width);
+-      return;
++      goto done;
+    }
+ 
+    comp_flags = VREND_COPY_COMPAT_FLAG_ALLOW_COMPRESSED;
+@@ -10887,7 +10895,7 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
+       VREND_DEBUG(dbg_copy_resource, ctx, "COPY_REGION: use glCopyImageSubData\n");
+       vrend_copy_sub_image(src_res, dst_res, src_level, src_box,
+                            dst_level, dstx, dsty, dstz);
+-      return;
++      goto done;
+    }
+ 
+    if (!vrend_format_can_render(src_res->base.format) ||
+@@ -10895,7 +10903,7 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
+       VREND_DEBUG(dbg_copy_resource, ctx, "COPY_REGION: use resource_copy_fallback\n");
+       vrend_resource_copy_fallback(src_res, dst_res, dst_level, dstx,
+                                    dsty, dstz, src_level, src_box);
+-      return;
++      goto done;
+    }
+ 
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->sub->blit_fb_ids[0]);
+@@ -10952,6 +10960,9 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
+ 
+    if (ctx->sub->rs_state.scissor)
+       glEnable(GL_SCISSOR_TEST);
++
++done:
++   vrend_finish_native_read(src_res);
+ }
+ 
+ 
+@@ -11315,7 +11326,7 @@ static void vrend_renderer_blit_fbo(struct vrend_context *ctx,
+ 
+ }
+ 
+-static void vrend_renderer_blit_int(struct vrend_context *ctx,
++static bool vrend_renderer_blit_int(struct vrend_context *ctx,
+                                     struct vrend_resource *src_res,
+                                     struct vrend_resource *dst_res,
+                                     const struct pipe_blit_info *info)
+@@ -11339,15 +11350,20 @@ static void vrend_renderer_blit_int(struct vrend_context *ctx,
+ 
+    vrend_renderer_prepare_blit_extra_info(ctx, src_res, dst_res, &blit_info);
+ 
++   bool read_ok;
+    if (vrend_renderer_prepare_blit(ctx, src_res, dst_res, &blit_info)) {
+       VREND_DEBUG(dbg_blit, ctx, "BLIT_INT: use FBO blit\n");
+-      vrend_renderer_blit_fbo(ctx, src_res, dst_res, &blit_info);
++      read_ok = vrend_begin_native_read(src_res);
++      if (read_ok) {
++         vrend_renderer_blit_fbo(ctx, src_res, dst_res, &blit_info);
++         vrend_finish_native_read(src_res);
++      }
+    } else {
+       blit_info.has_srgb_write_control = has_feature(feat_texture_srgb_decode);
+       blit_info.has_texture_srgb_decode = has_feature(feat_srgb_write_control);
+ 
+       VREND_DEBUG(dbg_blit, ctx, "BLIT_INT: use GL fallback\n");
+-      vrend_renderer_blit_gl(ctx, src_res, dst_res, &blit_info);
++      read_ok = vrend_renderer_blit_gl(ctx, src_res, dst_res, &blit_info);
+       vrend_sync_make_current(ctx->sub->gl_context);
+    }
+ 
+@@ -11356,6 +11372,7 @@ static void vrend_renderer_blit_int(struct vrend_context *ctx,
+ 
+    if (blit_info.dst_view != dst_res->gl_id)
+       glDeleteTextures(1, &blit_info.dst_view);
++   return read_ok;
+ }
+ 
+ void vrend_renderer_blit(struct vrend_context *ctx,
+@@ -11416,10 +11433,6 @@ void vrend_renderer_blit(struct vrend_context *ctx,
+ 
+    if (info->render_condition_enable && !vrend_render_condition_allows(ctx->sub))
+       return;
+-   if (!vrend_refresh_native_read(src_res)) {
+-      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, src_handle);
+-      return;
+-   }
+    if (info->render_condition_enable == false)
+       vrend_pause_render_condition(ctx, true);
+ 
+@@ -11469,6 +11482,7 @@ void vrend_renderer_blit(struct vrend_context *ctx,
+     * to resource_copy_region, in this case and if no render states etx need
+     * to be applied, forward the call to glCopyImageSubData, otherwise do a
+     * normal blit. */
++   bool read_ok;
+    if (has_feature(feat_copy_image) &&
+        (!info->render_condition_enable || !ctx->sub->cond_render_gl_mode) &&
+        format_is_copy_compatible(info->src.format,info->dst.format, comp_flags) &&
+@@ -11484,16 +11498,22 @@ void vrend_renderer_blit(struct vrend_context *ctx,
+        info->src.box.height == info->dst.box.height &&
+        info->src.box.depth == info->dst.box.depth) {
+       VREND_DEBUG(dbg_blit, ctx,  "  Use glCopyImageSubData\n");
+-      vrend_copy_sub_image(src_res, dst_res, info->src.level, &info->src.box,
+-                           info->dst.level, info->dst.box.x, info->dst.box.y,
+-                           info->dst.box.z);
++      read_ok = vrend_begin_native_read(src_res);
++      if (read_ok) {
++         vrend_copy_sub_image(src_res, dst_res, info->src.level, &info->src.box,
++                              info->dst.level, info->dst.box.x, info->dst.box.y,
++                              info->dst.box.z);
++         vrend_finish_native_read(src_res);
++      }
+    } else {
+       VREND_DEBUG(dbg_blit, ctx, "  Use blit_int\n");
+-      vrend_renderer_blit_int(ctx, src_res, dst_res, info);
++      read_ok = vrend_renderer_blit_int(ctx, src_res, dst_res, info);
+    }
+ 
+    if (info->render_condition_enable == false)
+       vrend_pause_render_condition(ctx, false);
++   if (!read_ok)
++      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, src_handle);
+ }
+ 
+ void vrend_renderer_set_fence_retire(struct vrend_context *ctx,
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index d421b7f..26c4c82 100644
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -120,6 +120,18 @@ struct vrend_resource {
+    bool is_imported;
+ };
+ 
++static inline bool vrend_begin_native_read(struct vrend_resource *res)
++{
++   return !res->native_gl_image.refresh ||
++      res->native_gl_image.refresh(res->native_gl_image.lease);
++}
++
++static inline void vrend_finish_native_read(struct vrend_resource *res)
++{
++   if (res->native_gl_image.finish_read)
++      res->native_gl_image.finish_read(res->native_gl_image.lease);
++}
++
+ #define VIRGL_TEXTURE_NEED_SWIZZLE        (1 << 0)
+ #define VIRGL_TEXTURE_CAN_TEXTURE_STORAGE (1 << 1)
+ #define VIRGL_TEXTURE_CAN_READBACK        (1 << 2)

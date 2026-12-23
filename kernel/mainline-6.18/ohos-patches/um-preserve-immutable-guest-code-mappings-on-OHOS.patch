@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Fri, 4 Dec 2026 16:41:58 +0800
+Subject: [PATCH] um: preserve immutable guest code mappings on OHOS
+
+---
+ arch/um/os-OHOS/skas_mem.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/arch/um/os-OHOS/skas_mem.c b/arch/um/os-OHOS/skas_mem.c
+index 74e83b3485633f46cab39193c60c789863be3933..f0ded68ac101c897cb084828282a3661f5bb6b82 100644
+--- a/arch/um/os-OHOS/skas_mem.c
++++ b/arch/um/os-OHOS/skas_mem.c
+@@ -15,9 +15,14 @@ int map(struct mm_id *mm, unsigned long address, unsigned long length,
+ 	int host_flags = ((protection & UM_PROT_READ) ? PROT_READ : 0) |
+ 			 ((protection & UM_PROT_WRITE) ? PROT_WRITE : 0) |
+ 			 ((protection & UM_PROT_EXEC) ? PROT_EXEC : 0);
+-	int result = darwin_uml_vm_map_generation(mm->darwin_generation,
++	int guest_code = 0;
++	int result;
++
++	if (protection & UM_PROT_GUEST_CODE)
++		guest_code = (protection & UM_PROT_GUEST_IMMUTABLE) ? 3 : 1;
++	result = darwin_uml_vm_map_generation(mm->darwin_generation,
+ 		(void *)address, fd, offset, length, host_flags,
+-		!!(protection & UM_PROT_GUEST_CODE),
++		guest_code,
+ 		!!(protection & UM_PROT_GUEST_WRITABLE));
+ 
+ 	return result < 0 ? -errno : result;

@@ -1,0 +1,24 @@
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -2027,8 +2027,10 @@
+       }
+       free((void *)linked.pCode);
+       linked = lowered;
+-      if (result == VK_NOT_READY)
++      if (result == VK_NOT_READY) {
++         vn_log(dev->instance, "xfb multistream pipeline unsupported create=%u", !supported);
+          return VK_ERROR_FEATURE_NOT_PRESENT;
++      }
+    }
+    if (result != VK_SUCCESS)
+       return result;
+@@ -2117,6 +2119,8 @@
+       struct vn_pipeline *pipeline = vn_pipeline_from_handle(pipelines[link->index]);
+       if (pipeline && link->xfb) {
+          pipeline->xfb = link->xfb;
++         vn_log(dev->instance, "xfb multistream pipeline fields=%u record_words=%u max_vertices=%u",
++                link->xfb->field_count, link->xfb->record_words, link->xfb->max_vertices);
+          link->xfb = NULL;
+       }
+       vn_DestroyShaderModule(device, link->module, alloc);

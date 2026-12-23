@@ -1,0 +1,70 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -eu
+
+windows="${WINEPREFIX:?}/drive_c/windows"
+media=/usr/local/libexec/winetong-dxvk
+# Ubuntu's wine64 keeps the Windows modules under /usr/lib; WineHQ installs
+# the same tree under /opt/wine-stable. Diagnostic media can run on either.
+builtins=/usr/lib/x86_64-linux-gnu/wine
+if [ ! -d "$builtins/x86_64-windows" ]; then
+    builtins=/opt/wine-stable/lib/wine
+fi
+manifest="$media/release-2.6.2.sha256"
+marker="$windows/.winetong-dxvk"
+rm -f /run/winetong/dxvk-ready
+
+replace_dll() (
+    temporary=$(mktemp "${2%/*}/.winetong-dxvk.XXXXXX")
+    trap 'rm -f -- "$temporary"' EXIT
+    install -m 0644 -- "$1" "$temporary"
+    mv -fT -- "$temporary" "$2"
+)
+
+# The root disk persists between HAP updates. Its payload can contain DLLs
+# left by a previous boot, so the current media writes this flag every time.
+if [ -f "$media/enabled" ] && [ "$(cat "$media/enabled")" = 1 ]; then
+    # Persist ownership before the first replacement so an interrupted
+    # installation can be resumed or undone on the next start.
+    touch "$marker"
+    action=install
+elif [ -f "$marker" ]; then
+    action=restore
+else
+    exit 0
+fi
+
+for arch in x64 x32; do
+    if [ "$arch" = x64 ]; then
+        directory=system32
+        wine_arch=x86_64-windows
+    else
+        directory=syswow64
+        wine_arch=i386-windows
+    fi
+    for dll in d3d8.dll d3d9.dll d3d10core.dll d3d11.dll dxgi.dll; do
+        target="$windows/$directory/$dll"
+        builtin="$builtins/$wine_arch/$dll"
+        if [ "$action" = install ]; then
+            source="$media/$arch/$dll"
+            if cmp -s "$source" "$target"; then continue; fi
+            if [ -e "$target" ] && ! cmp -s "$builtin" "$target"; then
+                printf 'WineTong DXVK will not replace an existing custom DLL: %s\n' "$target" >&2
+                exit 1
+            fi
+            replace_dll "$source" "$target"
+        elif [ -f "$target" ]; then
+            expected=$(awk -v file="$arch/$dll" '$2 == file { print $1 }' "$manifest")
+            actual=$(sha256sum -- "$target")
+            if [ "${actual%% *}" = "$expected" ]; then replace_dll "$builtin" "$target"; fi
+        fi
+    done
+done
+
+if [ "$action" = install ]; then
+    touch /run/winetong/dxvk-ready
+    printf '%s\n' 'WINETONG_DXVK_READY=2.6.2'
+else
+    rm -f "$marker"
+    printf '%s\n' 'WINETONG_DXVK_RESTORED=2.6.2'
+fi

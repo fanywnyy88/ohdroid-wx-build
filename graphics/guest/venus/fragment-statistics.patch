@@ -1,0 +1,592 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -149,6 +149,7 @@
+   'vn_load_none.c',
+   'vn_compute_statistics.c',
+   'vn_compute_statistics_runtime.c',
++  'vn_fragment_statistics.c',
+   'vn_xfb_position.c',
+   'vn_xfb_streams.c',
+   'vn_xfb_capture.c',
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -33,7 +33,7 @@
+    struct list_head head;
+    const struct vn_query_pool *pool;
+    uint32_t query;
+-   uint64_t counts[3];
++   uint64_t counts[4];
+    struct vn_compute_statistics_batch *batch;
+ };
+
+@@ -1295,8 +1295,10 @@
+       struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+       const struct vn_pipeline *state = vn_pipeline_from_handle(pipeline);
+       const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+-      if (dev->compute_statistics)
++      if (dev->compute_statistics) {
+          cmd->builder.assembly_pipeline = state;
++         cmd->builder.statistics_fragment_bound = false;
++      }
+       if (dev->viewport_remap)
+          cmd->viewport_pipeline = state;
+       cmd->vertex_replay.pipeline = state->vertex_replay.compute ? &state->vertex_replay : NULL;
+@@ -1996,6 +1998,45 @@
+                        uint32_t indices, uint32_t instances, uint32_t first_index);
+
+ static bool
++vn_cmd_prepare_fragment_statistics(VkCommandBuffer handle, struct vn_command_buffer *cmd)
++{
++   struct vn_command_buffer_builder *builder = &cmd->builder;
++   const struct vn_pipeline *pipeline = builder->assembly_pipeline;
++   if (!(builder->statistics_mask & VN_QUERY_STATISTICS_FRAGMENT)) {
++      if (builder->statistics_fragment_bound) {
++         VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS,
++                        vn_pipeline_to_handle((struct vn_pipeline *)pipeline));
++         builder->statistics_fragment_bound = false;
++      }
++      return true;
++   }
++
++   if (pipeline && pipeline->fragment_statistics_empty)
++      return true;
++   if (!pipeline || !pipeline->fragment_statistics || cmd->xfb.active || cmd->vertex_replay.pipeline ||
++       builder->view_mask) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return false;
++   }
++   struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   VkDescriptorSet set;
++   const VkResult result = vn_fragment_statistics_set(dev, vn_query_pool_from_handle(builder->statistics_pool),
++                                                     builder->statistics_index, &set);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->base.vk, result);
++      return false;
++   }
++   if (!builder->statistics_fragment_bound) {
++      VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->fragment_statistics);
++      builder->statistics_fragment_bound = true;
++   }
++   struct vn_pipeline_layout *layout = pipeline->fragment_statistics_layout;
++   VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_GRAPHICS,
++                  vn_pipeline_layout_to_handle(layout), layout->fragment_statistics_set, 1, &set, 0, NULL);
++   return true;
++}
++
++static bool
+ vn_cmd_count_draw(VkCommandBuffer handle, uint32_t vertices, uint32_t instances, bool indexed, uint32_t first_index)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
+@@ -2022,8 +2063,8 @@
+ vn_cmd_reject_untracked_draw(VkCommandBuffer handle)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
+-   if (!(cmd->builder.statistics_mask & VN_QUERY_STATISTICS_IA))
+-      return false;
++   if (!(cmd->builder.statistics_mask & (VN_QUERY_STATISTICS_IA | VN_QUERY_STATISTICS_FRAGMENT)))
++      return !vn_cmd_prepare_fragment_statistics(handle, cmd);
+    vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+    return true;
+ }
+@@ -2036,6 +2077,8 @@
+            uint32_t firstInstance)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   if (!vn_cmd_prepare_fragment_statistics(commandBuffer, cmd))
++      return;
+    if (!vn_cmd_count_draw(commandBuffer, vertexCount, instanceCount, false, 0))
+       return;
+    if (unlikely(cmd->vertex_replay.pipeline)) {
+@@ -2107,6 +2150,8 @@
+                   uint32_t firstInstance)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   if (!vn_cmd_prepare_fragment_statistics(commandBuffer, cmd))
++      return;
+    if (!vn_cmd_count_draw(commandBuffer, indexCount, instanceCount, true, firstIndex))
+       return;
+    if (unlikely(cmd->vertex_replay.pipeline)) {
+@@ -2353,6 +2398,8 @@
+                    uint32_t stride)
+ {
+    const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = drawCount, .stride = stride };
++   if (!vn_cmd_prepare_fragment_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer)))
++      return;
+    if (!vn_cmd_capture_assembly(commandBuffer, &draw))
+       return;
+    if (vn_cmd_replay_vertex_indirect(commandBuffer, buffer, offset, drawCount, stride, false))
+@@ -2372,6 +2419,8 @@
+ {
+    const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = drawCount,
+       .stride = stride, .indexed = true };
++   if (!vn_cmd_prepare_fragment_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer)))
++      return;
+    if (!vn_cmd_capture_assembly(commandBuffer, &draw))
+       return;
+    if (vn_cmd_replay_vertex_indirect(commandBuffer, buffer, offset, drawCount, stride, true))
+@@ -2393,6 +2442,8 @@
+ {
+    const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = maxDrawCount,
+       .stride = stride, .count_buffer = countBuffer, .count_offset = countBufferOffset };
++   if (!vn_cmd_prepare_fragment_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer)))
++      return;
+    if (!vn_cmd_capture_assembly(commandBuffer, &draw))
+       return;
+    if (vn_cmd_xfb_draw_indirect(commandBuffer, &draw))
+@@ -2412,6 +2463,8 @@
+ {
+    const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = maxDrawCount,
+       .stride = stride, .count_buffer = countBuffer, .count_offset = countBufferOffset, .indexed = true };
++   if (!vn_cmd_prepare_fragment_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer)))
++      return;
+    if (!vn_cmd_capture_assembly(commandBuffer, &draw))
+       return;
+    if (vn_cmd_xfb_draw_indirect(commandBuffer, &draw))
+@@ -3109,7 +3162,9 @@
+    if (!state->emulated_statistics)
+       return false;
+    if (cmd->builder.statistics_pool || flags || index || cmd->builder.view_mask ||
+-       cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
++       cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++       ((state->emulated_statistics & VN_QUERY_STATISTICS_FRAGMENT) &&
++        (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT))) {
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return true;
+    }
+@@ -3315,12 +3370,20 @@
+ {
+    const struct vn_query_pool *pool = result->pool;
+    const VkBuffer buffer = pool->fb_buf->buf_handle;
+-   const VkDeviceSize offset = result->query * vn_xfb_query_slot_size(pool);
++   const VkDeviceSize slot = result->query * vn_query_feedback_stride(pool);
++   const VkDeviceSize offset = slot + vn_query_feedback_prefix(pool);
+    const VkDeviceSize size = pool->result_array_size * sizeof(uint64_t);
+    const uint64_t available = 1;
+    vn_cmd_xfb_before_transfer(handle);
+    VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, buffer, offset, size, result->counts);
+    vn_cmd_xfb_publish_transfer(handle);
++   if (pool->emulated_statistics & VN_QUERY_STATISTICS_FRAGMENT) {
++      const uint32_t index = util_bitcount(pool->emulated_statistics & (VN_QUERY_STATISTICS_FRAGMENT - 1));
++      const VkBufferCopy copy = { .srcOffset = slot, .dstOffset = offset + index * sizeof(uint64_t),
++                                  .size = sizeof(uint64_t) };
++      VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, buffer, buffer, 1, &copy);
++      vn_cmd_xfb_publish_transfer(handle);
++   }
+    if (result->batch)
+       vn_cmd_finish_indirect_statistics(handle, cmd, result, offset / sizeof(uint32_t));
+    VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, buffer, offset + size, sizeof(available), &available);
+@@ -3357,6 +3420,8 @@
+       result.counts[next++] = builder->ia_vertices;
+    if (flags & VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT)
+       result.counts[next++] = builder->ia_primitives;
++   if (flags & VN_QUERY_STATISTICS_FRAGMENT)
++      result.counts[next++] = 0; /* Published from the shader's counter. */
+    if (flags & VN_QUERY_STATISTICS_COMPUTE)
+       result.counts[next++] = builder->compute_invocations;
+    assert(next == pool->result_array_size);
+@@ -3435,7 +3500,7 @@
+    if (!state->emulated_statistics)
+       VN_CMD_ENQUEUE(vkCmdResetQueryPool, commandBuffer, queryPool, firstQuery, queryCount);
+    if (state->xfb_inline || state->emulated_statistics) {
+-      const VkDeviceSize stride = vn_xfb_query_slot_size(state);
++      const VkDeviceSize stride = vn_query_feedback_stride(state);
+       vn_cmd_xfb_before_transfer(commandBuffer);
+       VN_CMD_ENQUEUE(vkCmdFillBuffer, commandBuffer, state->fb_buf->buf_handle,
+                      firstQuery * stride, queryCount * stride, 0);
+@@ -3488,14 +3553,15 @@
+          vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+          return;
+       }
+-      const VkDeviceSize src_stride = vn_xfb_query_slot_size(state);
++      const VkDeviceSize src_stride = vn_query_feedback_stride(state);
++      const VkDeviceSize payload = vn_query_feedback_payload(state);
+       const VkDeviceSize bytes = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ?
+-                                 src_stride : src_stride - sizeof(uint64_t);
++                                    payload : payload - sizeof(uint64_t);
+       vn_cmd_xfb_before_transfer(commandBuffer);
+       for (uint32_t i = 0; i < queryCount; ++i) {
+-         const VkDeviceSize src = (firstQuery + i) * src_stride;
++         const VkDeviceSize src = (firstQuery + i) * src_stride + vn_query_feedback_prefix(state);
+          const VkDeviceSize dst = dstOffset + i * stride;
+-         VkBufferCopy copies[4] = { { .srcOffset = src, .dstOffset = dst, .size = bytes } };
++         VkBufferCopy copies[5] = { { .srcOffset = src, .dstOffset = dst, .size = bytes } };
+          uint32_t copy_count = 1;
+          if (!(flags & VK_QUERY_RESULT_64_BIT)) {
+             /* Copy the low words of the counters and optional availability
+@@ -3634,6 +3700,7 @@
+
+    primary_cmd->builder.local_invocations = 0;
+    primary_cmd->builder.assembly_pipeline = NULL;
++   primary_cmd->builder.statistics_fragment_bound = false;
+    primary_cmd->viewport_pipeline = NULL;
+    primary_cmd->vertex_replay.pipeline = NULL;
+    primary_cmd->vertex_replay.index.bound = false;
+diff --git a/src/virtio/vulkan/vn_command_buffer.h b/src/virtio/vulkan/vn_command_buffer.h
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -78,6 +78,7 @@
+    VkQueryPool statistics_pool;
+    uint32_t statistics_index;
+    VkQueryPipelineStatisticFlags statistics_mask;
++   bool statistics_fragment_bound;
+    const struct vn_pipeline *assembly_pipeline;
+    VkPrimitiveTopology dynamic_topology;
+    uint32_t dynamic_patch_control_points;
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -10,6 +10,7 @@
+
+ #include "vn_pipeline.h"
+ #include "vn_compute_statistics.h"
++#include "vn_compute_statistics_runtime.h"
+
+ #include "vn_blend.h"
+ #include "vn_blend_render.h"
+@@ -397,6 +398,8 @@
+       vn_pipeline_layout_unref(dev, vn_pipeline_layout_from_handle(pipeline_layout->vertex_replay_layout));
+    if (pipeline_layout->viewport_layout)
+       vn_pipeline_layout_unref(dev, vn_pipeline_layout_from_handle(pipeline_layout->viewport_layout));
++   if (pipeline_layout->fragment_statistics_layout)
++      vn_pipeline_layout_unref(dev, vn_pipeline_layout_from_handle(pipeline_layout->fragment_statistics_layout));
+    if (pipeline_layout->push_descriptor_set_layout) {
+       vn_descriptor_set_layout_unref(
+          dev, pipeline_layout->push_descriptor_set_layout);
+@@ -423,6 +426,34 @@
+ {
+    if (vn_refcount_dec(&pipeline_layout->refcount))
+       vn_pipeline_layout_destroy(dev, pipeline_layout);
++}
++
++static bool
++vn_pipeline_has_fragment_set_space(const struct vn_device *dev, const VkPipelineLayoutCreateInfo *info)
++{
++   const struct vk_properties *props = &dev->physical_device->base.vk.properties;
++   if (info->flags || info->pNext || info->setLayoutCount >= props->maxBoundDescriptorSets ||
++       info->setLayoutCount >= MESA_VK_MAX_DESCRIPTOR_SETS)
++      return false;
++
++   uint64_t resources = 0, storage = 0, dynamic = 0;
++   for (uint32_t i = 0; i < info->setLayoutCount; ++i) {
++      const struct vn_descriptor_set_layout *set = vn_descriptor_set_layout_from_handle(info->pSetLayouts[i]);
++      if (!set)
++         return false;
++      for (uint32_t j = 0; j <= set->last_binding; ++j) {
++         const struct vn_descriptor_set_layout_binding *binding = &set->bindings[j];
++         if (binding->type == VN_DESCRIPTOR_TYPE_MUTABLE_EXT)
++            return false;
++         resources += binding->count;
++         if (binding->type == VN_DESCRIPTOR_TYPE_STORAGE_BUFFER)
++            storage += binding->count;
++         if (binding->type == VN_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
++            dynamic += binding->count;
++      }
++   }
++   return resources < props->maxPerStageResources && storage + dynamic < props->maxPerStageDescriptorStorageBuffers &&
++          storage < props->maxDescriptorSetStorageBuffers;
+ }
+
+ static VkResult
+@@ -509,6 +540,24 @@
+          *pPipelineLayout = VK_NULL_HANDLE;
+          return result;
+       }
++   }
++
++   if (create_viewport_layout && dev->compute_statistics && dev->compute_statistics->fragment_layout &&
++       vn_pipeline_has_fragment_set_space(dev, pCreateInfo)) {
++      VkDescriptorSetLayout sets[MESA_VK_MAX_DESCRIPTOR_SETS];
++      for (uint32_t i = 0; i < pCreateInfo->setLayoutCount; ++i)
++         sets[i] = pCreateInfo->pSetLayouts[i];
++      sets[pCreateInfo->setLayoutCount] = dev->compute_statistics->fragment_layout;
++      VkPipelineLayoutCreateInfo extended = *pCreateInfo;
++      extended.pSetLayouts = sets;
++      ++extended.setLayoutCount;
++      const VkResult result = vn_create_pipeline_layout(device, &extended, &layout->fragment_statistics_layout, false);
++      if (result != VK_SUCCESS) {
++         vn_pipeline_layout_unref(dev, layout);
++         *pPipelineLayout = VK_NULL_HANDLE;
++         return result;
++      }
++      vn_pipeline_layout_from_handle(layout->fragment_statistics_layout)->fragment_statistics_set = pCreateInfo->setLayoutCount;
+    }
+
+    *pPipelineLayout = layout_handle;
+@@ -3072,6 +3121,10 @@
+
+    vn_xfb_indirect_pipeline_destroy(dev, pipeline->xfb_indirect);
+    vn_xfb_vertex_pipeline_destroy(dev, pipeline->xfb_vertex);
++   if (pipeline->fragment_statistics)
++      vn_DestroyPipeline(device, pipeline->fragment_statistics, pAllocator);
++   if (pipeline->fragment_statistics_layout)
++      vn_pipeline_layout_unref(dev, pipeline->fragment_statistics_layout);
+    if (pipeline->vertex_replay.capture)
+       vn_DestroyPipeline(device, pipeline->vertex_replay.capture, NULL);
+    if (pipeline->vertex_replay.index_capture)
+@@ -3438,6 +3491,77 @@
+    assembly->valid = true;
+ }
+
++static void
++vn_pipeline_create_fragment_statistics(struct vn_device *dev, VkPipelineCache cache,
++                                       const VkGraphicsPipelineCreateInfo *info,
++                                       const VkAllocationCallbacks *alloc, struct vn_pipeline *pipeline)
++{
++   if (!dev->compute_statistics->fragment_layout || pipeline->viewport || pipeline->blend_render ||
++       pipeline->vertex_replay.compute || pipeline->xfb || !info->stageCount ||
++       (info->flags & ~(VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT | VK_PIPELINE_CREATE_DERIVATIVE_BIT |
++                       VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT)))
++      return;
++   const VkBaseInStructure *ext = info->pNext;
++   if (ext && (ext->sType != VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO || ext->pNext))
++      return;
++
++   uint32_t fragment = UINT32_MAX;
++   for (uint32_t i = 0; i < info->stageCount; ++i) {
++      if (info->pStages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
++         fragment = i;
++   }
++   if (fragment == UINT32_MAX) {
++      pipeline->fragment_statistics_empty = true;
++      return;
++   }
++   const struct vn_pipeline_layout *layout = vn_pipeline_layout_from_handle(info->layout);
++   if (!layout || !layout->fragment_statistics_layout)
++      return;
++   struct vn_pipeline_layout *extended = vn_pipeline_layout_from_handle(layout->fragment_statistics_layout);
++   const VkPipelineShaderStageCreateInfo *stage = &info->pStages[fragment];
++   const struct vn_shader_module *module = vn_shader_module_from_handle(stage->module);
++   const VkShaderModuleCreateInfo *inline_code = stage->pNext;
++   if (inline_code && (inline_code->sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO || inline_code->pNext || module))
++      return;
++   const VkShaderModuleCreateInfo source = {
++      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++      .pCode = module ? module->code : inline_code ? inline_code->pCode : NULL,
++      .codeSize = module ? module->code_size : inline_code ? inline_code->codeSize : 0,
++   };
++   VkShaderModuleCreateInfo instrumented;
++   VkResult result = vn_fragment_statistics_instrument(&source, stage->pName, extended->fragment_statistics_set,
++                                                      &instrumented);
++   if (result != VK_SUCCESS)
++      return;
++   const VkAllocationCallbacks *shader_alloc = &dev->base.vk.alloc;
++   VkShaderModule shader;
++   result = vn_create_shader_module(dev, &instrumented, shader_alloc, &shader);
++   free((void *)instrumented.pCode);
++   if (result != VK_SUCCESS)
++      return;
++
++   STACK_ARRAY(VkPipelineShaderStageCreateInfo, stages, info->stageCount);
++   memcpy(stages, info->pStages, info->stageCount * sizeof(*stages));
++   stages[fragment].pNext = NULL;
++   stages[fragment].module = shader;
++   VkGraphicsPipelineCreateInfo variant = *info;
++   variant.flags &= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
++   variant.basePipelineHandle = VK_NULL_HANDLE;
++   variant.basePipelineIndex = -1;
++   variant.layout = layout->fragment_statistics_layout;
++   variant.pStages = stages;
++   VkPipeline companion = VK_NULL_HANDLE;
++   result = vn_create_graphics_pipelines(vn_device_to_handle(dev), cache, 1, &variant, alloc, &companion, true, NULL);
++   if (result == VK_SUCCESS) {
++      pipeline->fragment_statistics = companion;
++      pipeline->fragment_statistics_layout = vn_pipeline_layout_ref(dev, extended);
++   } else {
++      vn_DestroyPipeline(vn_device_to_handle(dev), companion, alloc);
++   }
++   STACK_ARRAY_FINISH(stages);
++   vn_destroy_shader_module(dev, shader, shader_alloc);
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_CreateGraphicsPipelines(VkDevice device,
+                            VkPipelineCache pipelineCache,
+@@ -3462,8 +3586,11 @@
+          memset(pPipelines, 0, sizeof(*pPipelines) * createInfoCount);
+       if (dev->compute_statistics) {
+          for (uint32_t i = 0; i < createInfoCount; ++i) {
+-            if (pPipelines[i])
+-               vn_pipeline_record_assembly(vn_pipeline_from_handle(pPipelines[i]), &infos[i]);
++            if (!pPipelines[i])
++               continue;
++            struct vn_pipeline *pipeline = vn_pipeline_from_handle(pPipelines[i]);
++            vn_pipeline_record_assembly(pipeline, &infos[i]);
++            vn_pipeline_create_fragment_statistics(dev, pipelineCache, &infos[i], pAllocator, pipeline);
+          }
+       }
+    } else {
+diff --git a/src/virtio/vulkan/vn_pipeline.h b/src/virtio/vulkan/vn_pipeline.h
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -38,6 +38,8 @@
+    bool has_push_constant_ranges;
+    VkPipelineLayout viewport_layout;
+    VkPipelineLayout vertex_replay_layout;
++   VkPipelineLayout fragment_statistics_layout;
++   uint32_t fragment_statistics_set;
+    uint32_t vertex_replay_set;
+    uint32_t viewport_set;
+    struct vn_refcount refcount;
+@@ -76,6 +78,9 @@
+    enum vn_pipeline_type type;
+    uint32_t local_invocations;
+    struct vn_pipeline_assembly assembly;
++   VkPipeline fragment_statistics;
++   struct vn_pipeline_layout *fragment_statistics_layout;
++   bool fragment_statistics_empty;
+    bool blend_render;
+    enum vn_viewport_mode viewport_mode, scissor_mode;
+    struct vn_viewport_pipeline *viewport;
+diff --git a/src/virtio/vulkan/vn_query_pool.c b/src/virtio/vulkan/vn_query_pool.c
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -13,6 +13,7 @@
+ #include "venus-protocol/vn_protocol_driver_query_pool.h"
+
+ #include "vn_device.h"
++#include "vn_compute_statistics_runtime.h"
+ #include "vn_feedback.h"
+ #include "vn_physical_device.h"
+
+@@ -30,12 +31,16 @@
+
+    const bool compute_statistics = dev->compute_statistics && pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS;
+    const VkQueryPipelineStatisticFlags statistics = compute_statistics ? pCreateInfo->pipelineStatistics : 0;
+-   if (compute_statistics &&
+-       (pCreateInfo->pNext || !statistics || (statistics & ~(VN_QUERY_STATISTICS_IA | VN_QUERY_STATISTICS_COMPUTE))))
++   const bool fragment = statistics & VN_QUERY_STATISTICS_FRAGMENT;
++   const VkQueryPipelineStatisticFlags supported = VN_QUERY_STATISTICS_IA | VN_QUERY_STATISTICS_COMPUTE |
++      (dev->compute_statistics && dev->compute_statistics->fragment_layout ? VN_QUERY_STATISTICS_FRAGMENT : 0);
++   if (compute_statistics && (pCreateInfo->pNext || !statistics || (statistics & ~supported)))
+       return vn_error(dev->instance, VK_ERROR_FEATURE_NOT_PRESENT);
+-   const VkDeviceSize slot_size = (util_bitcount(statistics) + 1) * sizeof(uint64_t);
+-   if (compute_statistics && (VkDeviceSize)pCreateInfo->queryCount * slot_size >
+-                              dev->physical_device->base.vk.properties.maxStorageBufferRange)
++   const struct vk_properties *props = &dev->physical_device->base.vk.properties;
++   const VkDeviceSize payload = (util_bitcount(statistics) + 1) * sizeof(uint64_t);
++   const VkDeviceSize slot_size = fragment ?
++      align64(payload + sizeof(uint64_t), MAX2(8, props->minStorageBufferOffsetAlignment)) : payload;
++   if (compute_statistics && pCreateInfo->queryCount > props->maxStorageBufferRange / slot_size)
+       return vn_error(dev->instance, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+    struct vn_query_pool *pool =
+@@ -156,11 +161,17 @@
+
+    pool->xfb_inline = dev->xfb && pool->type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
+    pool->emulated_statistics = statistics;
++   pool->fragment_stride = fragment ? slot_size : 0;
+    if (pool->emulated_statistics)
+       pool->saturate_on_overflow = false;
+    if (pool->xfb_inline || pool->emulated_statistics) {
+-      const VkResult result = vn_query_feedback_buffer_init_once(dev, pool);
++      VkResult result = vn_query_feedback_buffer_init_once(dev, pool);
++      if (result == VK_SUCCESS && fragment)
++         result = vn_fragment_statistics_pool_init(dev, pool);
+       if (result != VK_SUCCESS) {
++         vn_fragment_statistics_pool_fini(dev, pool);
++         if (pool->fb_buf)
++            vn_feedback_buffer_destroy(dev, pool->fb_buf, alloc);
+          simple_mtx_destroy(&pool->mutex);
+          vn_object_base_fini(&pool->base);
+          vk_free(alloc, pool);
+@@ -191,6 +202,7 @@
+
+    alloc = pAllocator ? pAllocator : &pool->allocator;
+
++   vn_fragment_statistics_pool_fini(dev, pool);
+    if (pool->fb_buf)
+       vn_feedback_buffer_destroy(dev, pool->fb_buf, alloc);
+
+@@ -219,8 +231,8 @@
+       /* Feedback results are always 64 bit and include availability bit
+        * (also 64 bit)
+        */
+-      const uint32_t slot_size = (pool->result_array_size * 8) + 8;
+-      const uint32_t offset = slot_size * firstQuery;
++      const VkDeviceSize slot_size = vn_query_feedback_stride(pool);
++      const VkDeviceSize offset = slot_size * firstQuery;
+       memset(pool->fb_buf->data + offset, 0, slot_size * queryCount);
+    }
+ }
+@@ -237,9 +249,9 @@
+    /* Feedback results are always 64 bit and include availability bit
+     * (also 64 bit)
+     */
+-   const uint32_t slot_array_size = pool->result_array_size + 1;
+-   uint64_t *src = pool->fb_buf->data;
+-   src += slot_array_size * firstQuery;
++   const VkDeviceSize slot_array_size = vn_query_feedback_stride(pool) / sizeof(uint64_t);
++   const uint64_t *src = (const uint64_t *)pool->fb_buf->data +
++      slot_array_size * firstQuery + vn_query_feedback_prefix(pool) / sizeof(uint64_t);
+
+    uint32_t dst_index = 0;
+    uint32_t src_index = 0;
+@@ -312,9 +324,9 @@
+    /* Feedback results are always 64 bit and include availability bit
+     * (also 64 bit)
+     */
+-   const uint32_t step = pool->result_array_size + 1;
+-   const uint64_t *avail = (uint64_t *)pool->fb_buf->data +
+-                           first_query * step + pool->result_array_size;
++   const VkDeviceSize step = vn_query_feedback_stride(pool) / sizeof(uint64_t);
++   const uint64_t *avail = (const uint64_t *)pool->fb_buf->data + first_query * step +
++      vn_query_feedback_prefix(pool) / sizeof(uint64_t) + pool->result_array_size;
+
+    struct vn_relax_state relax_state =
+       vn_relax_init(dev->instance, VN_RELAX_REASON_QUERY);
+@@ -436,7 +448,7 @@
+    if (pool->fb_buf)
+       goto out_unlock;
+
+-   const uint32_t slot_size = (pool->result_array_size + 1) * sizeof(uint64_t);
++   const VkDeviceSize slot_size = vn_query_feedback_stride(pool);
+    if (pool->query_count > UINT32_MAX / slot_size) {
+       result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       goto out_unlock;
+diff --git a/src/virtio/vulkan/vn_query_pool.h b/src/virtio/vulkan/vn_query_pool.h
+--- a/src/virtio/vulkan/vn_query_pool.h
++++ b/src/virtio/vulkan/vn_query_pool.h
+@@ -19,6 +19,7 @@
+    (VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT | \
+     VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT)
+ #define VN_QUERY_STATISTICS_COMPUTE VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT
++#define VN_QUERY_STATISTICS_FRAGMENT VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT
+
+ struct vn_query_pool {
+    struct vn_object_base base;
+@@ -35,12 +36,33 @@
+    bool saturate_on_overflow;
+    bool xfb_inline;
+    VkQueryPipelineStatisticFlags emulated_statistics;
++   VkDeviceSize fragment_stride;
++   VkDescriptorPool fragment_pool;
++   VkDescriptorSet *fragment_sets;
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vn_query_pool,
+                                base.vk,
+                                VkQueryPool,
+                                VK_OBJECT_TYPE_QUERY_POOL)
+
++static inline VkDeviceSize
++vn_query_feedback_payload(const struct vn_query_pool *pool)
++{
++   return (pool->result_array_size + 1) * sizeof(uint64_t);
++}
++
++static inline VkDeviceSize
++vn_query_feedback_stride(const struct vn_query_pool *pool)
++{
++   return pool->fragment_stride ? pool->fragment_stride : vn_query_feedback_payload(pool);
++}
++
++static inline VkDeviceSize
++vn_query_feedback_prefix(const struct vn_query_pool *pool)
++{
++   return pool->fragment_stride ? sizeof(uint64_t) : 0;
++}
++
+ VkResult
+ vn_query_feedback_buffer_init_once(struct vn_device *dev,
+                                    struct vn_query_pool *pool);

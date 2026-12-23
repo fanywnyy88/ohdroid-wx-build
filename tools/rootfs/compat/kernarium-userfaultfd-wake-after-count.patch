@@ -1,0 +1,27 @@
+From Kernarium 538de0dddaa0af5779bfbf7bb8e12e0938c3389a
+Source: tests/integration/kernel/uaccess_userfaultfd_probe.cpp
+
+Publish the test's completed-message count before releasing the faulting
+thread. With the default zero-page ioctl, another CPU can finish the access
+and read the count before the ioctl caller returns to guest userspace.
+
+--- a/tests/integration/kernel/uaccess_userfaultfd_probe.cpp
++++ b/tests/integration/kernel/uaccess_userfaultfd_probe.cpp
+@@ -87,9 +87,16 @@ struct Uffd {
+ 			zero.range.start = message.arg.pagefault.address &
+ 					   ~static_cast<unsigned long long>(page_size - 1);
+ 			zero.range.len = page_size;
++			// Publish the resolved-message count before the waiting task can resume.
++			zero.mode = UFFDIO_ZEROPAGE_MODE_DONTWAKE;
+ 			if (ioctl(self->fd, UFFDIO_ZEROPAGE, &zero) == 0 ||
+-			    errno == EEXIST)
++			    errno == EEXIST) {
+ 				self->served.fetch_add(1);
++				if (ioctl(self->fd, UFFDIO_WAKE, &zero.range)) {
++					std::perror("UFFDIO_WAKE");
++					std::abort();
++				}
++			}
+ 		}
+ 		return nullptr;
+ 	}

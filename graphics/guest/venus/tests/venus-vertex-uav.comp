@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#version 450
+#include "venus-vertex-uav.glsl"
+
+layout(local_size_x = 16) in;
+layout(set = 0, binding = 1, std430) writeonly buffer Outputs {
+    VertexResult vertices[];
+} output_data;
+
+void main()
+{
+    uint vertex = gl_GlobalInvocationID.x;
+    uint instance = gl_GlobalInvocationID.y;
+    if (vertex >= draw.vertex_count || instance >= draw.instance_count)
+        return;
+    output_data.vertices[instance * draw.vertex_count + vertex] =
+        run_vertex(vertex + draw.first_vertex, instance + draw.first_instance);
+}

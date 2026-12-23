@@ -1,0 +1,728 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+index 183ef37..43f16ed 100644
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -112,4 +112,6 @@ libvn_files = files(
+   'vn_geometry_clip.c',
+   'vn_viewport.c',
++  'vn_viewport_lower.c',
++  'vn_viewport_runtime.c',
+   'vn_buffer.c',
+   'vn_command_buffer.c',
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index 79ced2c..fe36b3e 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -26,4 +26,5 @@
+ #include "vn_query_pool.h"
+ #include "vn_render_pass.h"
++#include "vn_viewport_runtime.h"
+
+ static void
+@@ -87,4 +88,6 @@ vn_cmd_flush_xfb_order(VkCommandBuffer handle)
+    VN_CMD_EMIT(cmd_name, commandBuffer, false, ##__VA_ARGS__)
+
++static bool vn_cmd_prepare_viewports(VkCommandBuffer handle);
++
+ #define VN_CMD_DRAW(cmd_name, commandBuffer, ...)                            \
+    do {                                                                      \
+@@ -96,4 +99,6 @@ vn_cmd_flush_xfb_order(VkCommandBuffer handle)
+          break;                                                               \
+       }                                                                      \
++      if (unlikely(draw_cmd->viewport_pipeline) && !vn_cmd_prepare_viewports(commandBuffer)) \
++         break;                                                               \
+       const bool split = draw_cmd->blend.pipeline;                           \
+       if (!split || vn_blend_begin_draw(draw_cmd)) {                          \
+@@ -663,4 +668,5 @@ vn_cmd_begin_render_pass(struct vn_command_buffer *cmd,
+    cmd->builder.subpass_index = 0;
+    cmd->builder.view_mask = vn_render_pass_get_subpass_view_mask(pass, 0);
++   cmd->builder.render_area = begin_info->renderArea;
+
+    if (!pass->present_count)
+@@ -742,4 +748,5 @@ vn_cmd_begin_rendering(struct vn_command_buffer *cmd,
+    cmd->builder.in_render_pass = true;
+    cmd->builder.view_mask = rendering_info->viewMask;
++   cmd->builder.render_area = rendering_info->renderArea;
+ }
+
+@@ -818,4 +825,5 @@ vn_cmd_reset(struct vn_command_buffer *cmd)
+    vn_xfb_capture_reset(cmd);
+    vn_cmd_destroy_depth_copy_buffers(cmd);
++   vn_viewport_command_reset(cmd);
+    vn_blend_command_reset(cmd);
+    vn_bcn_cmd_reset(cmd);
+@@ -1257,4 +1265,7 @@ vn_CmdBindPipeline(VkCommandBuffer commandBuffer,
+       struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+       const struct vn_pipeline *state = vn_pipeline_from_handle(pipeline);
++      const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++      if (dev->viewport_remap)
++         cmd->viewport_pipeline = state;
+       cmd->xfb.layout = state->xfb;
+       cmd->xfb.pipeline = pipeline;
+@@ -1267,4 +1278,77 @@ vn_CmdBindPipeline(VkCommandBuffer commandBuffer,
+ }
+
++enum { HOST_VIEWPORT_OVERRIDDEN = 1, HOST_SCISSOR_OVERRIDDEN = 2 };
++
++static bool
++vn_cmd_prepare_viewports(VkCommandBuffer handle)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   const struct vn_pipeline *pipeline = cmd->viewport_pipeline;
++   if (!pipeline->viewport) {
++      const struct vk_viewport_state *state = &cmd->base.vk.dynamic_graphics_state.vp;
++      if ((cmd->viewport_overridden & HOST_VIEWPORT_OVERRIDDEN) &&
++          pipeline->viewport_mode != VN_VIEWPORT_STATIC) {
++         if (pipeline->viewport_mode == VN_VIEWPORT_DYNAMIC_COUNT)
++            VN_CMD_ENQUEUE(vkCmdSetViewportWithCount, handle, 1, state->viewports);
++         else
++            VN_CMD_ENQUEUE(vkCmdSetViewport, handle, 0, 1, state->viewports);
++         cmd->viewport_overridden &= ~HOST_VIEWPORT_OVERRIDDEN;
++      }
++      if ((cmd->viewport_overridden & HOST_SCISSOR_OVERRIDDEN) &&
++          pipeline->scissor_mode != VN_VIEWPORT_STATIC) {
++         if (pipeline->scissor_mode == VN_VIEWPORT_DYNAMIC_COUNT)
++            VN_CMD_ENQUEUE(vkCmdSetScissorWithCount, handle, 1, state->scissors);
++         else
++            VN_CMD_ENQUEUE(vkCmdSetScissor, handle, 0, 1, state->scissors);
++         cmd->viewport_overridden &= ~HOST_SCISSOR_OVERRIDDEN;
++      }
++      return true;
++   }
++
++   const VkRect2D area = cmd->builder.render_area;
++   if (!cmd->builder.in_render_pass || cmd->builder.view_mask ||
++       cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++       !area.extent.width || !area.extent.height) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return false;
++   }
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   const struct vk_properties *props = &dev->physical_device->base.vk.properties;
++   const VkViewport host = {
++      .x = area.offset.x, .y = area.offset.y,
++      .width = area.extent.width, .height = area.extent.height, .maxDepth = 1,
++   };
++   if (area.extent.width > props->maxViewportDimensions[0] ||
++       area.extent.height > props->maxViewportDimensions[1] ||
++       host.x + host.width > props->viewportBoundsRange[1] ||
++       host.y + host.height > props->viewportBoundsRange[1]) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return false;
++   }
++
++   VkDescriptorSet set;
++   uint32_t offset;
++   const VkResult result = vn_viewport_command_table(cmd, pipeline->viewport, &host, &set, &offset);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->base.vk, result);
++      return false;
++   }
++   const VkPipelineLayout layout = vn_pipeline_layout_to_handle(pipeline->layout);
++   VN_CMD_ENQUEUE(vkCmdSetViewport, handle, 0, 1, &host);
++   VN_CMD_ENQUEUE(vkCmdSetScissor, handle, 0, 1, &area);
++   VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_GRAPHICS,
++                  layout, pipeline->layout->viewport_set, 1, &set, 1, &offset);
++   cmd->viewport_overridden = HOST_VIEWPORT_OVERRIDDEN | HOST_SCISSOR_OVERRIDDEN;
++   return true;
++}
++
++static struct vk_viewport_state *
++vn_cmd_viewport_state(VkCommandBuffer handle)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   return dev->viewport_remap ? &cmd->base.vk.dynamic_graphics_state.vp : NULL;
++}
++
+ static bool
+ vn_cmd_viewport_zero(VkCommandBuffer handle)
+@@ -1281,4 +1365,7 @@ vn_CmdSetViewport(VkCommandBuffer commandBuffer,
+                   const VkViewport *pViewports)
+ {
++   struct vk_viewport_state *state = vn_cmd_viewport_state(commandBuffer);
++   if (state)
++      typed_memcpy(state->viewports + firstViewport, pViewports, viewportCount);
+    if ((firstViewport || viewportCount > 1) && vn_cmd_viewport_zero(commandBuffer)) {
+       if (firstViewport)
+@@ -1296,4 +1383,7 @@ vn_CmdSetScissor(VkCommandBuffer commandBuffer,
+                  const VkRect2D *pScissors)
+ {
++   struct vk_viewport_state *state = vn_cmd_viewport_state(commandBuffer);
++   if (state)
++      typed_memcpy(state->scissors + firstScissor, pScissors, scissorCount);
+    if ((firstScissor || scissorCount > 1) && vn_cmd_viewport_zero(commandBuffer)) {
+       if (firstScissor)
+@@ -2610,4 +2700,6 @@ vn_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+    struct vn_command_buffer *primary_cmd =
+       vn_command_buffer_from_handle(commandBuffer);
++   primary_cmd->viewport_pipeline = NULL;
++   primary_cmd->viewport_overridden = 0;
+    primary_cmd->blend.pipeline = false;
+    primary_cmd->xfb.layout = NULL;
+@@ -3053,4 +3145,9 @@ vn_CmdSetScissorWithCount(VkCommandBuffer commandBuffer,
+                           const VkRect2D *pScissors)
+ {
++   struct vk_viewport_state *state = vn_cmd_viewport_state(commandBuffer);
++   if (state) {
++      state->scissor_count = scissorCount;
++      typed_memcpy(state->scissors, pScissors, scissorCount);
++   }
+    if (scissorCount > 1 && vn_cmd_viewport_zero(commandBuffer))
+       scissorCount = 1;
+@@ -3084,4 +3181,9 @@ vn_CmdSetViewportWithCount(VkCommandBuffer commandBuffer,
+                            const VkViewport *pViewports)
+ {
++   struct vk_viewport_state *state = vn_cmd_viewport_state(commandBuffer);
++   if (state) {
++      state->viewport_count = viewportCount;
++      typed_memcpy(state->viewports, pViewports, viewportCount);
++   }
+    if (viewportCount > 1 && vn_cmd_viewport_zero(commandBuffer))
+       viewportCount = 1;
+diff --git a/src/virtio/vulkan/vn_command_buffer.h b/src/virtio/vulkan/vn_command_buffer.h
+index e0a95c7..0314d42 100644
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -72,4 +72,5 @@ struct vn_command_buffer_builder {
+    /* track the active view mask inside a render pass instance */
+    uint32_t view_mask;
++   VkRect2D render_area;
+    /* track if VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT was set */
+    bool is_simultaneous;
+@@ -83,4 +84,5 @@ struct vn_command_buffer_builder {
+ struct vn_query_feedback_cmd;
+ struct vn_depth_copy_buffer;
++struct vn_viewport_chunk;
+
+ struct vn_command_buffer {
+@@ -92,4 +94,7 @@ struct vn_command_buffer {
+    struct vn_xfb_capture xfb;
+    struct vn_depth_copy_buffer *depth_copy_buffers;
++   struct vn_viewport_chunk *viewport_chunks;
++   const struct vn_pipeline *viewport_pipeline;
++   uint8_t viewport_overridden;
+
+    struct vn_command_buffer_builder builder;
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+index f3cacf4..1c5ab0a 100644
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -45,4 +45,5 @@ static const struct debug_control vn_debug_options[] = {
+    { "int64_lower", VN_DEBUG_INT64_LOWER },
+    { "viewport_zero", VN_DEBUG_VIEWPORT_ZERO },
++   { "viewport_remap", VN_DEBUG_VIEWPORT_REMAP },
+    { NULL, 0 },
+    /* clang-format on */
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+index 1d5c9ba..d7c2b8f 100644
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -137,4 +137,5 @@ enum vn_debug {
+    VN_DEBUG_INT64_LOWER = 1ull << 19,
+    VN_DEBUG_VIEWPORT_ZERO = 1ull << 20,
++   VN_DEBUG_VIEWPORT_REMAP = 1ull << 21,
+ };
+
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+index fa49a36..946c162 100644
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -11,4 +11,6 @@
+ #include "vn_device.h"
+
++#include "vn_viewport_runtime.h"
++
+ #include "vn_bcn.h"
+ #include "vn_blend_render.h"
+@@ -511,4 +513,7 @@ vn_device_init(struct vn_device *dev,
+                         dev->base.vk.enabled_features.multiViewport;
+
++   dev->viewport_remap = dev->viewport_zero && VN_DEBUG(VIEWPORT_REMAP) &&
++      physical_dev->base.vk.supported_features.shaderClipDistance;
++
+    const bool d3d9_trial = VN_DEBUG(D3D9_TRIAL) && VN_DEBUG(BCN_DECODE);
+    if (d3d9_trial || dev->viewport_zero) {
+@@ -522,8 +527,10 @@ vn_device_init(struct vn_device *dev,
+          trial_features2 = *features2;
+          vn_trial_mask_host_features(physical_dev, &trial_features2.features);
++         trial_features2.features.shaderClipDistance |= dev->viewport_remap;
+          trial_create_info.pNext = &trial_features2;
+       } else if (create_info->pEnabledFeatures) {
+          trial_features = *create_info->pEnabledFeatures;
+          vn_trial_mask_host_features(physical_dev, &trial_features);
++         trial_features.shaderClipDistance |= dev->viewport_remap;
+          trial_create_info.pEnabledFeatures = &trial_features;
+       }
+@@ -672,4 +679,6 @@ vn_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (result == VK_SUCCESS)
+       result = vn_xfb_device_init(dev);
++   if (result == VK_SUCCESS)
++      result = vn_viewport_device_init(dev);
+    if (result != VK_SUCCESS) {
+       vn_DestroyDevice(vn_device_to_handle(dev), alloc);
+@@ -700,4 +709,5 @@ vn_DestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator)
+       return;
+
++   vn_viewport_device_fini(dev);
+    vn_xfb_device_fini(dev);
+    vn_blend_render_fini(dev);
+diff --git a/src/virtio/vulkan/vn_device.h b/src/virtio/vulkan/vn_device.h
+index e3f7e82..1aa2522 100644
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -51,4 +51,6 @@ struct vn_device {
+    bool has_sync2;
+    bool viewport_zero;
++   bool viewport_remap;
++   VkDescriptorSetLayout viewport_set_layout;
+
+    simple_mtx_t mutex;
+diff --git a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/vn_physical_device.h
+index 808fd39..40775ae 100644
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -171,5 +171,5 @@ static inline bool
+ vn_physical_device_viewport_zero_trial(const struct vn_physical_device *dev)
+ {
+-   return VN_DEBUG(VIEWPORT_ZERO) && !dev->renderer_multi_viewport &&
++   return (VN_DEBUG(VIEWPORT_ZERO) || VN_DEBUG(VIEWPORT_REMAP)) && !dev->renderer_multi_viewport &&
+           vn_physical_device_is_maleoon_920(dev);
+ }
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+index 77aa115..1767ddf 100644
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -263,5 +263,5 @@ static bool
+ vn_geometry_clip_enabled(const struct vn_device *dev)
+ {
+-   return dev->base.vk.enabled_features.shaderClipDistance &&
++   return (dev->base.vk.enabled_features.shaderClipDistance || dev->viewport_remap) &&
+           vn_physical_device_is_maleoon_920(dev->physical_device);
+ }
+@@ -383,4 +383,7 @@ vn_DestroyShaderModule(VkDevice device,
+ /* pipeline layout commands */
+
++static inline void
++vn_pipeline_layout_unref(struct vn_device *dev, struct vn_pipeline_layout *pipeline_layout);
++
+ static void
+ vn_pipeline_layout_destroy(struct vn_device *dev,
+@@ -388,4 +391,6 @@ vn_pipeline_layout_destroy(struct vn_device *dev,
+ {
+    const VkAllocationCallbacks *alloc = &dev->base.vk.alloc;
++   if (pipeline_layout->viewport_layout)
++      vn_pipeline_layout_unref(dev, vn_pipeline_layout_from_handle(pipeline_layout->viewport_layout));
+    if (pipeline_layout->push_descriptor_set_layout) {
+       vn_descriptor_set_layout_unref(
+@@ -416,9 +421,7 @@ vn_pipeline_layout_unref(struct vn_device *dev,
+ }
+
+-VKAPI_ATTR VkResult VKAPI_CALL
+-vn_CreatePipelineLayout(VkDevice device,
+-                        const VkPipelineLayoutCreateInfo *pCreateInfo,
+-                        const VkAllocationCallbacks *pAllocator,
+-                        VkPipelineLayout *pPipelineLayout)
++static VkResult
++vn_create_pipeline_layout(VkDevice device, const VkPipelineLayoutCreateInfo *pCreateInfo,
++                          VkPipelineLayout *pPipelineLayout, bool create_viewport_layout)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+@@ -463,9 +466,37 @@ vn_CreatePipelineLayout(VkDevice device,
+                                    NULL, &layout_handle);
+
+-   *pPipelineLayout = layout_handle;
++   if (create_viewport_layout && dev->viewport_set_layout &&
++       !pCreateInfo->flags && !pCreateInfo->pNext &&
++       pCreateInfo->setLayoutCount < dev->physical_device->base.vk.properties.maxBoundDescriptorSets &&
++       pCreateInfo->setLayoutCount < MESA_VK_MAX_DESCRIPTOR_SETS) {
++      VkDescriptorSetLayout sets[MESA_VK_MAX_DESCRIPTOR_SETS];
++      for (uint32_t i = 0; i < pCreateInfo->setLayoutCount; ++i)
++         sets[i] = pCreateInfo->pSetLayouts[i];
++      sets[pCreateInfo->setLayoutCount] = dev->viewport_set_layout;
++      VkPipelineLayoutCreateInfo extended = *pCreateInfo;
++      extended.pSetLayouts = sets;
++      ++extended.setLayoutCount;
++      const VkResult result = vn_create_pipeline_layout(device, &extended, &layout->viewport_layout, false);
++      if (result != VK_SUCCESS) {
++         vn_pipeline_layout_unref(dev, layout);
++         *pPipelineLayout = VK_NULL_HANDLE;
++         return result;
++      }
++      vn_pipeline_layout_from_handle(layout->viewport_layout)->viewport_set = pCreateInfo->setLayoutCount;
++   }
+
++   *pPipelineLayout = layout_handle;
+    return VK_SUCCESS;
+ }
+
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_CreatePipelineLayout(VkDevice device,
++                        const VkPipelineLayoutCreateInfo *pCreateInfo,
++                        UNUSED const VkAllocationCallbacks *pAllocator,
++                        VkPipelineLayout *pPipelineLayout)
++{
++   return vn_create_pipeline_layout(device, pCreateInfo, pPipelineLayout, true);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_DestroyPipelineLayout(VkDevice device,
+@@ -701,4 +732,5 @@ vn_destroy_pipeline_handles_internal(struct vn_device *dev,
+             vn_pipeline_layout_unref(dev, pipeline->layout);
+          }
++         vk_free(alloc, pipeline->viewport);
+          vk_free(alloc, pipeline->xfb);
+          vn_object_base_fini(&pipeline->base);
+@@ -1807,4 +1839,11 @@ vn_viewport_zero_prepare(const VkGraphicsPipelineCreateInfo *info,
+ }
+
++struct vn_viewport_plan {
++   struct vn_viewport_pipeline app;
++   VkPipelineViewportStateCreateInfo host_viewport;
++   VkPipelineDynamicStateCreateInfo host_dynamic;
++   VkDynamicState states[];
++};
++
+ static VkResult
+ vn_create_graphics_pipelines(VkDevice device,
+@@ -1814,5 +1853,6 @@ vn_create_graphics_pipelines(VkDevice device,
+                              const VkAllocationCallbacks *pAllocator,
+                              VkPipeline *pPipelines,
+-                             bool want_sync)
++                             bool want_sync,
++                             struct vn_viewport_plan *const *viewport_plans)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+@@ -1845,4 +1885,18 @@ vn_create_graphics_pipelines(VkDevice device,
+       vn_graphics_pipeline_state_fill(&pCreateInfos[i], flags2,
+                                       &pipeline->state, &fix_descs[i]);
++      pipeline->base.viewport_mode = pipeline->state.dynamic.viewport_with_count ? VN_VIEWPORT_DYNAMIC_COUNT :
++         pipeline->state.dynamic.viewport ? VN_VIEWPORT_DYNAMIC : VN_VIEWPORT_STATIC;
++      pipeline->base.scissor_mode = pipeline->state.dynamic.scissor_with_count ? VN_VIEWPORT_DYNAMIC_COUNT :
++         pipeline->state.dynamic.scissor ? VN_VIEWPORT_DYNAMIC : VN_VIEWPORT_STATIC;
++      if (viewport_plans && viewport_plans[i]) {
++         pipeline->base.viewport = vk_alloc(alloc, sizeof(*pipeline->base.viewport), VN_DEFAULT_ALIGN,
++                                             VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++         if (!pipeline->base.viewport) {
++            vn_destroy_pipeline_handles(dev, createInfoCount, pPipelines, alloc);
++            STACK_ARRAY_FINISH(fix_descs);
++            return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++         }
++         *pipeline->base.viewport = viewport_plans[i]->app;
++      }
+       if (dev->viewport_zero &&
+           !vn_viewport_zero_prepare(&pCreateInfos[i], &fix_descs[i].self)) {
+@@ -1867,5 +1921,5 @@ vn_create_graphics_pipelines(VkDevice device,
+          vn_pipeline_layout_from_handle(pCreateInfos[i].layout);
+       if (layout && (layout->push_descriptor_set_layout ||
+-                     layout->has_push_constant_ranges)) {
++                     layout->has_push_constant_ranges || pipeline->viewport)) {
+          pipeline->layout = vn_pipeline_layout_ref(dev, layout);
+       }
+@@ -2041,5 +2095,5 @@ vn_create_dual_source_trial(VkDevice device,
+    native.pColorBlendState = &native_blend;
+    native.pStages = stages;
+-   result = vn_create_graphics_pipelines(device, cache, 1, &native, alloc, pipeline, true);
++   result = vn_create_graphics_pipelines(device, cache, 1, &native, alloc, pipeline, true, NULL);
+    vn_DestroyShaderModule(device, transformed, alloc);
+    if (result == VK_SUCCESS)
+@@ -2052,5 +2106,5 @@ vn_xfb_create_native_pipeline(struct vn_device *dev, const VkGraphicsPipelineCre
+ {
+    return vn_create_graphics_pipelines(vn_device_to_handle(dev), VK_NULL_HANDLE, 1, info,
+-                                       &dev->base.vk.alloc, out, true);
++                                       &dev->base.vk.alloc, out, true, NULL);
+ }
+
+@@ -2267,5 +2321,5 @@ vn_create_xfb_graphics_pipelines(VkDevice device, VkPipelineCache cache, uint32_
+       /* Temporary modules must remain alive until pipeline creation completes. */
+       result = vn_create_graphics_pipelines(device, cache, count, linked_infos ? linked_infos : infos,
+-                                            allocator, pipelines, links != NULL);
++                                            allocator, pipelines, links != NULL, NULL);
+    } else {
+       memset(pipelines, 0, count * sizeof(*pipelines));
+@@ -2305,4 +2359,6 @@ struct vn_shader_pipeline_fix {
+    struct vn_int64_stage_rewrite *shaders;
+    struct vn_clip_shader_module *clip_modules;
++   struct vn_viewport_plan **viewport_plans;
++   uint32_t graphics_count;
+ };
+
+@@ -2408,21 +2464,14 @@ vn_geometry_clip_producer(const VkPipelineShaderStageCreateInfo *stages,
+
+ static VkResult
+-vn_geometry_clip_replace_module(struct vn_device *dev,
+-                                VkPipelineShaderStageCreateInfo *stage,
+-                                uint32_t count, struct vn_shader_pipeline_fix *fix)
++vn_replace_pipeline_module(struct vn_device *dev, VkPipelineShaderStageCreateInfo *stage,
++                           const VkShaderModuleCreateInfo *code, struct vn_shader_pipeline_fix *fix)
+ {
+-   const VkShaderModuleCreateInfo code = vn_pipeline_stage_code(stage);
+-   VkShaderModuleCreateInfo seeded;
+-   VkResult result = vn_geometry_clip_seed(&code, count, &seeded);
+-   if (result != VK_SUCCESS)
+-      return result;
+-
++   VkResult result;
+    struct vn_clip_shader_module *replacement = vk_alloc(
+       fix->alloc, sizeof(*replacement), VN_DEFAULT_ALIGN, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+    if (replacement)
+-      result = vn_create_shader_module(dev, &seeded, &dev->base.vk.alloc, &replacement->module);
++      result = vn_create_shader_module(dev, code, &dev->base.vk.alloc, &replacement->module);
+    else
+       result = VK_ERROR_OUT_OF_HOST_MEMORY;
+-   free((void *)seeded.pCode);
+    if (result != VK_SUCCESS) {
+       vk_free(fix->alloc, replacement);
+@@ -2436,4 +2485,160 @@ vn_geometry_clip_replace_module(struct vn_device *dev,
+ }
+
++static VkResult
++vn_geometry_clip_replace_module(struct vn_device *dev, VkPipelineShaderStageCreateInfo *stage,
++                                uint32_t count, struct vn_shader_pipeline_fix *fix)
++{
++   const VkShaderModuleCreateInfo code = vn_pipeline_stage_code(stage);
++   VkShaderModuleCreateInfo seeded;
++   VkResult result = vn_geometry_clip_seed(&code, count, &seeded);
++   if (result == VK_SUCCESS) {
++      result = vn_replace_pipeline_module(dev, stage, &seeded, fix);
++      free((void *)seeded.pCode);
++   }
++   return result;
++}
++
++static uint32_t
++vn_viewport_geometry_stage(const VkPipelineShaderStageCreateInfo *stages, uint32_t count)
++{
++   for (uint32_t i = 0; i < count; ++i) {
++      if (stages[i].stage != VK_SHADER_STAGE_GEOMETRY_BIT)
++         continue;
++      const VkShaderModuleCreateInfo code = vn_pipeline_stage_code(&stages[i]);
++      if (!vn_viewport_uses_default(&code))
++         return i;
++   }
++   return UINT32_MAX;
++}
++
++static VkResult
++vn_viewport_prepare_plan(const VkGraphicsPipelineCreateInfo *info,
++                         const VkAllocationCallbacks *alloc, struct vn_viewport_plan **out)
++{
++   const VkPipelineViewportStateCreateInfo *viewport = info->pViewportState;
++   const VkPipelineDynamicStateCreateInfo *dynamic = info->pDynamicState;
++   const size_t dynamic_count = dynamic ? dynamic->dynamicStateCount : 0;
++   if (!viewport || viewport->pNext || viewport->viewportCount > MESA_VK_MAX_VIEWPORTS ||
++       viewport->scissorCount > MESA_VK_MAX_SCISSORS ||
++       dynamic_count > UINT32_MAX - 2 || dynamic_count > (SIZE_MAX - sizeof(struct vn_viewport_plan)) / sizeof(VkDynamicState) - 2)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   const size_t size = sizeof(struct vn_viewport_plan) + ((size_t)dynamic_count + 2) * sizeof(VkDynamicState);
++   struct vn_viewport_plan *plan = vk_zalloc(alloc, size, VN_DEFAULT_ALIGN, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   if (!plan)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   uint32_t kept = 0;
++   for (uint32_t i = 0; i < dynamic_count; ++i) {
++      const VkDynamicState state = dynamic->pDynamicStates[i];
++      switch (state) {
++      case VK_DYNAMIC_STATE_VIEWPORT:
++         plan->app.viewport_mode = VN_VIEWPORT_DYNAMIC;
++         break;
++      case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT:
++         plan->app.viewport_mode = VN_VIEWPORT_DYNAMIC_COUNT;
++         break;
++      case VK_DYNAMIC_STATE_SCISSOR:
++         plan->app.scissor_mode = VN_VIEWPORT_DYNAMIC;
++         break;
++      case VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT:
++         plan->app.scissor_mode = VN_VIEWPORT_DYNAMIC_COUNT;
++         break;
++      default:
++         plan->states[kept++] = state;
++         break;
++      }
++   }
++   plan->app.viewport_count = viewport->viewportCount;
++   plan->app.scissor_count = viewport->scissorCount;
++   if (plan->app.viewport_mode == VN_VIEWPORT_STATIC)
++      typed_memcpy(plan->app.viewports, viewport->pViewports, viewport->viewportCount);
++   if (plan->app.scissor_mode == VN_VIEWPORT_STATIC)
++      typed_memcpy(plan->app.scissors, viewport->pScissors, viewport->scissorCount);
++   plan->states[kept++] = VK_DYNAMIC_STATE_VIEWPORT;
++   plan->states[kept++] = VK_DYNAMIC_STATE_SCISSOR;
++
++   plan->host_viewport = (VkPipelineViewportStateCreateInfo) {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
++      .viewportCount = 1, .scissorCount = 1,
++   };
++   plan->host_dynamic = (VkPipelineDynamicStateCreateInfo) {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
++      .dynamicStateCount = kept, .pDynamicStates = plan->states,
++   };
++   *out = plan;
++   return VK_SUCCESS;
++}
++
++static VkResult
++vn_viewport_prepare_pipeline(struct vn_device *dev, VkGraphicsPipelineCreateInfo *info,
++                            VkPipelineShaderStageCreateInfo *stages, uint32_t geometry,
++                            uint32_t index, struct vn_shader_pipeline_fix *fix)
++{
++   const VkPipelineCreateFlags2 flags = vn_pipeline_create_flags2(info->pNext, info->flags);
++   if ((flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) ||
++       vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR) ||
++       dev->xfb || VN_DEBUG(BLEND_PIPELINE) || vn_xfb_position_enabled(dev))
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   const VkPipelineRasterizationStateCreateInfo *raster = info->pRasterizationState;
++   if (!raster || raster->pNext || raster->depthClampEnable ||
++       raster->polygonMode != VK_POLYGON_MODE_FILL ||
++       !info->pMultisampleState || info->pMultisampleState->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   struct vn_pipeline_layout *layout = vn_pipeline_layout_from_handle(info->layout);
++   if (!layout || !layout->viewport_layout)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   const struct vn_pipeline_layout *mapped_layout = vn_pipeline_layout_from_handle(layout->viewport_layout);
++
++   if (!fix->viewport_plans) {
++      fix->viewport_plans = vk_zalloc(fix->alloc, fix->graphics_count * sizeof(*fix->viewport_plans),
++                                      VN_DEFAULT_ALIGN, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++      if (!fix->viewport_plans)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   VkResult result = vn_viewport_prepare_plan(info, fix->alloc, &fix->viewport_plans[index]);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkPipelineShaderStageCreateInfo *shader = &stages[geometry];
++   if (shader->module) {
++      const VkShaderModuleCreateInfo code = vn_pipeline_stage_code(shader);
++      VkShaderModuleCreateInfo mapped;
++      result = vn_viewport_lower(&code, mapped_layout->viewport_set, 0, &mapped);
++      if (result == VK_SUCCESS) {
++         result = vn_replace_pipeline_module(dev, shader, &mapped, fix);
++         free((void *)mapped.pCode);
++      }
++   } else {
++      const struct vn_shader_rewrite_options options = {
++         .viewport_mapping = true, .viewport_set = mapped_layout->viewport_set,
++      };
++      result = vn_shader_rewrite_stage(shader, options, NULL, &fix->shaders);
++   }
++   if (result != VK_SUCCESS)
++      return result == VK_NOT_READY ? VK_ERROR_FEATURE_NOT_PRESENT : result;
++
++   uint32_t distances = 0;
++   const VkPipelineShaderStageCreateInfo *producer = vn_geometry_clip_producer(stages, info->stageCount, &distances);
++   if (!producer)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   VkPipelineShaderStageCreateInfo *previous = &stages[producer - stages];
++   if (previous->module)
++      result = vn_geometry_clip_replace_module(dev, previous, distances, fix);
++   else {
++      const struct vn_shader_rewrite_options options = { .geometry_clip_distances = distances };
++      result = vn_shader_rewrite_stage(previous, options, NULL, &fix->shaders);
++   }
++   if (result != VK_SUCCESS)
++      return result == VK_NOT_READY ? VK_ERROR_FEATURE_NOT_PRESENT : result;
++
++   const struct vn_viewport_plan *plan = fix->viewport_plans[index];
++   info->layout = layout->viewport_layout;
++   info->pViewportState = &plan->host_viewport;
++   info->pDynamicState = &plan->host_dynamic;
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+@@ -2449,8 +2654,10 @@ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+    };
+    const bool geometry_clip = type == VN_PIPELINE_TYPE_GRAPHICS && vn_geometry_clip_enabled(dev);
+-   if (!options.int64 && !options.tess_isoline && !geometry_clip)
++   const bool viewport_remap = type == VN_PIPELINE_TYPE_GRAPHICS && dev->viewport_remap;
++   if (!options.int64 && !options.tess_isoline && !geometry_clip && !viewport_remap)
+       return VK_SUCCESS;
+
+    fix->alloc = alloc ? alloc : &dev->base.vk.alloc;
++   fix->graphics_count = viewport_remap ? count : 0;
+    static const size_t info_sizes[] = {
+       [VN_PIPELINE_TYPE_GRAPHICS] = sizeof(VkGraphicsPipelineCreateInfo),
+@@ -2470,4 +2677,6 @@ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+       if (!needs_rewrite && geometry_clip && vn_geometry_clip_producer(stages, stages_count, &distances))
+          needs_rewrite = true;
++      if (!needs_rewrite && viewport_remap && vn_viewport_geometry_stage(stages, stages_count) != UINT32_MAX)
++         needs_rewrite = true;
+       for (uint32_t j = 0; !needs_rewrite && j < stages_count; j++) {
+          const VkSpecializationInfo *spec = stages[j].pSpecializationInfo;
+@@ -2530,4 +2739,11 @@ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+       }
+       vn_shader_set_pipeline_stages(type, fix->infos, i, next);
++      const uint32_t geometry = viewport_remap ? vn_viewport_geometry_stage(next, stages_count) : UINT32_MAX;
++      if (geometry != UINT32_MAX) {
++         struct VkGraphicsPipelineCreateInfo *graphics = fix->infos;
++         const VkResult result = vn_viewport_prepare_pipeline(dev, &graphics[i], next, geometry, i, fix);
++         if (result != VK_SUCCESS)
++            return result;
++      }
+       next += stages_count;
+    }
+@@ -2549,4 +2765,9 @@ vn_shader_pipeline_fix_finish(struct vn_device *dev, struct vn_shader_pipeline_f
+    }
+    vn_int64_free_stage_rewrites(fix->shaders);
++   if (fix->viewport_plans) {
++      for (uint32_t i = 0; i < fix->graphics_count; ++i)
++         vk_free(fix->alloc, fix->viewport_plans[i]);
++      vk_free(fix->alloc, fix->viewport_plans);
++   }
+    vk_free(fix->alloc, fix->stages);
+    vk_free(fix->alloc, fix->infos);
+@@ -2577,5 +2798,5 @@ vn_dispatch_graphics_pipelines(VkDevice device,
+                                               pCreateInfos, pAllocator, pPipelines);
+    return vn_create_graphics_pipelines(device, pipelineCache, createInfoCount, pCreateInfos,
+-                                       pAllocator, pPipelines, false);
++                                       pAllocator, pPipelines, false, NULL);
+ }
+
+@@ -2660,4 +2881,5 @@ vn_DestroyPipeline(VkDevice device,
+
+    vn_async_vkDestroyPipeline(dev->primary_ring, device, _pipeline, NULL);
++   vk_free(alloc, pipeline->viewport);
+    vk_free(alloc, pipeline->xfb);
+
+@@ -2750,6 +2972,11 @@ vn_CreateGraphicsPipelines(VkDevice device,
+    if (result == VK_SUCCESS) {
+       const VkGraphicsPipelineCreateInfo *infos = fix.infos ? fix.infos : pCreateInfos;
+-      result = vn_dispatch_graphics_pipelines(device, pipelineCache, createInfoCount,
+-                                              infos, pAllocator, pPipelines);
++      if (fix.viewport_plans) {
++         result = vn_create_graphics_pipelines(device, pipelineCache, createInfoCount, infos,
++                                               pAllocator, pPipelines, true, fix.viewport_plans);
++      } else {
++         result = vn_dispatch_graphics_pipelines(device, pipelineCache, createInfoCount,
++                                                 infos, pAllocator, pPipelines);
++      }
+    } else {
+       memset(pPipelines, 0, sizeof(*pPipelines) * createInfoCount);
+diff --git a/src/virtio/vulkan/vn_pipeline.h b/src/virtio/vulkan/vn_pipeline.h
+index f9d4141..9311253 100644
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -13,4 +13,5 @@
+
+ #include "vn_common.h"
++#include "vn_viewport_runtime.h"
+
+ struct vn_int64_spec_map;
+@@ -35,4 +36,6 @@ struct vn_pipeline_layout {
+    struct vn_descriptor_set_layout *push_descriptor_set_layout;
+    bool has_push_constant_ranges;
++   VkPipelineLayout viewport_layout;
++   uint32_t viewport_set;
+    struct vn_refcount refcount;
+ };
+@@ -60,4 +63,6 @@ struct vn_pipeline {
+    enum vn_pipeline_type type;
+    bool blend_render;
++   enum vn_viewport_mode viewport_mode, scissor_mode;
++   struct vn_viewport_pipeline *viewport;
+    struct vn_xfb_stream_layout *xfb;
+    struct vn_xfb_vertex_pipeline *xfb_vertex;

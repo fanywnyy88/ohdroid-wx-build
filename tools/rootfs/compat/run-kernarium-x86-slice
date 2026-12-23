@@ -1,0 +1,37 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -eu
+
+bb=/bin/busybox
+work=$("$bb" mktemp -d)
+trap '"$bb" rm -rf "$work"' EXIT
+"$bb" mount -t devtmpfs devtmpfs /dev
+
+# The configured disk is a fresh, disposable UBD beside the initramfs.
+disk=/dev/ubdb
+test -b "$disk"
+test "$("$bb" cat /sys/class/block/ubdb/size)" = 131072
+"$bb" dd if="$bb" of="$work/sent" bs=4096 count=64
+"$bb" dd if="$work/sent" of="$disk" bs=4096 count=64 seek=4 conv=fsync
+"$bb" blockdev --flushbufs "$disk"
+"$bb" dd if="$disk" of="$work/received" bs=4096 count=64 skip=4
+sent=$("$bb" sha256sum "$work/sent")
+received=$("$bb" sha256sum "$work/received")
+test "${sent%% *}" = "${received%% *}"
+printf 'UML_KERNARIUM_X86_UBD=pass bytes=262144\n'
+
+# SHA-256 of Kernarium's numbered console stream (16,384 lines, 54 pad
+# bytes) at 538de0dddaa0af5779bfbf7bb8e12e0938c3389a. The same OHOS host
+# writer is exercised by the AArch64 line-by-line check.
+expected=fc1cbaf367968846a011e64b97a2cadb0d65501b7b986b52da919e730697647a
+tty=/dev/hvc0
+saved=$("$bb" stty -g -F "$tty")
+trap '"$bb" stty -F "$tty" "$saved"; "$bb" rm -rf "$work"' EXIT
+"$bb" stty -F "$tty" -echo -icanon min 1 time 0
+for round in 1 2; do
+    printf 'UML_KERNARIUM_X86_HVC_READY=%s\n' "$round"
+    "$bb" timeout -k 5 120 "$bb" taskset -c 1 "$bb" head -c 1048576 < "$tty" > "$work/hvc"
+    received=$("$bb" sha256sum "$work/hvc")
+    test "${received%% *}" = "$expected"
+    printf 'UML_KERNARIUM_X86_HVC_PASS=%s\n' "$round"
+done

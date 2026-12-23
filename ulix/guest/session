@@ -1,0 +1,114 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# xinit client started by ulix-desktop as root: hand the session to the
+# desktop user and run Xfce. The DPI on the command line is already applied
+# to the Xfce channels by ulix-desktop; here it only sizes the cursor for
+# Xcursor clients and publishes the X resources the xinitrc would have.
+#
+# D is the effective DPI (system densityDPI / 2 × user scale). Xorg, Xft and
+# XSETTINGS use D directly; GTK scales controls in whole steps with
+# S = round(D / 96), which ulix-desktop already wrote to the channels.
+set -eu
+
+dpi=${1:-160}
+case "$dpi" in ''|*[!0-9]*) dpi=160 ;; esac
+[ "$dpi" -ge 48 ] || dpi=48
+[ "$dpi" -le 960 ] || dpi=960
+
+# Chinese desktop locale and timezone. The image prepares zh_CN.UTF-8 and
+# Asia/Shanghai; only a C/POSIX or unset locale is replaced here.
+case "${LANG:-}" in ''|C|POSIX) LANG=zh_CN.UTF-8 ;; esac
+LANGUAGE=${LANGUAGE:-zh_CN:zh}
+TZ=${TZ:-Asia/Shanghai}
+export LANG LANGUAGE TZ
+
+# startx starts this client as root; hand the session to the default user.
+# Xorg keeps the DRM/VT access it already has, while every desktop process
+# (panel, window manager, applications) runs as user.
+if [ "$(id -u)" -eq 0 ]; then
+    user=user
+    home=$(awk -F: -v u="$user" '$1 == u { print $6; exit }' /etc/passwd)
+    [ -n "$home" ] || { printf 'ulix-session: no %s account\n' "$user" >&2; exit 1; }
+    auth=${XAUTHORITY:-/root/.Xauthority}
+    [ -r "$auth" ] || { printf 'ulix-session: no X authority %s\n' "$auth" >&2; exit 1; }
+    install -D -m 0600 -o "$user" -g "$user" "$auth" "$home/.Xauthority" || exit $?
+    install -d -m 0700 -o "$user" -g "$user" /run/user/1000 || exit $?
+    exec runuser -u "$user" -- env HOME="$home" USER="$user" LOGNAME="$user" SHELL=/bin/bash \
+        LANG="$LANG" LANGUAGE="$LANGUAGE" TZ="$TZ" \
+        XAUTHORITY="$home/.Xauthority" DISPLAY="${DISPLAY:-:0}" XDG_RUNTIME_DIR=/run/user/1000 \
+        XDG_CONFIG_HOME="$home/.config" XDG_CACHE_HOME="$home/.cache" XDG_DATA_HOME="$home/.local/share" \
+        DESKTOP_SESSION=xfce XDG_CURRENT_DESKTOP=XFCE XDG_MENU_PREFIX=xfce- \
+        dbus-run-session -- /usr/local/sbin/ulix-session "$dpi"
+fi
+
+# The wait/watch cursor is visually smaller than the arrow at the same cell
+# size; 28 instead of 24 keeps it readable at the scaled desktop DPI.
+XCURSOR_SIZE=$(awk -v d="$dpi" 'BEGIN { printf "%d", int(28 * d / 96 + 0.5) }')
+XCURSOR_THEME=$(sed -n 's/.*name="CursorThemeName" type="[a-z]*" value="\([^"]*\)".*/\1/p' \
+    "$XDG_CONFIG_HOME/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml")
+case "$XCURSOR_THEME" in ''|default) XCURSOR_THEME=Adwaita ;; esac
+export XCURSOR_SIZE XCURSOR_THEME
+
+# GTK clients take the cursor theme and size from XSETTINGS. Xcursor-aware
+# non-GTK clients and the X root cursor read the X resources, so publish the
+# same values together with the Xft defaults the xinitrc would have merged.
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+command -v xdg-user-dirs-update >/dev/null 2>&1 && xdg-user-dirs-update || true
+# Thunar reads its sidebar shortcuts from the GTK bookmarks file. The shared
+# root appears as one entry; the label is what the user sees in the sidebar.
+bookmarks="$XDG_CONFIG_HOME/gtk-3.0/bookmarks"
+if [ -d /mnt/shared ] && mkdir -p "$XDG_CONFIG_HOME/gtk-3.0"; then
+    if ! grep -qE '^file:///mnt/shared( |$)' "$bookmarks" 2>/dev/null; then
+        printf '%s\n' 'file:///mnt/shared 共享文件夹' >>"$bookmarks" ||
+            printf 'ulix-session: cannot add the shared-folder bookmark\n' >&2
+    fi
+fi
+if command -v xrdb >/dev/null 2>&1; then
+    {
+        for file in /etc/xdg/xfce4/Xft.xrdb "$XDG_CONFIG_HOME/xfce4/Xft.xrdb" \
+            "$XDG_CONFIG_HOME/xfce4/Xcursor.xrdb" "$HOME/.Xdefaults" "$HOME/.Xresources"; do
+            [ -r "$file" ] && cat "$file"
+        done
+        printf 'Xcursor.size: %s\nXcursor.theme: %s\n' "$XCURSOR_SIZE" "$XCURSOR_THEME"
+    } | xrdb -merge - || printf 'ulix-session: cannot merge X resources\n' >&2
+fi
+if [ -r "$HOME/.Xmodmap" ] && command -v xmodmap >/dev/null 2>&1; then
+    xmodmap "$HOME/.Xmodmap" || true
+fi
+
+# systemd starts ulix-desktop at /, and the launcher, startx and every session
+# client inherit that directory; terminal launchers would open at /. Enter the
+# user's home so the session matches a display-manager login.
+cd "$HOME"
+
+# Bring up the guest audio stack in the background. It waits briefly for the
+# virtio sound card and never blocks the desktop.
+if [ -x /usr/local/sbin/ulix-audio ]; then
+    /usr/local/sbin/ulix-audio &
+fi
+
+# Register XIM before applications open their input contexts.
+if [ -r /usr/local/libexec/uml-x11-ime-start ] && . /usr/local/libexec/uml-x11-ime-start; then
+    export GTK_IM_MODULE=xim
+fi
+# The Virtio GPU advertises the requested mode through a DRM hotplug event.
+# Xorg refreshes the mode list, while RandR applies the preferred mode.
+# Explicitly switching here also handles Xfce profiles that keep the old mode.
+follow_virtual_output() {
+    LC_ALL=C udevadm monitor --kernel --subsystem-match=drm |
+    while IFS= read -r event; do
+        case "$event" in
+            KERNEL*' change '*)
+                output=$(LC_ALL=C xrandr --query | awk '$1 ~ /^Virtual-[0-9]+$/ && $2 == "connected" { print $1; exit }')
+                if [ -n "$output" ]; then
+                    xrandr --output "$output" --preferred ||
+                        printf '%s\n' ULIX_DESKTOP_MODE_CHANGE_FAILED >&2
+                fi
+                ;;
+        esac
+    done
+}
+follow_virtual_output &
+printf '%s\n' ULIX_DESKTOP_RESIZE_READY
+exec xfce4-session

@@ -1,0 +1,83 @@
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -321,6 +321,7 @@
+    const VkBufferUsageFlags2 usage = usage2 ? usage2->usage : create_info->usage;
+    const bool simple = !(create_info->flags &
+       (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT));
++   buf->tess_transfer_source = simple && (usage & VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT);
+    buf->xfb_storage = simple && (usage & VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT);
+    buf->statistics_index = buf->xfb_storage && (usage & VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT) &&
+                            (usage & VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT);
+--- a/src/virtio/vulkan/vn_buffer.h
++++ b/src/virtio/vulkan/vn_buffer.h
+@@ -48,6 +48,7 @@
+    bool xfb_storage;
+    bool indirect_transfer_source;
+    bool statistics_index;
++   bool tess_transfer_source;
+    VkBufferUsageFlags xfb_counter_usage;
+
+    struct {
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -4045,43 +4045,12 @@
+ {
+    const struct vn_query_pool *state = vn_query_pool_from_handle(queryPool);
+    if (state->xfb_inline || state->emulated_statistics || state->ordered_occlusion) {
+-      if (!(flags & VK_QUERY_RESULT_WAIT_BIT)) {
+-         struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+-         if (state->ordered_occlusion || state->ordered_stream || state->emulated_statistics)
+-            vn_ordered_copy_query_results(commandBuffer, state, firstQuery, queryCount,
+-                                         dstBuffer, dstOffset, stride, flags);
+-         else
+-            vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+-         return;
+-      }
+-      const VkDeviceSize src_stride = vn_query_feedback_stride(state);
+-      const VkDeviceSize payload = vn_query_feedback_payload(state);
+-      const VkDeviceSize bytes = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ?
+-                                    payload : payload - sizeof(uint64_t);
+-      vn_cmd_xfb_before_transfer(commandBuffer);
+-      for (uint32_t i = 0; i < queryCount; ++i) {
+-         const VkDeviceSize src = (firstQuery + i) * src_stride + vn_query_feedback_prefix(state);
+-         const VkDeviceSize dst = dstOffset + i * stride;
+-         /* One region per 32-bit result word, including availability. */
+-         VkBufferCopy copies[ARRAY_SIZE(((struct vn_statistics_result *)0)->counts) + 1] = {
+-            { .srcOffset = src, .dstOffset = dst, .size = bytes },
+-         };
+-         uint32_t copy_count = 1;
+-         if (!(flags & VK_QUERY_RESULT_64_BIT)) {
+-            /* Copy the low words of the counters and optional availability
+-             * into the tightly packed 32-bit result.
+-             */
+-            copy_count = bytes / sizeof(uint64_t);
+-            assert(copy_count <= ARRAY_SIZE(copies));
+-            for (uint32_t j = 0; j < copy_count; ++j) {
+-               copies[j] = (VkBufferCopy) { .srcOffset = src + j * sizeof(uint64_t),
+-                  .dstOffset = dst + j * sizeof(uint32_t), .size = sizeof(uint32_t) };
+-            }
+-         }
+-         VN_CMD_ENQUEUE(vkCmdCopyBuffer, commandBuffer, state->fb_buf->buf_handle,
+-                        dstBuffer, copy_count, copies);
+-      }
+-      vn_cmd_xfb_publish_transfer(commandBuffer);
++      if (flags & VK_QUERY_RESULT_WAIT_BIT)
++         vn_ordered_transfer_query_results(commandBuffer, state, firstQuery, queryCount,
++                                            dstBuffer, dstOffset, stride, flags);
++      else
++         vn_ordered_copy_query_results(commandBuffer, state, firstQuery, queryCount,
++                                        dstBuffer, dstOffset, stride, flags);
+    } else {
+       VN_CMD_ENQUEUE(vkCmdCopyQueryPoolResults, commandBuffer, queryPool,
+                      firstQuery, queryCount, dstBuffer, dstOffset, stride, flags);
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -411,7 +411,7 @@
+    if (dev->compute_statistics && (usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT))
+       usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (dev->compute_statistics && (usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT))
+-      usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
++      usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (usage == info->usage)
+       return info;
+ 

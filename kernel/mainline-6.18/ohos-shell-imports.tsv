@@ -1,0 +1,107 @@
+# symbol	binding	dynamic relocation	OHOS owner	Reference
+__errno_location	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+_exit	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+accept4	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+access	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+bind	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+cfmakeraw	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+clock_gettime	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+close	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+connect	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+darwin_uml_close	GLOBAL	yes	runtime-memory	darwin/memory/mmu/address_space.cpp
+darwin_uml_enter_guest	GLOBAL	yes	runtime-cpu	darwin/runtime/guest_selector.cpp
+darwin_uml_guest_compat_hwcap	GLOBAL	yes	runtime-cpu	darwin/runtime/guest_selector.cpp
+darwin_uml_guest_compat_hwcap2	GLOBAL	yes	runtime-cpu	darwin/runtime/guest_selector.cpp
+darwin_uml_guest_cpu_model_name	GLOBAL	yes	runtime-cpu	darwin/runtime/guest_selector.cpp
+darwin_uml_guest_hwcap	GLOBAL	yes	runtime-cpu	darwin/runtime/guest_selector.cpp
+darwin_uml_guest_hwcap2	GLOBAL	yes	runtime-cpu	darwin/runtime/guest_selector.cpp
+darwin_uml_guest_shutdown	GLOBAL	yes	runtime-session	darwin/runtime/bridge.cpp
+darwin_uml_guest_sme_vector_length	GLOBAL	yes	runtime-cpu	darwin/runtime/guest_selector.cpp
+darwin_uml_guest_top_byte_ignore	GLOBAL	yes	runtime-cpu	darwin/runtime/guest_selector.cpp
+darwin_uml_open	GLOBAL	yes	runtime-memory	darwin/runtime/bridge.cpp
+darwin_uml_stop_fd	GLOBAL	yes	runtime-session	darwin/runtime/bridge.cpp
+darwin_uml_stop_requested	GLOBAL	yes	runtime-session	darwin/runtime/bridge.cpp
+darwin_uml_vm_activate	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_batch_begin	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_batch_end	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_destroy	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_discard_if_stale	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_drop	GLOBAL	yes	runtime-memory	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_flush_generation	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_invalidate_code	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_invalidate_code_frame	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_map	GLOBAL	yes	runtime-memory	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_map_generation	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_protect	GLOBAL	yes	runtime-memory	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_retry_fault	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_sync_from_backing	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_sync_from_buffer	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_unmap	GLOBAL	yes	runtime-memory	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_unmap_generation	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_walker_lock	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+darwin_uml_vm_walker_unlock	GLOBAL	yes	runtime-mmu	darwin/memory/mmu/static_api.cpp
+dup	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+epoll_create1	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+epoll_ctl	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+epoll_wait	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+eventfd	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+fcntl	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+fstat	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+fsync	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+ftruncate	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+getpid	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+getrandom	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+gettid	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+ioctl	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+isatty	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+lseek	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+lstat	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+memchr	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+memcmp	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+memcpy	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+memmove	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+memset	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+mmap	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+mprotect	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+munmap	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+open	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+poll	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+pread	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+pthread_attr_destroy	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+pthread_attr_getstack	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+pthread_create	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+pthread_getattr_np	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+pthread_join	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+pthread_self	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+pthread_sigmask	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+pwrite	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+raise	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+read	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+recvmsg	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+send	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+sendmsg	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+shutdown	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+sigaction	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+sigaddset	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+sigaltstack	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+sigemptyset	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+sigtimedwait	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+socket	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+socketpair	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+stat	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+strchr	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+strcmp	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+strlen	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+strncmp	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+strnlen	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+strtoul	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+syscall	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+sysconf	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+tcgetattr	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+tcsetattr	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+timerfd_create	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+timerfd_settime	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+uname	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+uml_ohos_carrier_signal	GLOBAL	yes	runtime-session	Process signal routing for the native carrier
+uml_ohos_console_fd	GLOBAL	yes	runtime-session	OHOS session console socket
+write	GLOBAL	yes	ohos-libc	OHOS NDK libc.so

@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Thu, 19 Nov 2026 21:54:37 +0800
+Subject: [PATCH] um: publish OHOS native and guest mappings through the
+ embedded ABI
+
+---
+ arch/um/os-OHOS/Makefile   |  2 +-
+ arch/um/os-OHOS/memory.c   | 10 ++++++++++
+ arch/um/os-OHOS/skas_mem.c | 32 ++++++++++++++++++++++++++++++++
+ 3 files changed, 43 insertions(+), 1 deletion(-)
+ create mode 100644 arch/um/os-OHOS/skas_mem.c
+
+diff --git a/arch/um/os-OHOS/Makefile b/arch/um/os-OHOS/Makefile
+index 1c5f3cd6a1bea23791a0043e9128550b7bf6ff48..1d89d44a8d5ea121e9d02657a52bca01c7c3a7e7 100644
+--- a/arch/um/os-OHOS/Makefile
++++ b/arch/um/os-OHOS/Makefile
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+ obj-y := carrier.o clock.o file.o irq.o main.o memory.o fault_context.o \
+-	 signal.o start_up.o time.o umid.o util.o
++	 signal.o skas_mem.o start_up.o time.o umid.o util.o
+ USER_OBJS := $(obj-y)
+ 
+ include $(srctree)/arch/um/scripts/Makefile.rules
+diff --git a/arch/um/os-OHOS/memory.c b/arch/um/os-OHOS/memory.c
+index 456af75979b5fbdfbc3fd91a3d600f730c796fae..584a12f78eaf4653c7df97dc26f55c0282aeb03f 100644
+--- a/arch/um/os-OHOS/memory.c
++++ b/arch/um/os-OHOS/memory.c
+@@ -64,3 +64,13 @@ int os_unmap_memory(void *address, int length)
+ 	result = darwin_uml_vm_unmap(address, (unsigned long)length);
+ 	return result < 0 ? -errno : result;
+ }
++
++int os_drop_memory(void *address, int length)
++{
++	int result;
++
++	if (length < 0)
++		return -EINVAL;
++	result = darwin_uml_vm_drop(address, length);
++	return result < 0 ? -errno : result;
++}
+diff --git a/arch/um/os-OHOS/skas_mem.c b/arch/um/os-OHOS/skas_mem.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..74e83b3485633f46cab39193c60c789863be3933
+--- /dev/null
++++ b/arch/um/os-OHOS/skas_mem.c
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Adapted from Kernarium 538de0dddaa0af5779bfbf7bb8e12e0938c3389a,
++ * replayed Linux source arch/um/os-Darwin/skas/mem.c.
++ */
++
++#include <errno.h>
++#include <sys/mman.h>
++#include <os.h>
++#include "../os-Darwin/uml_darwin_memory.h"
++
++int map(struct mm_id *mm, unsigned long address, unsigned long length,
++	int protection, int fd, unsigned long long offset)
++{
++	int host_flags = ((protection & UM_PROT_READ) ? PROT_READ : 0) |
++			 ((protection & UM_PROT_WRITE) ? PROT_WRITE : 0) |
++			 ((protection & UM_PROT_EXEC) ? PROT_EXEC : 0);
++	int result = darwin_uml_vm_map_generation(mm->darwin_generation,
++		(void *)address, fd, offset, length, host_flags,
++		!!(protection & UM_PROT_GUEST_CODE),
++		!!(protection & UM_PROT_GUEST_WRITABLE));
++
++	return result < 0 ? -errno : result;
++}
++
++int unmap(struct mm_id *mm, unsigned long address, unsigned long length)
++{
++	int result = darwin_uml_vm_unmap_generation(mm->darwin_generation,
++		(void *)address, length);
++
++	return result < 0 ? -errno : result;
++}

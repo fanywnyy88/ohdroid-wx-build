@@ -1,0 +1,943 @@
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -25,6 +25,8 @@
+    bool tess_eval_isolines;
+    bool xfb_deferred;
+    bool primitive_output;
++   /* Borrowed from the stage being replaced during pipeline creation. */
++   VkShaderModuleCreateInfo primitive_source;
+    uint32_t code[];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vn_shader_module,
+@@ -72,6 +74,7 @@
+    bool has_geometry;
+    bool primitive_output;
+    bool vertex_only;
++   bool has_tessellation;
+    bool clipping_input;
+    bool clipping_output;
+    uint8_t clipping_vertices;
+@@ -98,6 +101,7 @@
+    uint32_t local_invocations;
+    struct vn_pipeline_assembly assembly;
+    VkPipeline fragment_statistics;
++   VkPipeline vertex_statistics;
+    struct vn_tess_execution *tess_execution;
+    VkPipeline ordered_instance_pipeline;
+    struct vn_pipeline_layout *ordered_instance_layout;
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -493,7 +493,8 @@
+
+ static VkResult
+ vn_create_pipeline_layout(VkDevice device, const VkPipelineLayoutCreateInfo *pCreateInfo,
+-                          VkPipelineLayout *pPipelineLayout, bool create_viewport_layout)
++                          VkPipelineLayout *pPipelineLayout, bool append_graphics_sets,
++                          bool append_fragment_set)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+    /* ignore pAllocator as the pipeline layout is reference-counted */
+@@ -536,7 +537,7 @@
+    vn_async_vkCreatePipelineLayout(dev->primary_ring, device, pCreateInfo,
+                                    NULL, &layout_handle);
+
+-   if (create_viewport_layout && dev->viewport_set_layout &&
++   if (append_graphics_sets && dev->viewport_set_layout &&
+        !pCreateInfo->flags && !pCreateInfo->pNext &&
+        pCreateInfo->setLayoutCount < dev->physical_device->base.vk.properties.maxBoundDescriptorSets &&
+        pCreateInfo->setLayoutCount < MESA_VK_MAX_DESCRIPTOR_SETS) {
+@@ -547,7 +548,7 @@
+       VkPipelineLayoutCreateInfo extended = *pCreateInfo;
+       extended.pSetLayouts = sets;
+       ++extended.setLayoutCount;
+-      const VkResult result = vn_create_pipeline_layout(device, &extended, &layout->viewport_layout, false);
++      const VkResult result = vn_create_pipeline_layout(device, &extended, &layout->viewport_layout, false, false);
+       if (result != VK_SUCCESS) {
+          vn_pipeline_layout_unref(dev, layout);
+          *pPipelineLayout = VK_NULL_HANDLE;
+@@ -556,8 +557,11 @@
+       vn_pipeline_layout_from_handle(layout->viewport_layout)->viewport_set = pCreateInfo->setLayoutCount;
+    }
+
+-   if (create_viewport_layout && dev->vertex_replay_set_layout &&
+-       !layout->push_descriptor_set_layout && !layout->has_push_constant_ranges &&
++   VkShaderStageFlags push_stages = 0;
++   for (uint32_t i = 0; dev->vertex_replay_set_layout && i < pCreateInfo->pushConstantRangeCount; ++i)
++      push_stages |= pCreateInfo->pPushConstantRanges[i].stageFlags;
++   if (append_graphics_sets && dev->vertex_replay_set_layout &&
++       !layout->push_descriptor_set_layout && !(push_stages & ~VK_SHADER_STAGE_FRAGMENT_BIT) &&
+        !pCreateInfo->flags && !pCreateInfo->pNext &&
+        pCreateInfo->setLayoutCount < dev->physical_device->base.vk.properties.maxBoundDescriptorSets &&
+        pCreateInfo->setLayoutCount < MESA_VK_MAX_DESCRIPTOR_SETS) {
+@@ -569,7 +573,7 @@
+       VkPipelineLayoutCreateInfo extended = *pCreateInfo;
+       extended.pSetLayouts = sets;
+       ++extended.setLayoutCount;
+-      const VkResult result = vn_create_pipeline_layout(device, &extended, &layout->vertex_replay_layout, false);
++      const VkResult result = vn_create_pipeline_layout(device, &extended, &layout->vertex_replay_layout, false, append_fragment_set);
+       if (result != VK_SUCCESS) {
+          vn_pipeline_layout_unref(dev, layout);
+          *pPipelineLayout = VK_NULL_HANDLE;
+@@ -577,7 +581,7 @@
+       }
+    }
+
+-   if (create_viewport_layout && dev->compute_statistics && dev->compute_statistics->fragment_layout &&
++   if (append_fragment_set && dev->compute_statistics && dev->compute_statistics->fragment_layout &&
+        vn_pipeline_has_fragment_set_space(dev, pCreateInfo)) {
+       VkDescriptorSetLayout sets[MESA_VK_MAX_DESCRIPTOR_SETS];
+       for (uint32_t i = 0; i < pCreateInfo->setLayoutCount; ++i)
+@@ -586,7 +590,7 @@
+       VkPipelineLayoutCreateInfo extended = *pCreateInfo;
+       extended.pSetLayouts = sets;
+       ++extended.setLayoutCount;
+-      const VkResult result = vn_create_pipeline_layout(device, &extended, &layout->fragment_statistics_layout, false);
++      const VkResult result = vn_create_pipeline_layout(device, &extended, &layout->fragment_statistics_layout, false, false);
+       if (result != VK_SUCCESS) {
+          vn_pipeline_layout_unref(dev, layout);
+          *pPipelineLayout = VK_NULL_HANDLE;
+@@ -595,7 +599,7 @@
+       vn_pipeline_layout_from_handle(layout->fragment_statistics_layout)->fragment_statistics_set = pCreateInfo->setLayoutCount;
+    }
+
+-   if (create_viewport_layout && dev->ordered_instance_set_layout &&
++   if (append_graphics_sets && dev->ordered_instance_set_layout &&
+        vn_pipeline_has_ordered_set_space(dev, pCreateInfo)) {
+       VkDescriptorSetLayout sets[MESA_VK_MAX_DESCRIPTOR_SETS];
+       VkPipelineLayoutCreateInfo extended = *pCreateInfo;
+@@ -605,7 +609,7 @@
+          sets[i] = pCreateInfo->pSetLayouts[i];
+       sets[pCreateInfo->setLayoutCount] = dev->ordered_instance_set_layout;
+       const VkResult result = vn_create_pipeline_layout(device, &extended,
+-                                                        &layout->ordered_instance_layout, false);
++                                                        &layout->ordered_instance_layout, false, false);
+       if (result != VK_SUCCESS) {
+          vn_pipeline_layout_unref(dev, layout);
+          *pPipelineLayout = VK_NULL_HANDLE;
+@@ -625,7 +629,7 @@
+                         UNUSED const VkAllocationCallbacks *pAllocator,
+                         VkPipelineLayout *pPipelineLayout)
+ {
+-   return vn_create_pipeline_layout(device, pCreateInfo, pPipelineLayout, true);
++   return vn_create_pipeline_layout(device, pCreateInfo, pPipelineLayout, true, true);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2701,7 +2705,9 @@
+    if (result == VK_SUCCESS) {
+       if (inline_code)
+          stage->pNext = NULL;
+-      vn_shader_module_from_handle(stage->module)->primitive_output = true;
++      struct vn_shader_module *module = vn_shader_module_from_handle(stage->module);
++      module->primitive_output = true;
++      module->primitive_source = code;
+    }
+    return result;
+ }
+@@ -3250,6 +3256,8 @@
+       vn_DestroyPipeline(device, pipeline->vertex_replay.capture, NULL);
+    if (pipeline->vertex_replay.index_capture)
+       vn_DestroyPipeline(device, pipeline->vertex_replay.index_capture, NULL);
++   if (pipeline->vertex_statistics)
++      vn_DestroyPipeline(device, pipeline->vertex_statistics, pAllocator);
+    if (pipeline->vertex_replay.compute)
+       vn_DestroyPipeline(device, pipeline->vertex_replay.compute, NULL);
+    if (pipeline->layout) {
+@@ -3364,7 +3372,7 @@
+                                 const VkGraphicsPipelineCreateInfo *info,
+                                 const VkPipelineShaderStageCreateInfo *vertex,
+                                 const struct vn_vertex_replay_shaders *shaders,
+-                                bool index_only,
++                                bool index_only, bool track_dynamic,
+                                 VkPipeline *pipeline)
+ {
+    const struct vk_properties *props = &dev->physical_device->base.vk.properties;
+@@ -3379,12 +3387,19 @@
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    const VkPipelineDynamicStateCreateInfo *dynamic = info->pDynamicState;
++   VkPipelineDynamicStateCreateInfo capture_dynamic = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
++   };
+    for (uint32_t i = 0; dynamic && i < dynamic->dynamicStateCount; ++i) {
+       const VkDynamicState state = dynamic->pDynamicStates[i];
+       if (state == VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY ||
+           state == VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE ||
+-          state == VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE)
+-         return VK_ERROR_FEATURE_NOT_PRESENT;
++          state == VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE) {
++         if (!track_dynamic)
++            return VK_ERROR_FEATURE_NOT_PRESENT;
++      } else {
++         capture_dynamic.dynamicStateCount++;
++      }
+    }
+    VkPipelineShaderStageCreateInfo stage = {
+       .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+@@ -3419,22 +3434,43 @@
+    const VkPipelineVertexInputStateCreateInfo no_attributes = {
+       .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+    };
+-   /* Keep the application's dynamic declarations so rebinding the original
+-    * pipeline does not invalidate its dynamic state. No rasterization state
+-    * used by this pass changes except the static rasterizer discard flag.
+-    */
++   /* The point capture uses static values for the three overridden states.
++    * Recording restores their app values after the original pipeline is rebound. */
++   STACK_ARRAY(VkDynamicState, states, capture_dynamic.dynamicStateCount);
++   uint32_t next = 0;
++   for (uint32_t i = 0; dynamic && i < dynamic->dynamicStateCount; ++i) {
++      const VkDynamicState state = dynamic->pDynamicStates[i];
++      if (state != VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY &&
++          state != VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE &&
++          state != VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE)
++         states[next++] = state;
++   }
++   capture_dynamic.pDynamicStates = states;
+    const VkGraphicsPipelineCreateInfo capture = {
+       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+       .pNext = &rendering, .stageCount = 1, .pStages = &stage,
+       .pVertexInputState = index_only ? &no_attributes : info->pVertexInputState, .pInputAssemblyState = &assembly,
+-      .pRasterizationState = &raster, .pDynamicState = dynamic,
++      .pRasterizationState = &raster, .pDynamicState = dynamic ? &capture_dynamic : NULL,
+       .layout = info->layout, .basePipelineIndex = -1,
+    };
+    result = vn_create_graphics_pipelines(vn_device_to_handle(dev), cache, 1, &capture,
+                                          NULL, pipeline, true, NULL);
++   STACK_ARRAY_FINISH(states);
+    vn_destroy_shader_module(dev, stage.module, alloc);
+    return result;
+ }
++
++static void
++vn_pipeline_create_fragment_statistics(struct vn_device *dev, VkPipelineCache cache,
++                                       const VkGraphicsPipelineCreateInfo *info,
++                                       const VkAllocationCallbacks *alloc,
++                                       struct vn_pipeline *pipeline);
++
++static VkResult
++vn_create_vertex_replay_pipeline(struct vn_device *dev, VkPipelineCache cache,
++                                 const VkGraphicsPipelineCreateInfo *info, uint32_t vertex_index,
++                                 VkShaderModuleCreateInfo source, bool viewport, bool optional,
++                                 const VkAllocationCallbacks *allocator, VkPipeline *pipelines);
+
+ static VkResult
+ vn_try_create_vertex_replay_pipeline(struct vn_device *dev, VkPipelineCache cache,
+@@ -3469,11 +3505,21 @@
+    }
+    if (!info)
+       return VK_NOT_READY;
++   return vn_create_vertex_replay_pipeline(dev, cache, info, vertex_index, source,
++                                           viewports && viewports[0], false, allocator, pipelines);
++}
++
++static VkResult
++vn_create_vertex_replay_pipeline(struct vn_device *dev, VkPipelineCache cache,
++                                 const VkGraphicsPipelineCreateInfo *info, uint32_t vertex_index,
++                                 VkShaderModuleCreateInfo source, bool viewport, bool optional,
++                                 const VkAllocationCallbacks *allocator, VkPipeline *pipelines)
++{
+    const VkPipelineShaderStageCreateInfo *stage = &info->pStages[vertex_index];
+    struct vn_pipeline_layout *layout = vn_pipeline_layout_from_handle(info->layout);
+    const VkPipelineCreateFlags2 flags = vn_pipeline_create_flags2(info->pNext, info->flags);
+    if (!layout || !layout->vertex_replay_layout || info->renderPass ||
+-       (viewports && viewports[0]) || (flags & (VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_DERIVATIVE_BIT)) ||
++       viewport || (flags & (VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_DERIVATIVE_BIT)) ||
+        vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR) ||
+        stage->flags || (stage->pNext &&
+           (stage->pNext != vk_find_struct_const(stage->pNext, SHADER_MODULE_CREATE_INFO) ||
+@@ -3485,26 +3531,48 @@
+          return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+
++   const struct vn_shader_module *original_vertex = vn_shader_module_from_handle(stage->module);
++   const bool capture_position = original_vertex && original_vertex->primitive_output;
++   if (capture_position)
++      source = original_vertex->primitive_source;
++   const bool counted = dev->compute_statistics &&
++      dev->base.vk.enabled_features.pipelineStatisticsQuery;
++
+    struct vn_vertex_replay_shaders shaders;
+-   VkResult result = vn_vertex_replay_lower(&source, stage->pName, layout->vertex_replay_set, 0, false, &shaders);
++   VkResult result = vn_vertex_replay_lower(&source, stage->pName, layout->vertex_replay_set, 0, counted, &shaders);
+    if (result != VK_SUCCESS)
+       return result;
+    const VkDevice device = vn_device_to_handle(dev);
+    const VkAllocationCallbacks *alloc = &dev->base.vk.alloc;
+    VkShaderModule compute_module = VK_NULL_HANDLE, vertex_module = VK_NULL_HANDLE;
+    VkPipeline compute = VK_NULL_HANDLE, capture = VK_NULL_HANDLE, index_capture = VK_NULL_HANDLE;
++   VkGraphicsPipelineCreateInfo native = *info;
+    const bool primitive_restart = info->pInputAssemblyState && info->pInputAssemblyState->primitiveRestartEnable;
++   bool dynamic_restart = false;
++   const VkPipelineDynamicStateCreateInfo *dynamic = info->pDynamicState;
++   for (uint32_t i = 0; optional && dynamic && i < dynamic->dynamicStateCount; ++i)
++      dynamic_restart |= dynamic->pDynamicStates[i] == VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE;
+
+    if (shaders.input_words_per_vertex || dev->base.vk.enabled_features.transformFeedback) {
+       const VkResult capture_result =
+-         vn_create_vertex_replay_capture(dev, cache, info, stage, &shaders, false, &capture);
++         vn_create_vertex_replay_capture(dev, cache, info, stage, &shaders, false, optional, &capture);
+       if (shaders.input_words_per_vertex || capture_result != VK_ERROR_FEATURE_NOT_PRESENT)
+          result = capture_result;
+    }
+-   if (result == VK_SUCCESS && primitive_restart && capture)
+-      result = vn_create_vertex_replay_capture(dev, cache, info, stage, &shaders, true, &index_capture);
++   if (result == VK_SUCCESS && (primitive_restart || dynamic_restart) && capture)
++      result = vn_create_vertex_replay_capture(dev, cache, info, stage, &shaders, true, optional, &index_capture);
+    if (result == VK_SUCCESS)
+       result = vn_create_shader_module(dev, &shaders.compute, alloc, &compute_module);
++   if (result == VK_SUCCESS && capture_position) {
++      VkShaderModuleCreateInfo marked;
++      result = vn_xfb_mark_position(&shaders.vertex, VK_SHADER_STAGE_VERTEX_BIT, stage->pName, &marked);
++      if (result == VK_SUCCESS) {
++         free((void *)shaders.vertex.pCode);
++         shaders.vertex = marked;
++      } else if (result == VK_NOT_READY) {
++         result = VK_ERROR_FEATURE_NOT_PRESENT;
++      }
++   }
+    if (result == VK_SUCCESS)
+       result = vn_create_shader_module(dev, &shaders.vertex, alloc, &vertex_module);
+    if (result == VK_SUCCESS) {
+@@ -3525,10 +3593,12 @@
+       stages[vertex_index].pNext = NULL;
+       stages[vertex_index].module = vertex_module;
+       stages[vertex_index].pSpecializationInfo = NULL;
+-      VkGraphicsPipelineCreateInfo native = *info;
+       native.pStages = stages;
+       native.layout = layout->vertex_replay_layout;
+       result = vn_create_graphics_pipelines(device, cache, 1, &native, allocator, pipelines, true, NULL);
++      if (result == VK_SUCCESS && counted)
++         vn_pipeline_create_fragment_statistics(dev, cache, &native, allocator,
++                                                vn_pipeline_from_handle(*pipelines));
+    }
+
+    vn_destroy_shader_module(dev, vertex_module, alloc);
+@@ -3552,14 +3622,45 @@
+       .internal_set = layout->vertex_replay_set, .descriptor_sets = shaders.descriptor_sets,
+       .words_per_vertex = shaders.words_per_vertex,
+       .input_words_per_vertex = shaders.input_words_per_vertex,
+-      .primitive_restart = primitive_restart,
+-      .indirect_instance_restricted = primitive_restart &&
++      .primitive_restart = primitive_restart, .dynamic_restart = dynamic_restart,
++      .counted = counted, .optional = optional,
++      .indirect_instance_restricted = (primitive_restart || dynamic_restart) &&
+          vn_vertex_replay_indirect_instance_restricted(&dev->physical_device->base.vk.properties, info),
+    };
+    if (VN_DEBUG(VERTEX_REPLAY))
+       vn_log(dev->instance, "WINETONG_VENUS_VERTEX_REPLAY_PIPELINE sets=0x%x output_words=%u input_words=%u",
+              shaders.descriptor_sets, shaders.words_per_vertex, shaders.input_words_per_vertex);
+    return VK_SUCCESS;
++}
++
++static void
++vn_pipeline_create_vertex_statistics(struct vn_device *dev, VkPipelineCache cache,
++                                     const VkGraphicsPipelineCreateInfo *info,
++                                     const VkAllocationCallbacks *allocator,
++                                     struct vn_pipeline *pipeline)
++{
++   if (!dev->vertex_replay || !dev->base.vk.enabled_features.pipelineStatisticsQuery ||
++       pipeline->vertex_replay.compute || pipeline->viewport || pipeline->xfb ||
++       pipeline->blend_render || !pipeline->assembly.vertex_only)
++      return;
++
++   for (uint32_t i = 0; i < info->stageCount; ++i) {
++      const VkPipelineShaderStageCreateInfo *stage = &info->pStages[i];
++      if (stage->stage != VK_SHADER_STAGE_VERTEX_BIT)
++         continue;
++      const VkShaderModuleCreateInfo source = vn_pipeline_stage_code(stage);
++      if (!source.codeSize)
++         return;
++
++      VkPipeline companion = VK_NULL_HANDLE;
++      VkResult result = vn_create_vertex_replay_pipeline(dev, cache, info, i, source, false, true,
++                                                         allocator, &companion);
++      if (result == VK_SUCCESS)
++         pipeline->vertex_statistics = companion;
++      else
++         vn_DestroyPipeline(vn_device_to_handle(dev), companion, allocator);
++      return;
++   }
+ }
+
+ /* A single native indirect command restarts DrawIndex at zero. Treat
+@@ -3619,6 +3720,7 @@
+    const struct vn_shader_module *last_module = vn_shader_module_from_handle(last->module);
+    assembly->primitive_output = last_module && last_module->primitive_output;
+    assembly->vertex_only = last->stage == VK_SHADER_STAGE_VERTEX_BIT;
++   assembly->has_tessellation = stages & VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+    if (info->pRasterizationState) {
+       const VkPipelineRasterizationStateStreamCreateInfoEXT *stream =
+          vk_find_struct_const(info->pRasterizationState->pNext, PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT);
+@@ -3881,6 +3983,7 @@
+             struct vn_pipeline *pipeline = vn_pipeline_from_handle(pPipelines[i]);
+             if (dev->compute_statistics) {
+                vn_pipeline_record_assembly(pipeline, &infos[i]);
++               vn_pipeline_create_vertex_statistics(dev, pipelineCache, &infos[i], pAllocator, pipeline);
+                vn_pipeline_create_fragment_statistics(dev, pipelineCache, &infos[i], pAllocator, pipeline);
+             }
+             if (VN_DEBUG(TESS_EXECUTION))
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -537,11 +537,11 @@
+    if (dev->logic_op_tile && app_tile && !app_tile->shaderTileImageColorReadAccess)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+
+-   dev->vertex_replay = dev->base.vk.enabled_features.vertexPipelineStoresAndAtomics &&
+-                        vn_physical_device_vertex_replay(physical_dev);
+-   const bool d3d9_trial = VN_DEBUG(D3D9_TRIAL) && VN_DEBUG(BCN_DECODE);
+    const bool tess_statistics = dev->base.vk.enabled_features.pipelineStatisticsQuery &&
+       !physical_dev->renderer_pipeline_statistics;
++   dev->vertex_replay = vn_physical_device_vertex_replay(physical_dev) &&
++      (dev->base.vk.enabled_features.vertexPipelineStoresAndAtomics || tess_statistics);
++   const bool d3d9_trial = VN_DEBUG(D3D9_TRIAL) && VN_DEBUG(BCN_DECODE);
+    if (tess_statistics || d3d9_trial || dev->viewport_zero || dev->logic_op_tile || dev->vertex_replay) {
+       const VkPhysicalDeviceFeatures2 *features2 = vk_find_struct_const(
+          create_info->pNext, PHYSICAL_DEVICE_FEATURES_2);
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -34,7 +34,6 @@
+    const bool compute_statistics = dev->compute_statistics && pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS;
+    const VkQueryPipelineStatisticFlags statistics = compute_statistics ? pCreateInfo->pipelineStatistics : 0;
+    const bool fragment = statistics & VN_QUERY_STATISTICS_FRAGMENT;
+-   const bool clipping = statistics & VN_QUERY_STATISTICS_CLIPPING_OUTPUT;
+    VkQueryPipelineStatisticFlags supported = VN_QUERY_STATISTICS_DRAWS | VN_QUERY_STATISTICS_COMPUTE |
+       (compute_statistics && dev->compute_statistics->fragment_layout ? VN_QUERY_STATISTICS_FRAGMENT : 0) |
+       (compute_statistics && dev->compute_statistics->geometry_output ? VN_QUERY_STATISTICS_GS_OUTPUT : 0) |
+@@ -46,7 +45,8 @@
+       return vn_error(dev->instance, VK_ERROR_FEATURE_NOT_PRESENT);
+    const struct vk_properties *props = &dev->physical_device->base.vk.properties;
+    const VkDeviceSize payload = (util_bitcount(statistics) + 1) * sizeof(uint64_t);
+-   const VkDeviceSize prefix = (fragment + clipping) * sizeof(uint64_t);
++   /* GPU reductions can invalidate a packed result for any requested mask. */
++   const VkDeviceSize prefix = statistics ? (1 + fragment) * sizeof(uint64_t) : 0;
+    const VkDeviceSize slot_size = fragment ?
+       align64(payload + prefix, MAX2(8, props->minStorageBufferOffsetAlignment)) : payload + prefix;
+    if (compute_statistics && pCreateInfo->queryCount > props->maxStorageBufferRange / slot_size)
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -138,6 +138,7 @@
+    VN_CMD_EMIT(cmd_name, commandBuffer, false, ##__VA_ARGS__)
+
+ static bool vn_cmd_prepare_viewports(VkCommandBuffer handle);
++static bool vn_cmd_can_capture_statistics(const struct vn_command_buffer *cmd);
+ static bool vn_cmd_begin_geometry_output(VkCommandBuffer handle, struct vn_command_buffer *cmd,
+                                          uint32_t elements, uint32_t instances,
+                                          struct vn_compute_statistics_batch **batch);
+@@ -1929,29 +1930,39 @@
+                                 VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+ }
+
+-static void
++static bool
+ vn_cmd_replay_vertex_draw(VkCommandBuffer handle, struct vn_vertex_replay_draw *draw,
+                           uint32_t first_index, const struct vn_vertex_indirect_source *source)
+ {
+    if (!source && (!draw->vertex_count || !draw->instance_count))
+-      return;
++      return true;
+
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
+-   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   struct vn_command_buffer_builder *builder = &cmd->builder;
+    const struct vn_vertex_replay_pipeline *pipeline = cmd->vertex_replay.pipeline;
++   const struct vn_pipeline *replay = container_of(pipeline, struct vn_pipeline, vertex_replay);
++   const bool track_vertex = !builder->statistics_unavailable &&
++      (builder->statistics_mask & VN_QUERY_STATISTICS_VS);
++   const bool track_fragment = !builder->statistics_unavailable &&
++      (builder->statistics_mask & VN_QUERY_STATISTICS_FRAGMENT) && replay->fragment_statistics;
++   VkDescriptorSet fragment = VK_NULL_HANDLE;
+    const struct vn_xfb_capture *render = &cmd->xfb;
+    const uint32_t family = cmd->base.vk.pool->queue_family_index;
+    const VkQueueFlags queue_flags = dev->physical_device->queue_family_properties[family].queueFamilyProperties.queueFlags;
+-   const bool use_restart = draw->indexed && pipeline->primitive_restart;
++   const bool use_restart = vn_vertex_replay_uses_restart(pipeline, draw, builder->dynamic_restart);
+    if ((draw->indexed && !pipeline->capture) ||
+        (source && !dev->vertex_indirect_pipeline) ||
+        !render->can_restart_rendering || !cmd->builder.in_render_pass ||
+        cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || cmd->builder.is_simultaneous ||
+        !(queue_flags & VK_QUEUE_COMPUTE_BIT) || (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) ||
+-       render->active || render->query_mask || render->conditional || cmd->blend.active_queries ||
++       render->active || render->native_active || render->query_mask || render->conditional ||
++       cmd->blend.active_queries ||
+        cmd->blend.transform_feedback || cmd->blend.pipeline) {
++      if (pipeline->optional)
++         goto native;
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+-      return;
++      return true;
+    }
+
+    struct vn_vertex_replay_job *job;
+@@ -1962,12 +1973,27 @@
+       vn_vertex_replay_prepare_indirect(cmd, draw, &indirect, &restart, &job, &reuse_in_recording) :
+       vn_vertex_replay_prepare(cmd, draw, &restart, &job, &reuse_in_recording);
+    if (result != VK_SUCCESS) {
++      if (pipeline->optional && result == VK_ERROR_FEATURE_NOT_PRESENT)
++         goto native;
+       vk_command_buffer_set_error(&cmd->base.vk, result);
+-      return;
++      return true;
+    }
+    if (cmd->viewport_pipeline && !vn_cmd_prepare_viewports(handle))
+-      return;
+-
++      return true;
++
++   struct vn_compute_statistics_batch *batch = NULL;
++   if (track_vertex || track_fragment) {
++      const struct vn_query_pool *pool = vn_query_pool_from_handle(builder->statistics_pool);
++      const VkResult statistics = track_vertex ?
++         vn_compute_statistics_batch(cmd, pool, VN_STATISTICS_VERTEX_REPLAY, 0, NULL, &batch) : VK_SUCCESS;
++      const VkResult fragment_result = statistics == VK_SUCCESS && track_fragment ?
++         vn_fragment_statistics_set(dev, (struct vn_query_pool *)pool, builder->statistics_index, &fragment) : statistics;
++      if (fragment_result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd->base.vk, fragment_result);
++         return true;
++      }
++   }
++   const VkDeviceSize counter = job->size - sizeof(uint32_t);
+    VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
+    if (reuse_in_recording) {
+       VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+@@ -1987,6 +2013,8 @@
+    } else {
+       VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, job->buffer, 0, sizeof(*draw), draw);
+    }
++   if (pipeline->counted)
++      VN_CMD_ENQUEUE(vkCmdFillBuffer, handle, job->buffer, counter, sizeof(uint32_t), 0);
+    const uint32_t capture_words = vn_vertex_replay_capture_words(pipeline, draw);
+    if (capture_words) {
+       VkDeviceSize capture_command = commands_offset;
+@@ -2033,10 +2061,44 @@
+    VN_CMD_ENQUEUE(vkCmdPipelineBarrier, handle, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                   0, 1, &barrier, 0, NULL, 0, NULL);
++   if (batch) {
++      const VkDeviceSize entry = batch->count++ * sizeof(struct vn_compute_statistics_dispatch);
++      const VkBufferCopy copies[] = {
++         { .srcOffset = counter, .dstOffset = entry, .size = sizeof(uint32_t) },
++         { .srcOffset = commands_offset + offsetof(struct vn_vertex_indirect_commands, overflow),
++           .dstOffset = entry + sizeof(uint32_t), .size = sizeof(uint32_t) },
++      };
++      if (!source)
++         VN_CMD_ENQUEUE(vkCmdFillBuffer, handle, batch->buffer, copies[1].dstOffset, sizeof(uint32_t), 0);
++      VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, job->buffer, batch->buffer, source ? 2 : 1, copies);
++   }
++
+    cmd->bcn.dirty = true;
+-   VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &render->rendering);
++   vn_cmd_xfb_restart_rendering(handle, render);
++   struct vn_compute_statistics_batch *geometry;
++   const uint32_t elements = source ? UINT32_MAX : draw->vertex_count;
++   const uint32_t instances = source ? UINT32_MAX : draw->instance_count;
++   if (!vn_cmd_begin_geometry_output(handle, cmd, elements, instances, &geometry))
++      return true;
++   const VkPipeline raster = fragment ? replay->fragment_statistics :
++      vn_pipeline_to_handle((struct vn_pipeline *)replay);
++   VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS, raster);
++   if (capture_words && pipeline->optional) {
++      const struct vn_pipeline_assembly *assembly = &builder->assembly_pipeline->assembly;
++      if (assembly->dynamic_topology)
++         VN_CMD_ENQUEUE(vkCmdSetPrimitiveTopology, handle, builder->dynamic_topology);
++      if (assembly->dynamic_restart)
++         VN_CMD_ENQUEUE(vkCmdSetPrimitiveRestartEnable, handle, builder->dynamic_restart);
++      if (assembly->dynamic_rasterizer_discard)
++         VN_CMD_ENQUEUE(vkCmdSetRasterizerDiscardEnable, handle, builder->dynamic_rasterizer_discard);
++   }
+    VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                   pipeline->layout, pipeline->internal_set, 1, &job->set, 0, NULL);
++   if (fragment) {
++      struct vn_pipeline_layout *layout = replay->fragment_statistics_layout;
++      VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_GRAPHICS,
++                     vn_pipeline_layout_to_handle(layout), layout->fragment_statistics_set, 1, &fragment, 0, NULL);
++   }
+    if (use_restart) {
+       VN_CMD_ENQUEUE(vkCmdBindIndexBuffer, handle, job->buffer, vn_vertex_restart_byte_offset(restart.replay),
+                      VK_INDEX_TYPE_UINT32);
+@@ -2058,9 +2120,38 @@
+       VN_CMD_ENQUEUE(vkCmdDraw, handle, draw->vertex_count, draw->instance_count,
+                      draw->indexed ? 0 : draw->first_vertex, draw->first_instance);
+    }
++   vn_cmd_end_geometry_output(handle, cmd, geometry);
++   VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS, render->pipeline);
++   /* An oversized indirect draw executes the original shaders. Only the
++    * argument matching the GPU capacity check has a nonzero count. */
++   if (source && pipeline->optional) {
++      const VkDeviceSize fallback = commands_offset + offsetof(struct vn_vertex_indirect_commands, fallback);
++      if (draw->indexed)
++         VN_CMD_ENQUEUE(vkCmdDrawIndexedIndirect, handle, job->buffer, fallback, 1, 0);
++      else
++         VN_CMD_ENQUEUE(vkCmdDrawIndirect, handle, job->buffer, fallback, 1, 0);
++   }
++   return true;
++
++native:
++   builder->statistics_unavailable = true;
++   cmd->vertex_replay.pipeline = NULL;
++   return false;
+ }
+
+ static bool vn_cmd_count_clipping_input(const struct vn_command_buffer_builder *builder);
++
++static void
++vn_cmd_invalidate_graphics_statistics(VkCommandBuffer handle, struct vn_command_buffer *cmd)
++{
++   cmd->builder.statistics_unavailable = true;
++   if (cmd->vertex_replay.pipeline && cmd->vertex_replay.pipeline->optional)
++      cmd->vertex_replay.pipeline = NULL;
++   if (cmd->builder.statistics_fragment_bound) {
++      VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS, cmd->xfb.pipeline);
++      cmd->builder.statistics_fragment_bound = false;
++   }
++}
+
+ static bool
+ vn_cmd_assembly_state(const struct vn_command_buffer *cmd, bool indexed,
+@@ -2112,13 +2203,17 @@
+ static bool
+ vn_cmd_track_assembly(const struct vn_command_buffer_builder *builder)
+ {
+-   return (builder->statistics_mask & VN_QUERY_STATISTICS_DRAWS) ||
+-          (vn_cmd_count_clipping_input(builder) && builder->assembly_pipeline->assembly.vertex_only);
++   return !builder->statistics_unavailable &&
++          ((builder->statistics_mask & VN_QUERY_STATISTICS_DRAWS) ||
++           (vn_cmd_count_clipping_input(builder) && builder->assembly_pipeline->assembly.vertex_only));
+ }
+
+ static VkQueryPipelineStatisticFlags
+ vn_cmd_captured_statistics(const struct vn_command_buffer_builder *builder)
+ {
++   if (builder->statistics_unavailable)
++      return 0;
++
+    VkQueryPipelineStatisticFlags mask = builder->statistics_mask & VN_QUERY_STATISTICS_PRIMITIVE_CAPTURE;
+    if (!mask || !builder->assembly_pipeline)
+       return mask;
+@@ -2134,39 +2229,42 @@
+ }
+
+ static bool
+-vn_cmd_prepare_fragment_statistics(VkCommandBuffer handle, struct vn_command_buffer *cmd)
++vn_cmd_prepare_draw_statistics(VkCommandBuffer handle, struct vn_command_buffer *cmd, bool replay_allowed)
+ {
+    struct vn_command_buffer_builder *builder = &cmd->builder;
+    const struct vn_pipeline *pipeline = builder->assembly_pipeline;
++   const bool count_fragment = (builder->statistics_mask & VN_QUERY_STATISTICS_FRAGMENT) &&
++      vn_cmd_rasterizes(builder);
++   if (cmd->vertex_replay.pipeline && cmd->vertex_replay.pipeline->optional)
++      cmd->vertex_replay.pipeline = NULL;
++   if (pipeline && pipeline->vertex_statistics && !builder->statistics_unavailable &&
++       (builder->statistics_mask & VN_QUERY_STATISTICS_VS) && replay_allowed) {
++      const struct vn_pipeline *variant = vn_pipeline_from_handle(pipeline->vertex_statistics);
++      cmd->vertex_replay.pipeline = &variant->vertex_replay;
++   }
++   const struct vn_vertex_replay_pipeline *vertex = cmd->vertex_replay.pipeline;
++   const struct vn_pipeline *raster = vertex ? container_of(vertex, struct vn_pipeline, vertex_replay) : pipeline;
+    const VkQueryPipelineStatisticFlags capture = vn_cmd_captured_statistics(builder);
+-   if (builder->statistics_mask & (VN_QUERY_STATISTICS_VS | VN_QUERY_STATISTICS_TES))
+-      builder->statistics_unavailable = true;
+-   if ((builder->statistics_mask & VN_QUERY_STATISTICS_PRIMITIVE_CAPTURE) &&
++   if ((builder->statistics_mask & ~VN_QUERY_STATISTICS_COMPUTE) &&
+        (!pipeline || !pipeline->assembly.valid ||
++        ((builder->statistics_mask & VN_QUERY_STATISTICS_VS) && (!vertex || !vertex->counted)) ||
++        ((builder->statistics_mask & VN_QUERY_STATISTICS_TES) && pipeline->assembly.has_tessellation) ||
+         (vn_cmd_count_clipping_input(builder) && !pipeline->assembly.clipping_input) ||
+         ((capture & VN_QUERY_STATISTICS_CLIPPING_OUTPUT) && !pipeline->assembly.clipping_output) ||
+-        (capture && (!pipeline->assembly.primitive_output || cmd->xfb.active ||
+-          builder->xfb_order.active || cmd->vertex_replay.pipeline || cmd->blend.pipeline ||
+-          cmd->viewport_pipeline)))) {
+-      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+-      return false;
+-   }
+-   if (!(builder->statistics_mask & VN_QUERY_STATISTICS_FRAGMENT)) {
++        (capture && (!pipeline->assembly.primitive_output || !vn_cmd_can_capture_statistics(cmd) ||
++          builder->xfb_order.active || pipeline->viewport)) ||
++        (count_fragment && !raster->fragment_statistics_empty &&
++         (!raster->fragment_statistics || cmd->xfb.active || builder->view_mask))))
++      vn_cmd_invalidate_graphics_statistics(handle, cmd);
++
++   if (builder->statistics_unavailable || !count_fragment || vertex || raster->fragment_statistics_empty) {
+       if (builder->statistics_fragment_bound) {
+-         VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS,
+-                        vn_pipeline_to_handle((struct vn_pipeline *)pipeline));
++         VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS, cmd->xfb.pipeline);
+          builder->statistics_fragment_bound = false;
+       }
+       return true;
+    }
+
+-   if (pipeline && pipeline->fragment_statistics_empty)
+-      return true;
+-   if (!pipeline || !pipeline->fragment_statistics || cmd->xfb.active || cmd->vertex_replay.pipeline ||
+-       builder->view_mask) {
+-      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+-      return false;
+-   }
+    struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+    VkDescriptorSet set;
+    const VkResult result = vn_fragment_statistics_set(dev, vn_query_pool_from_handle(builder->statistics_pool),
+@@ -2196,8 +2294,8 @@
+    struct vn_statistics_draw draw = { .count_slot = UINT32_MAX };
+    bool restart;
+    if (!vn_cmd_assembly_state(cmd, indexed, &draw, &restart)) {
+-      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+-      return false;
++      vn_cmd_invalidate_graphics_statistics(handle, cmd);
++      return true;
+    }
+
+    if (restart)
+@@ -2219,10 +2317,9 @@
+ vn_cmd_reject_untracked_draw(VkCommandBuffer handle)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
+-   if (!(cmd->builder.statistics_mask & (VN_QUERY_STATISTICS_DRAWS | VN_QUERY_STATISTICS_FRAGMENT | VN_QUERY_STATISTICS_PRIMITIVE_CAPTURE)))
+-      return !vn_cmd_prepare_fragment_statistics(handle, cmd);
+-   vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+-   return true;
++   if (cmd->builder.statistics_mask & ~VN_QUERY_STATISTICS_COMPUTE)
++      cmd->builder.statistics_unavailable = true;
++   return !vn_cmd_prepare_draw_statistics(handle, cmd, false);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2240,7 +2337,9 @@
+    }
+ #endif
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+-   if (!vn_cmd_prepare_fragment_statistics(commandBuffer, cmd))
++   if (!vertexCount || !instanceCount)
++      return;
++   if (!vn_cmd_prepare_draw_statistics(commandBuffer, cmd, true))
+       return;
+    if (!vn_cmd_count_draw(commandBuffer, vertexCount, instanceCount, false, 0))
+       return;
+@@ -2249,8 +2348,8 @@
+          .vertex_count = vertexCount, .instance_count = instanceCount,
+          .first_vertex = firstVertex, .first_instance = firstInstance,
+       };
+-      vn_cmd_replay_vertex_draw(commandBuffer, &draw, 0, NULL);
+-      return;
++      if (vn_cmd_replay_vertex_draw(commandBuffer, &draw, 0, NULL))
++         return;
+    }
+    if (unlikely(cmd->xfb.active)) {
+       if (vn_cmd_xfb_begin_draw(commandBuffer, vertexCount, instanceCount)) {
+@@ -2321,7 +2420,9 @@
+    }
+ #endif
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+-   if (!vn_cmd_prepare_fragment_statistics(commandBuffer, cmd))
++   if (!indexCount || !instanceCount)
++      return;
++   if (!vn_cmd_prepare_draw_statistics(commandBuffer, cmd, true))
+       return;
+    if (!vn_cmd_count_draw(commandBuffer, indexCount, instanceCount, true, firstIndex))
+       return;
+@@ -2330,8 +2431,8 @@
+          .vertex_count = indexCount, .instance_count = instanceCount,
+          .first_vertex = (uint32_t)vertexOffset, .first_instance = firstInstance, .indexed = true,
+       };
+-      vn_cmd_replay_vertex_draw(commandBuffer, &draw, firstIndex, NULL);
+-      return;
++      if (vn_cmd_replay_vertex_draw(commandBuffer, &draw, firstIndex, NULL))
++         return;
+    }
+    if (unlikely(cmd->xfb.active)) {
+       if (vn_cmd_xfb_begin_draw(commandBuffer, indexCount, instanceCount)) {
+@@ -2363,6 +2464,11 @@
+    const VkDeviceSize last = (VkDeviceSize)(count - 1) * stride;
+    if (!args->indirect_transfer_source || offset > args->size ||
+        last > args->size - offset || size > args->size - offset - last) {
++      if (cmd->vertex_replay.pipeline->optional) {
++         cmd->builder.statistics_unavailable = true;
++         cmd->vertex_replay.pipeline = NULL;
++         return false;
++      }
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return true;
+    }
+@@ -2370,7 +2476,8 @@
+    for (uint32_t i = 0; i < count; i++) {
+       struct vn_vertex_replay_draw draw = { .indexed = indexed };
+       const struct vn_vertex_indirect_source source = { buffer, offset + (VkDeviceSize)i * stride, i };
+-      vn_cmd_replay_vertex_draw(handle, &draw, 0, &source);
++      if (!vn_cmd_replay_vertex_draw(handle, &draw, 0, &source))
++         return false;
+       if (vk_command_buffer_get_record_result(&cmd->base.vk) != VK_SUCCESS)
+          break;
+    }
+@@ -2385,7 +2492,8 @@
+    const VkQueueFlags queues = dev->physical_device->queue_family_properties[family].queueFamilyProperties.queueFlags;
+    return cmd->xfb.can_restart_rendering && !cmd->builder.is_simultaneous && (queues & VK_QUEUE_COMPUTE_BIT) &&
+           !(cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) &&
+-          !cmd->xfb.active && !cmd->xfb.query_mask && !cmd->blend.active_queries && !cmd->blend.transform_feedback &&
++          !cmd->xfb.active && !cmd->xfb.native_active && !cmd->xfb.query_mask &&
++          !cmd->blend.active_queries && !cmd->blend.transform_feedback &&
+           !cmd->blend.pipeline;
+ }
+
+@@ -2601,8 +2709,8 @@
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
+    struct vn_statistics_index index = { 0 };
+    if (!vn_cmd_can_capture_statistics(cmd) || !vn_cmd_statistics_index(cmd, &index)) {
+-      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+-      return false;
++      vn_cmd_invalidate_graphics_statistics(handle, cmd);
++      return true;
+    }
+
+    const struct vn_query_pool *pool = vn_query_pool_from_handle(cmd->builder.statistics_pool);
+@@ -2645,8 +2753,8 @@
+        last > source->size - draw->offset || command_size > source->size - draw->offset - last ||
+        (count && (!count->indirect_transfer_source || draw->count_offset > count->size ||
+                   count->size - draw->count_offset < sizeof(uint32_t)))) {
+-      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+-      return false;
++      vn_cmd_invalidate_graphics_statistics(handle, cmd);
++      return true;
+    }
+
+    const struct vn_query_pool *pool = vn_query_pool_from_handle(cmd->builder.statistics_pool);
+@@ -2798,7 +2906,9 @@
+       return;
+ #endif
+    const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = drawCount, .stride = stride };
+-   if (!vn_cmd_prepare_fragment_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer)))
++   if (!drawCount)
++      return;
++   if (!vn_cmd_prepare_draw_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer), drawCount == 1))
+       return;
+    if (!vn_cmd_capture_assembly(commandBuffer, &draw))
+       return;
+@@ -2822,7 +2932,9 @@
+       return;
+    const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = drawCount,
+       .stride = stride, .indexed = true };
+-   if (!vn_cmd_prepare_fragment_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer)))
++   if (!drawCount)
++      return;
++   if (!vn_cmd_prepare_draw_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer), drawCount == 1))
+       return;
+    if (!vn_cmd_capture_assembly(commandBuffer, &draw))
+       return;
+@@ -2845,7 +2957,9 @@
+ {
+    const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = maxDrawCount,
+       .stride = stride, .count_buffer = countBuffer, .count_offset = countBufferOffset };
+-   if (!vn_cmd_prepare_fragment_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer)))
++   if (!maxDrawCount)
++      return;
++   if (!vn_cmd_prepare_draw_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer), false))
+       return;
+    if (!vn_cmd_capture_assembly(commandBuffer, &draw))
+       return;
+@@ -2866,7 +2980,9 @@
+ {
+    const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = maxDrawCount,
+       .stride = stride, .count_buffer = countBuffer, .count_offset = countBufferOffset, .indexed = true };
+-   if (!vn_cmd_prepare_fragment_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer)))
++   if (!maxDrawCount)
++      return;
++   if (!vn_cmd_prepare_draw_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer), false))
+       return;
+    if (!vn_cmd_capture_assembly(commandBuffer, &draw))
+       return;
+@@ -3748,7 +3864,7 @@
+ static void
+ vn_cmd_finish_indirect_statistics(VkCommandBuffer handle, struct vn_command_buffer *cmd,
+                                   const struct vn_statistics_result *result, uint32_t first_word,
+-                                  uint32_t clipping_status_word)
++                                  uint32_t availability_word)
+ {
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+    const struct vn_compute_statistics *state = dev->compute_statistics;
+@@ -3761,6 +3877,7 @@
+    const bool has_vertices = mask & VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT;
+    const bool has_primitives = mask & VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT;
+    for (const struct vn_compute_statistics_batch *batch = result->batch; batch; batch = batch->previous_batch) {
++      const bool vertex = batch->type == VN_STATISTICS_VERTEX_REPLAY;
+       const bool packed = batch->type == VN_STATISTICS_PACKED;
+       if (packed)
+          vn_tess_copy_statistics(handle, batch->packed_source, batch->buffer, batch->count);
+@@ -3780,7 +3897,7 @@
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &positions, 0, NULL, 0, NULL);
+          struct vn_clipping_statistics_push clip = batch->clipping;
+          clip.count_word = first_word + 2 * util_bitcount(mask & (VN_QUERY_STATISTICS_CLIPPING_OUTPUT - 1));
+-         clip.availability_word = clipping_status_word;
++         clip.availability_word = availability_word;
+          VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_COMPUTE, state->clipping_pipeline);
+          VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_COMPUTE,
+                         state->layout, 0, 1, &batch->set, 0, NULL);
+@@ -3790,9 +3907,14 @@
+       VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_COMPUTE, state->pipeline);
+       const struct vn_compute_statistics_push args = packed ? (struct vn_compute_statistics_push) {
+          .vertices_word = first_word,
+-         .clipping_word = clipping_status_word,
++         .clipping_word = availability_word,
+          .count = batch->count,
+          .reduction = VN_STATISTICS_REDUCE_PACKED,
++      } : vertex ? (struct vn_compute_statistics_push) {
++         .vertices_word = first_word + 2 * util_bitcount(mask & (VN_QUERY_STATISTICS_VS - 1)),
++         .clipping_word = availability_word,
++         .count = batch->count,
++         .reduction = VN_STATISTICS_REDUCE_VERTEX_REPLAY,
+       } : (struct vn_compute_statistics_push) {
+          .compute_word = batch->type == VN_STATISTICS_DISPATCH ?
+                         first_word + 2 * (result->pool->result_array_size - 1) : UINT32_MAX,
+@@ -3841,12 +3963,10 @@
+    const VkDeviceSize offset = slot + vn_query_feedback_prefix(pool);
+    const VkDeviceSize size = pool->result_array_size * sizeof(uint64_t);
+    const uint64_t available = !result->unavailable;
+-   const bool clipping = pool->emulated_statistics & VN_QUERY_STATISTICS_CLIPPING_OUTPUT;
+-   const VkDeviceSize clipping_status = clipping ? offset - sizeof(uint64_t) : 0;
++   const VkDeviceSize availability = offset - sizeof(uint64_t);
+    vn_cmd_xfb_before_transfer(handle);
+    VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, buffer, offset, size, result->counts);
+-   if (clipping)
+-      VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, buffer, clipping_status, sizeof(available), &available);
++   VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, buffer, availability, sizeof(available), &available);
+    vn_cmd_xfb_publish_transfer(handle);
+    if (pool->emulated_statistics & VN_QUERY_STATISTICS_FRAGMENT) {
+       const uint32_t index = util_bitcount(pool->emulated_statistics & (VN_QUERY_STATISTICS_FRAGMENT - 1));
+@@ -3856,13 +3976,11 @@
+       vn_cmd_xfb_publish_transfer(handle);
+    }
+    if (result->batch)
+-      vn_cmd_finish_indirect_statistics(handle, cmd, result, offset / sizeof(uint32_t), clipping_status / sizeof(uint32_t));
+-   if (clipping) {
+-      const VkBufferCopy copy = { .srcOffset = clipping_status, .dstOffset = offset + size, .size = sizeof(available) };
+-      VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, buffer, buffer, 1, &copy);
+-   } else {
+-      VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, buffer, offset + size, sizeof(available), &available);
+-   }
++      vn_cmd_finish_indirect_statistics(handle, cmd, result, offset / sizeof(uint32_t), availability / sizeof(uint32_t));
++   const VkBufferCopy publication = {
++      .srcOffset = availability, .dstOffset = offset + size, .size = sizeof(available),
++   };
++   VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, buffer, buffer, 1, &publication);
+    vn_cmd_xfb_publish_transfer(handle);
+ }
+
+@@ -3900,7 +4018,7 @@
+    if (flags & VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT)
+       result.counts[next++] = builder->ia_primitives;
+    if (flags & VN_QUERY_STATISTICS_VS)
+-      result.counts[next++] = 0; /* Added by the packed graphics batch. */
++      result.counts[next++] = 0; /* Reduced from ordinary replay or the packed graphics batch. */
+    if (flags & VN_QUERY_STATISTICS_GS)
+       result.counts[next++] = builder->geometry_invocations;
+    if (flags & VN_QUERY_STATISTICS_GS_OUTPUT)
+@@ -3934,7 +4052,10 @@
+    }
+    builder->statistics_pool = VK_NULL_HANDLE;
+    builder->statistics_mask = 0;
++   builder->statistics_unavailable = false;
+    builder->compute_batch = NULL;
++   if (cmd->vertex_replay.pipeline && cmd->vertex_replay.pipeline->optional)
++      cmd->vertex_replay.pipeline = NULL;
+ }
+
+ static void

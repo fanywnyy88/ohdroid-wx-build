@@ -1,0 +1,316 @@
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -178,6 +178,18 @@
+ VIRGL_EXPORT void
+ virgl_renderer_set_in_process_shmem_allocator(int (*allocate)(void *), void *data);
+
++/* Configured for the lifetime of a same-process renderer. export_fd returns
++ * a separately owned, CPU-mappable descriptor for the native allocation. */
++struct virgl_renderer_native_memory {
++   const char *extension_name;
++   uint32_t handle_type;
++   uint32_t map_alignment;
++   int (*export_fd)(void *device, uint64_t memory, uint64_t size);
++};
++
++VIRGL_EXPORT void
++virgl_renderer_set_in_process_native_memory(const struct virgl_renderer_native_memory *config);
++
+ /* we need to give qemu the cursor resource contents */
+ VIRGL_EXPORT void *virgl_renderer_get_cursor_data(uint32_t resource_id, uint32_t *width, uint32_t *height);
+
+@@ -441,6 +453,7 @@
+ #define VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF        0x0001
+ #define VIRGL_RENDERER_BLOB_FD_TYPE_OPAQUE        0x0002
+ #define VIRGL_RENDERER_BLOB_FD_TYPE_SHM           0x0003
++#define VIRGL_RENDERER_BLOB_FD_TYPE_NATIVE_BUFFER 0x0004
+
+ VIRGL_EXPORT int
+ virgl_renderer_resource_export_blob(uint32_t res_id, uint32_t *fd_type, int *fd);
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -55,6 +55,7 @@
+ #endif
+
+ #include "virglrenderer.h"
++#include "virgl_native_memory.h"
+ #include "util/anon_file.h"
+ #include "virtgpu_drm.h"
+
+@@ -823,6 +824,18 @@
+ #else
+    (void)allocate;
+    (void)data;
++#endif
++}
++
++const struct virgl_renderer_native_memory *virgl_native_memory;
++
++void
++virgl_renderer_set_in_process_native_memory(const struct virgl_renderer_native_memory *config)
++{
++#ifdef ENABLE_SAME_PROCESS_RENDER_SERVER
++   virgl_native_memory = config;
++#else
++   (void)config;
+ #endif
+ }
+
+@@ -1384,6 +1397,7 @@
+       switch (export_fd_type) {
+       case VIRGL_RESOURCE_FD_DMABUF:
+       case VIRGL_RESOURCE_FD_SHM:
++      case VIRGL_RESOURCE_FD_NATIVE_BUFFER:
+          map = mmap(NULL, res->map_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
+          map_size = res->map_size;
+          break;
+@@ -1441,6 +1455,7 @@
+    switch (export_fd_type) {
+       case VIRGL_RESOURCE_FD_DMABUF:
+       case VIRGL_RESOURCE_FD_SHM:
++      case VIRGL_RESOURCE_FD_NATIVE_BUFFER:
+          map = mmap(addr, res->map_size, PROT_WRITE | PROT_READ,
+                     MAP_FIXED | MAP_SHARED, fd, 0);
+          break;
+@@ -1487,6 +1502,7 @@
+       switch (res->fd_type) {
+       case VIRGL_RESOURCE_FD_DMABUF:
+       case VIRGL_RESOURCE_FD_SHM:
++      case VIRGL_RESOURCE_FD_NATIVE_BUFFER:
+       case VIRGL_RESOURCE_OPAQUE_HANDLE:
+          ret = munmap(res->mapped, res->map_size);
+          break;
+@@ -1540,6 +1556,9 @@
+    case VIRGL_RESOURCE_FD_SHM:
+       *fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_SHM;
+       break;
++   case VIRGL_RESOURCE_FD_NATIVE_BUFFER:
++      *fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_NATIVE_BUFFER;
++      break;
+    case VIRGL_RESOURCE_OPAQUE_HANDLE:
+    case VIRGL_RESOURCE_FD_INVALID:
+       /* Avoid a default case so that -Wswitch will tell us at compile time if a
+--- a/src/virgl_resource.h
++++ b/src/virgl_resource.h
+@@ -50,6 +50,8 @@
+     */
+    VIRGL_RESOURCE_OPAQUE_HANDLE,
+
++   /* A native graphics allocation with a shareable CPU mapping. */
++   VIRGL_RESOURCE_FD_NATIVE_BUFFER,
+    VIRGL_RESOURCE_FD_INVALID = -1,
+ };
+
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -13,6 +13,7 @@
+
+ #include "server/render_protocol.h"
+ #include "util/anon_file.h"
++#include "virgl_native_memory.h"
+ #include "util/bitscan.h"
+
+ #include "proxy_client.h"
+@@ -390,6 +391,9 @@
+    case VIRGL_RESOURCE_FD_OPAQUE:
+       /* this will be validated when imported by the client */
+       reply_fd_valid = true;
++      break;
++   case VIRGL_RESOURCE_FD_NATIVE_BUFFER:
++      reply_fd_valid = virgl_native_memory && fcntl(reply_fd, F_GETFD) >= 0;
+       break;
+    case VIRGL_RESOURCE_FD_SHM:
+       /* validate the seals and size here */
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -36,6 +36,7 @@
+    VkPhysicalDeviceIDProperties id_properties;
+    bool is_dma_buf_fd_export_supported;
+    bool is_opaque_fd_export_supported;
++   bool native_memory_export;
+    void *gbm_device;
+    int udmabuf_dev_fd;
+
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -4,6 +4,7 @@
+  */
+
+ #include "vkr_physical_device.h"
++#include "virgl_native_memory.h"
+
+ #include "vn_protocol_renderer_device.h"
+
+@@ -260,6 +261,17 @@
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT);
+    }
+
++   if (physical_dev->native_memory_export) {
++      info.handleType = virgl_native_memory->handle_type;
++      info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++      vk->GetPhysicalDeviceExternalBufferProperties(handle, &info, &props);
++      physical_dev->native_memory_export =
++         (props.externalMemoryProperties.externalMemoryFeatures &
++          VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
++         !(props.externalMemoryProperties.externalMemoryFeatures &
++           VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
++   }
++
+    /* fallback to gbm allocation with dma-buf import */
+    if (!physical_dev->is_dma_buf_fd_export_supported &&
+        !physical_dev->is_opaque_fd_export_supported &&
+@@ -319,6 +331,9 @@
+          physical_dev->EXT_metal_objects = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_portability_subset"))
+          physical_dev->KHR_portability_subset = true;
++      else if (virgl_native_memory &&
++               !strcmp(props->extensionName, virgl_native_memory->extension_name))
++         physical_dev->native_memory_export = true;
+
+       if (vkr_heap_memory_percent > 0 &&
+           !strcmp(props->extensionName, "VK_EXT_memory_budget"))
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -4,6 +4,7 @@
+  */
+
+ #include "vkr_device.h"
++#include "virgl_native_memory.h"
+
+ #include "vn_protocol_renderer_device.h"
+
+@@ -131,6 +132,7 @@
+    /* append extensions for our own use */
+    const char **exts = NULL;
+    uint32_t ext_count = args->pCreateInfo->enabledExtensionCount;
++   ext_count += physical_dev->native_memory_export;
+    ext_count += physical_dev->EXT_external_memory_metal;
+    ext_count += physical_dev->EXT_metal_objects;
+    ext_count += physical_dev->KHR_portability_subset;
+@@ -148,6 +150,8 @@
+       for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++)
+          exts[ext_count++] = args->pCreateInfo->ppEnabledExtensionNames[i];
+
++      if (physical_dev->native_memory_export)
++         exts[ext_count++] = virgl_native_memory->extension_name;
+       if (physical_dev->EXT_external_memory_metal)
+          exts[ext_count++] = "VK_EXT_external_memory_metal";
+       if (physical_dev->EXT_metal_objects)
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -4,6 +4,7 @@
+  */
+
+ #include "vkr_buffer.h"
++#include "virgl_native_memory.h"
+
+ #include "vkr_buffer_gen.h"
+ #include "vkr_physical_device.h"
+@@ -37,6 +38,24 @@
+     * vkr_physical_device_init_memory_properties as well.
+     */
+
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (dev->physical_device->native_memory_export &&
++       !vkr_find_struct(args->pCreateInfo->pNext,
++                        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO)) {
++      const VkExternalMemoryBufferCreateInfo external = {
++         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++         .pNext = args->pCreateInfo->pNext,
++         .handleTypes = virgl_native_memory->handle_type,
++      };
++      VkBufferCreateInfo create = *args->pCreateInfo;
++      create.pNext = &external;
++      const VkBufferCreateInfo *original = args->pCreateInfo;
++      args->pCreateInfo = &create;
++      vkr_buffer_create_and_add(dispatch->data, args);
++      args->pCreateInfo = original;
++      return;
++   }
++
+    vkr_buffer_create_and_add(dispatch->data, args);
+ }
+
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -4,6 +4,7 @@
+  */
+
+ #include "vkr_device_memory.h"
++#include "virgl_native_memory.h"
+
+ #include <math.h>
+
+@@ -303,8 +304,30 @@
+    struct vkr_mtl_shm *mtl_shm = NULL;
+    VkExportMemoryAllocateInfo local_export_info;
+    VkImportMemoryMetalHandleInfoEXT local_metal_import;
+-
+-   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
++   VkExportMemoryAllocateInfo local_native_export;
++
++   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info &&
++       physical_dev->native_memory_export && !might_export) {
++      if (export_info) {
++         export_info->handleTypes = virgl_native_memory->handle_type;
++      } else {
++         local_native_export = (const VkExportMemoryAllocateInfo){
++            .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
++            .pNext = alloc_info->pNext,
++            .handleTypes = virgl_native_memory->handle_type,
++         };
++         alloc_info->pNext = &local_native_export;
++      }
++      if (!vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)) {
++         const uint64_t alignment = virgl_native_memory->map_alignment;
++         if (alloc_info->allocationSize > UINT64_MAX - alignment + 1) {
++            args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++            return;
++         }
++         alloc_info->allocationSize = (alloc_info->allocationSize + alignment - 1) & ~(alignment - 1);
++      }
++      valid_fd_types = 1 << VIRGL_RESOURCE_FD_NATIVE_BUFFER;
++   } else if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
+       /* An implementation can support dma_buf import along with opaque fd export/import.
+        * If the client driver is using external memory and requesting dma_buf, without
+        * dma_buf fd export support, we must use gbm bo import path instead of forcing
+@@ -570,6 +593,27 @@
+                                       : VIRGL_RENDERER_MAP_CACHE_WC;
+    }
+
++   if (mem->valid_fd_types & (1 << VIRGL_RESOURCE_FD_NATIVE_BUFFER)) {
++      if (!virgl_native_memory || blob_size > mem->allocation_size ||
++          (blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE))
++         return false;
++
++      const int fd = virgl_native_memory->export_fd(
++         mem->device->base.handle.device, (uint64_t)(uintptr_t)mem->base.handle.device_memory,
++         blob_size);
++      if (fd < 0) {
++         vkr_log("native memory export failed");
++         return false;
++      }
++      mem->exported = true;
++      *out_blob = (struct virgl_context_blob){
++         .type = VIRGL_RESOURCE_FD_NATIVE_BUFFER,
++         .u.fd = fd,
++         .map_info = map_info,
++      };
++      return true;
++   }
++
+    if (mem->mtl_shm && mem->mtl_shm->shm_fd >= 0) {
+       mem->exported = true;
+       *out_blob = (struct virgl_context_blob){
+--- /dev/null
++++ b/src/virgl_native_memory.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef VIRGL_NATIVE_MEMORY_H
++#define VIRGL_NATIVE_MEMORY_H
++
++#include "virglrenderer.h"
++
++extern const struct virgl_renderer_native_memory *virgl_native_memory;
++
++#endif

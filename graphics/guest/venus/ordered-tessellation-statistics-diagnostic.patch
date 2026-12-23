@@ -1,0 +1,234 @@
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -33,7 +33,8 @@
+    struct list_head head;
+    const struct vn_query_pool *pool;
+    uint32_t query;
+-   uint64_t counts[9];
++   uint64_t counts[VN_TESS_STATISTICS_COUNT];
++   bool unavailable;
+    struct vn_compute_statistics_batch *batch;
+ };
+
+@@ -1244,10 +1245,13 @@
+    }
+    cmd->builder.is_simultaneous =
+       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
++   const bool tess_statistics = VN_DEBUG(TESS_EXECUTION) && dev->compute_statistics &&
++      dev->base.vk.enabled_features.pipelineStatisticsQuery;
++   const bool no_conversions = !dev->bcn && !dev->vertex_replay && !dev->xfb &&
++      !dev->blend && !dev->viewport_remap && !dev->compute_statistics;
+    cmd->builder.ordered_record = VN_DEBUG(ORDERED_RECORD) && VN_DEBUG(ORDERED_SUBMIT) &&
+       dev->has_sync2 && !cmd->ordered_internal && !pBeginInfo->pNext &&
+-      !dev->bcn && !dev->vertex_replay && !dev->xfb && !dev->blend && !dev->viewport_remap &&
+-      !dev->compute_statistics && cmd->base.vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++      (no_conversions || tess_statistics) && cmd->base.vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+       !(pBeginInfo->flags & ~VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+    cmd->builder.ordered_batch_enabled = cmd->builder.ordered_record &&
+       VN_DEBUG(ORDERED_BATCH) && dev->base.vk.enabled_features.drawIndirectFirstInstance;
+@@ -2129,6 +2133,8 @@
+    struct vn_command_buffer_builder *builder = &cmd->builder;
+    const struct vn_pipeline *pipeline = builder->assembly_pipeline;
+    const VkQueryPipelineStatisticFlags capture = vn_cmd_captured_statistics(builder);
++   if (builder->statistics_mask & (VN_QUERY_STATISTICS_VS | VN_QUERY_STATISTICS_TES))
++      builder->statistics_unavailable = true;
+    if ((builder->statistics_mask & VN_QUERY_STATISTICS_PRIMITIVE_CAPTURE) &&
+        (!pipeline || !pipeline->assembly.valid ||
+         (vn_cmd_count_clipping_input(builder) && !pipeline->assembly.clipping_input) ||
+@@ -3543,6 +3549,7 @@
+    cmd->builder.statistics_pool = pool;
+    cmd->builder.statistics_index = query;
+    cmd->builder.statistics_mask = state->emulated_statistics;
++   cmd->builder.statistics_unavailable = false;
+    cmd->builder.ia_vertices = 0;
+    cmd->builder.ia_primitives = 0;
+    cmd->builder.tcs_patches = 0;
+@@ -3721,6 +3728,9 @@
+    const bool has_vertices = mask & VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT;
+    const bool has_primitives = mask & VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT;
+    for (const struct vn_compute_statistics_batch *batch = result->batch; batch; batch = batch->previous_batch) {
++      const bool packed = batch->type == VN_STATISTICS_PACKED;
++      if (packed)
++         vn_tess_copy_statistics(handle, batch->packed_source, batch->buffer, batch->count);
+       const bool clipping = batch->type == VN_STATISTICS_CLIPPING_OUTPUT;
+       const bool capture = batch->type == VN_STATISTICS_GEOMETRY_OUTPUT || clipping;
+       if (capture) {
+@@ -3745,7 +3755,12 @@
+          VN_CMD_ENQUEUE(vkCmdDispatch, handle, DIV_ROUND_UP(clip.primitive_capacity, VN_CLIPPING_GROUP_SIZE), 1, 1);
+       }
+       VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_COMPUTE, state->pipeline);
+-      const struct vn_compute_statistics_push args = {
++      const struct vn_compute_statistics_push args = packed ? (struct vn_compute_statistics_push) {
++         .vertices_word = first_word,
++         .clipping_word = clipping_status_word,
++         .count = batch->count,
++         .reduction = VN_STATISTICS_REDUCE_PACKED,
++      } : (struct vn_compute_statistics_push) {
+          .compute_word = batch->type == VN_STATISTICS_DISPATCH ?
+                         first_word + 2 * (result->pool->result_array_size - 1) : UINT32_MAX,
+          .vertices_word = has_vertices ? first_word : UINT32_MAX,
+@@ -3792,7 +3807,7 @@
+    const VkDeviceSize slot = result->query * vn_query_feedback_stride(pool);
+    const VkDeviceSize offset = slot + vn_query_feedback_prefix(pool);
+    const VkDeviceSize size = pool->result_array_size * sizeof(uint64_t);
+-   const uint64_t available = 1;
++   const uint64_t available = !result->unavailable;
+    const bool clipping = pool->emulated_statistics & VN_QUERY_STATISTICS_CLIPPING_OUTPUT;
+    const VkDeviceSize clipping_status = clipping ? offset - sizeof(uint64_t) : 0;
+    vn_cmd_xfb_before_transfer(handle);
+@@ -3841,13 +3856,18 @@
+       return;
+    }
+
+-   struct vn_statistics_result result = { .pool = pool, .query = query, .batch = builder->compute_batch };
++   struct vn_statistics_result result = {
++      .pool = pool, .query = query, .batch = builder->compute_batch,
++      .unavailable = builder->statistics_unavailable,
++   };
+    const VkQueryPipelineStatisticFlags flags = builder->statistics_mask;
+    uint32_t next = 0;
+    if (flags & VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT)
+       result.counts[next++] = builder->ia_vertices;
+    if (flags & VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT)
+       result.counts[next++] = builder->ia_primitives;
++   if (flags & VN_QUERY_STATISTICS_VS)
++      result.counts[next++] = 0; /* Added by the packed graphics batch. */
+    if (flags & VN_QUERY_STATISTICS_GS)
+       result.counts[next++] = builder->geometry_invocations;
+    if (flags & VN_QUERY_STATISTICS_GS_OUTPUT)
+@@ -3860,6 +3880,8 @@
+       result.counts[next++] = 0; /* Published from the shader's counter. */
+    if (flags & VN_QUERY_STATISTICS_TCS)
+       result.counts[next++] = builder->tcs_patches;
++   if (flags & VN_QUERY_STATISTICS_TES)
++      result.counts[next++] = 0; /* Added by the packed graphics batch. */
+    if (flags & VN_QUERY_STATISTICS_COMPUTE)
+       result.counts[next++] = builder->compute_invocations;
+    assert(next == pool->result_array_size);
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -80,6 +80,7 @@
+    uint32_t statistics_index;
+    VkQueryPipelineStatisticFlags statistics_mask;
+    bool statistics_fragment_bound;
++   bool statistics_unavailable;
+    const struct vn_pipeline *assembly_pipeline;
+    VkPrimitiveTopology dynamic_topology;
+    uint32_t dynamic_patch_control_points;
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -488,6 +488,7 @@
+    features->multiViewport &= physical_dev->renderer_multi_viewport;
+    features->logicOp &= physical_dev->renderer_logic_op;
+    features->vertexPipelineStoresAndAtomics &= physical_dev->renderer_vertex_stores;
++   features->pipelineStatisticsQuery &= physical_dev->renderer_pipeline_statistics;
+    if (VN_DEBUG(D3D9_TRIAL) && VN_DEBUG(BCN_DECODE)) {
+       features->textureCompressionBC &= physical_dev->renderer_texture_compression_bc;
+       if (VN_DEBUG(BLEND_PIPELINE))
+@@ -539,7 +540,9 @@
+    dev->vertex_replay = dev->base.vk.enabled_features.vertexPipelineStoresAndAtomics &&
+                         vn_physical_device_vertex_replay(physical_dev);
+    const bool d3d9_trial = VN_DEBUG(D3D9_TRIAL) && VN_DEBUG(BCN_DECODE);
+-   if (d3d9_trial || dev->viewport_zero || dev->logic_op_tile || dev->vertex_replay) {
++   const bool tess_statistics = dev->base.vk.enabled_features.pipelineStatisticsQuery &&
++      !physical_dev->renderer_pipeline_statistics;
++   if (tess_statistics || d3d9_trial || dev->viewport_zero || dev->logic_op_tile || dev->vertex_replay) {
+       const VkPhysicalDeviceFeatures2 *features2 = vk_find_struct_const(
+          create_info->pNext, PHYSICAL_DEVICE_FEATURES_2);
+       trial_create_info = *create_info;
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -431,6 +431,7 @@
+    physical_dev->renderer_dual_src_blend = feats->dualSrcBlend;
+    physical_dev->renderer_logic_op = feats->logicOp;
+    physical_dev->renderer_vertex_stores = feats->vertexPipelineStoresAndAtomics;
++   physical_dev->renderer_pipeline_statistics = feats->pipelineStatisticsQuery;
+    if (vn_physical_device_vertex_replay(physical_dev))
+       feats->vertexPipelineStoresAndAtomics = true;
+
+@@ -1722,6 +1723,13 @@
+    vn_physical_device_init_supported_extensions(physical_dev);
+    vn_physical_device_init_features(physical_dev);
+    vn_physical_device_init_properties(physical_dev);
++   struct vk_features *stats_features = &physical_dev->base.vk.supported_features;
++   if (VN_DEBUG(TESS_EXECUTION) && VN_DEBUG(COMPUTE_STATISTICS) &&
++       VN_DEBUG(ORDERED_RECORD) && VN_DEBUG(ORDERED_SUBMIT) && VN_DEBUG(ORDERED_BATCH) &&
++       vn_physical_device_is_maleoon_920(physical_dev) && stats_features->tessellationShader &&
++       stats_features->fragmentStoresAndAtomics && stats_features->drawIndirectFirstInstance &&
++       stats_features->dynamicRendering && stats_features->synchronization2)
++      stats_features->pipelineStatisticsQuery = true;
+    /* Diagnostic capability for exercising the public viewport array API.
+     * Only shaders using the default viewport are accepted by this trial.
+     */
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -78,6 +78,7 @@
+    bool renderer_dual_src_blend;
+    bool renderer_logic_op;
+    bool renderer_vertex_stores;
++   bool renderer_pipeline_statistics;
+
+    /* For maintenance7 layered api properties. */
+    struct vn_layered_api_properties layered_properties;
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -33,11 +33,13 @@
+    const VkQueryPipelineStatisticFlags statistics = compute_statistics ? pCreateInfo->pipelineStatistics : 0;
+    const bool fragment = statistics & VN_QUERY_STATISTICS_FRAGMENT;
+    const bool clipping = statistics & VN_QUERY_STATISTICS_CLIPPING_OUTPUT;
+-   const VkQueryPipelineStatisticFlags supported = VN_QUERY_STATISTICS_DRAWS | VN_QUERY_STATISTICS_COMPUTE |
++   VkQueryPipelineStatisticFlags supported = VN_QUERY_STATISTICS_DRAWS | VN_QUERY_STATISTICS_COMPUTE |
+       (compute_statistics && dev->compute_statistics->fragment_layout ? VN_QUERY_STATISTICS_FRAGMENT : 0) |
+       (compute_statistics && dev->compute_statistics->geometry_output ? VN_QUERY_STATISTICS_GS_OUTPUT : 0) |
+       (compute_statistics && dev->compute_statistics->clipping_input ? VN_QUERY_STATISTICS_CLIPPING_INPUT : 0) |
+       (compute_statistics && dev->compute_statistics->clipping_pipeline ? VN_QUERY_STATISTICS_CLIPPING_OUTPUT : 0);
++   if (compute_statistics && VN_DEBUG(TESS_EXECUTION) && dev->compute_statistics->fragment_layout)
++      supported |= VN_QUERY_STATISTICS_ALL;
+    if (compute_statistics && (pCreateInfo->pNext || !statistics || (statistics & ~supported)))
+       return vn_error(dev->instance, VK_ERROR_FEATURE_NOT_PRESENT);
+    const struct vk_properties *props = &dev->physical_device->base.vk.properties;
+--- a/src/virtio/vulkan/vn_query_pool.h
++++ b/src/virtio/vulkan/vn_query_pool.h
+@@ -18,6 +18,9 @@
+ #define VN_QUERY_STATISTICS_IA \
+    (VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT | \
+     VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT)
++#define VN_QUERY_STATISTICS_VS VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT
++#define VN_QUERY_STATISTICS_TES VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT
++#define VN_QUERY_STATISTICS_ALL ((VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT << 1) - 1)
+ #define VN_QUERY_STATISTICS_COMPUTE VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT
+ #define VN_QUERY_STATISTICS_FRAGMENT VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT
+ #define VN_QUERY_STATISTICS_TCS VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -3727,15 +3727,13 @@
+       return;
+    struct vn_pipeline_layout *extended = vn_pipeline_layout_from_handle(layout->fragment_statistics_layout);
+    const VkPipelineShaderStageCreateInfo *stage = &info->pStages[fragment];
+-   const struct vn_shader_module *module = vn_shader_module_from_handle(stage->module);
+-   const VkShaderModuleCreateInfo *inline_code = stage->pNext;
+-   if (inline_code && (inline_code->sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO || inline_code->pNext || module))
++   const VkShaderModuleCreateInfo *inline_code =
++      vk_find_struct_const(stage->pNext, SHADER_MODULE_CREATE_INFO);
++   if (stage->pNext != inline_code || (inline_code && inline_code->pNext))
+       return;
+-   const VkShaderModuleCreateInfo source = {
+-      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+-      .pCode = module ? module->code : inline_code ? inline_code->pCode : NULL,
+-      .codeSize = module ? module->code_size : inline_code ? inline_code->codeSize : 0,
+-   };
++
++   /* A module handle takes precedence over inline shader code. */
++   const VkShaderModuleCreateInfo source = vn_pipeline_stage_code(stage);
+    VkShaderModuleCreateInfo instrumented;
+    VkResult result = vn_fragment_statistics_instrument(&source, stage->pName, extended->fragment_statistics_set,
+                                                       &instrumented);
+@@ -3915,7 +3913,7 @@
+       const VkComputePipelineCreateInfo *infos = fix.infos ? fix.infos : pCreateInfos;
+       result = vn_create_compute_pipelines(device, pipelineCache, createInfoCount,
+                                            infos, pAllocator, pPipelines, false);
+-      if (VN_DEBUG(COMPUTE_STATISTICS) && !dev->physical_device->base.vk.supported_features.pipelineStatisticsQuery) {
++      if (VN_DEBUG(COMPUTE_STATISTICS) && !dev->physical_device->renderer_pipeline_statistics) {
+          for (uint32_t i = 0; i < createInfoCount; i++) {
+             if (!pPipelines[i])
+                continue;

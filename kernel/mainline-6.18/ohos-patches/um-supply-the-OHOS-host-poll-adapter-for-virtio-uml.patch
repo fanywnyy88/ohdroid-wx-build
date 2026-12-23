@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Fri, 20 Nov 2026 09:26:30 +0800
+Subject: [PATCH] um: supply the OHOS host poll adapter for virtio-uml
+
+---
+ arch/um/os-OHOS/file.c | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/arch/um/os-OHOS/file.c b/arch/um/os-OHOS/file.c
+index ff433c76570b82133b8a1ba60f7c3fe429130311..066ad9ac11906eaa4517aa7b0fe787ca8985f909 100644
+--- a/arch/um/os-OHOS/file.c
++++ b/arch/um/os-OHOS/file.c
+@@ -8,6 +8,7 @@
+ #include <fcntl.h>
+ #include <linux/falloc.h>
+ #include <limits.h>
++#include <poll.h>
+ #include <stddef.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -338,6 +339,27 @@ int os_create_unix_socket(const char *path, int capacity, int close_on_exec)
+ 	return error;
+ }
+ 
++int os_poll(unsigned int count, const int *fds)
++{
++	struct pollfd pollfds[2] = { };
++	unsigned int index;
++	int result;
++
++	if (!count || count > 2)
++		return -EINVAL;
++	for (index = 0; index < count; index++) {
++		pollfds[index].fd = fds[index];
++		pollfds[index].events = POLLIN;
++	}
++	result = poll(pollfds, count, -1);
++	if (result < 0)
++		return -errno;
++	for (index = 0; index < count; index++)
++		if (pollfds[index].revents != 0)
++			return (int)index;
++	return -EIO;
++}
++
+ int os_accept_connection(int fd)
+ {
+ 	int result = accept4(fd, NULL, NULL, SOCK_CLOEXEC);

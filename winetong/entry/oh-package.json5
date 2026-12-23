@@ -1,0 +1,8 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "WineTong entry module",
+  "dependencies": {
+    "libwinetong_session.so": "file:./src/main/cpp/types/libwinetong_session"
+  }
+}

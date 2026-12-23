@@ -1,0 +1,7 @@
+darwin_uml_guest_compat_hwcap
+darwin_uml_guest_compat_hwcap2
+darwin_uml_guest_hwcap
+darwin_uml_guest_hwcap2
+darwin_uml_guest_sme_vector_length
+darwin_uml_guest_top_byte_ignore
+darwin_uml_vm_invalidate_code

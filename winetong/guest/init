@@ -1,0 +1,215 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# UML_HOSTFS_SLOT_ABI=2
+set -eu
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C.UTF-8
+hostname winetong
+# Direct root boot starts this script as the kernel init, so the pseudo
+# filesystems an initramfs used to mount are this script's responsibility.
+mkdir -p /dev /proc /sys
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+mountpoint -q /proc || mount -t proc proc /proc
+mountpoint -q /sys || mount -t sysfs sysfs /sys
+[ -e /dev/console ] || mknod -m 600 /dev/console c 5 1
+mkdir -p /dev/pts /run /tmp
+mountpoint -q /dev/pts || mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
+mountpoint -q /run || mount -t tmpfs -o mode=755 tmpfs /run
+mountpoint -q /tmp || mount -t tmpfs -o mode=1777 tmpfs /tmp
+mkdir -m 1777 -p /tmp/.X11-unix
+
+# The kernel configures eth0 from the ip=dhcp command line. Point the guest
+# resolver at the SLiRP DNS proxy once the default route is present.
+if [ -e /sys/class/net/eth0 ] && grep -q '^eth0[[:space:]][[:space:]]*00000000' /proc/net/route; then
+    printf 'nameserver 10.0.2.3\n' > /etc/resolv.conf
+    printf '%s\n' 'WINETONG_NETWORK_READY'
+else
+    printf '%s\n' 'WINETONG_NETWORK_UNAVAILABLE' >&2
+fi
+
+# Ubuntu grants render-node access to render. Upgrade existing guest disks
+# before any service snapshots the user's supplementary groups.
+if getent group render >/dev/null && ! id -Gn winetong | grep -qw render; then
+    usermod -a -G render winetong || printf '%s\n' 'WINETONG_RENDER_GROUP_FAILED' >&2
+fi
+# The virtio-snd nodes are root:audio. Wine runs as winetong, so the session
+# needs the audio group before the control service and wine-session start.
+if getent group audio >/dev/null && ! id -Gn winetong | grep -qw audio; then
+    usermod -a -G audio winetong || printf '%s\n' 'WINETONG_AUDIO_GROUP_FAILED' >&2
+fi
+
+ctl_state=/run/winetong/ctl-state
+# Both writers of the control state serialize on this lock file: init's
+# weston update and wine-session's wine_pid update are read-modify-writes
+# that must not interleave. Locking is skipped gracefully when the util-linux
+# flock binary is absent (the state line then stays last-writer-wins).
+ctl_state_lock=/run/winetong/ctl-state.lock
+
+# Rewrites the control-state line read by winetong_ctl. The wine_pid field is
+# owned by wine-session and is carried over unchanged. The file is chowned to
+# winetong so the session can update it later.
+write_ctl_state() {
+    state_wine_pid=0
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>>"$ctl_state_lock"
+        flock 9
+    fi
+    state_line=$(cat "$ctl_state" 2>/dev/null || :)
+    for token in $state_line; do
+        case $token in
+            wine_pid=*) state_wine_pid=${token#wine_pid=} ;;
+        esac
+    done
+    printf 'weston=%s hostfs_c=%s hostfs_z=%s wine_pid=%s\n' \
+        "$1" "$2" "$3" "$state_wine_pid" > "$ctl_state"
+    chown winetong:winetong "$ctl_state"
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>&-
+    fi
+}
+
+hostfs=0
+hostfs_z=0
+if grep -q 'winetong_hostfs=1' /proc/cmdline; then
+    prefix=/home/winetong/.wine
+    install -d -m 0700 -o winetong -g winetong "$prefix" "$prefix/drive_c"
+    mkdir -p /mnt/winetong-downloads
+    owner="uid=$(id -u winetong),gid=$(id -g winetong)"
+    # Slot 0 is the app's C directory. Slot 1 is the optional downloads grant.
+    if ! mount -t hostfs -o "hostfs=0,$owner,nodev,nosuid" none "$prefix/drive_c"; then
+        printf '%s\n' 'WINETONG_HOSTFS_MOUNT_FAILED' >&2
+        exit 1
+    fi
+    hostfs=1
+    printf '%s\n' 'WINETONG_HOSTFS_MOUNTED'
+    if ! mount -t hostfs -o "hostfs=1,$owner,nodev,nosuid" none /mnt/winetong-downloads; then
+        printf '%s\n' 'WINETONG_HOSTFS_Z_UNAVAILABLE' >&2
+    else
+        hostfs_z=1
+    fi
+    export WINETONG_HOSTFS=1
+    export WINETONG_HOSTFS_Z=$hostfs_z
+fi
+
+export XDG_RUNTIME_DIR=/run/winetong
+install -d -m 0700 -o winetong -g winetong "$XDG_RUNTIME_DIR"
+# The Windows 96 DPI cursor metrics use 32 px, which looks oversized on the
+# Pad's 222 PPI panel once doubled for 192 DPI. Use a 24 px 96-DPI base and
+# scale it with the same winetong_dpi value the session passes to Wine.
+weston_dpi=$(awk '
+    {
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /^winetong_dpi=/) {
+                split($i, value, "=")
+                print value[2]
+            }
+        }
+    }
+' /proc/cmdline)
+case $weston_dpi in
+    96|120|144|168|192|216|240|288|336|384) ;;
+    *) weston_dpi=96 ;;
+esac
+weston_cursor_size=$((weston_dpi * 24 / 96))
+printf 'WINETONG_CURSOR_SIZE=%s\n' "$weston_cursor_size"
+# The staged Adwaita theme is the only Xcursor theme in the guest. Export the
+# theme and size to every child (ctl targets, wine-session, explorer, Weston,
+# XWayland): without a theme both Wine and XWayland use the tiny core-font
+# fallback, and XCURSOR_SIZE alone cannot enlarge it.
+export XCURSOR_THEME=Adwaita
+export XCURSOR_SIZE="$weston_cursor_size"
+if [ -f /usr/share/icons/Adwaita/cursors/left_ptr ]; then
+    printf '%s\n' 'WINETONG_CURSOR_THEME=present'
+else
+    printf 'WINETONG_CURSOR_THEME=missing\nWINETONG_ICONS=%s\nWINETONG_CURSOR_FILE=%s\n' \
+        "$(ls /usr/share/icons 2>/dev/null | tr '\n' ',')" \
+        "$(find /usr/share/icons -name left_ptr 2>/dev/null | head -1)" >&2
+fi
+sed "s/^cursor-size=[0-9][0-9]*$/cursor-size=$weston_cursor_size/" \
+    /etc/winetong/weston.ini > "$XDG_RUNTIME_DIR/weston.ini"
+chmod 0644 "$XDG_RUNTIME_DIR/weston.ini"
+# The lock file must exist before either writer runs; owned like the state
+# file so the winetong-user session writer can take it too.
+: > "$ctl_state_lock"
+chown winetong:winetong "$ctl_state_lock"
+write_ctl_state 0 "$hostfs" "$hostfs_z"
+
+if [ -x /usr/local/libexec/winetong_ctl ]; then
+    /usr/bin/setpriv --reuid=winetong --regid=winetong --init-groups \
+        /usr/bin/env HOME=/home/winetong USER=winetong LOGNAME=winetong \
+        /usr/local/libexec/winetong_ctl &
+    ctl_pid=$!
+    printf '%s\n' "$ctl_pid" > /run/winetong/ctl.pid
+else
+    printf '%s\n' 'WINETONG_CTL_SERVICE_UNAVAILABLE' >&2
+fi
+
+/usr/lib/systemd/systemd-udevd --daemon
+udevadm trigger --action=add
+# Enumeration on a cold FEX boot can outlast the previous 15-second wait.
+udevadm settle --timeout=45
+
+if [ "${WINETONG_GPU_SMOKE:-0}" = 1 ]; then
+    /usr/bin/setpriv --reuid=winetong --regid=winetong --init-groups \
+        /usr/bin/env HOME=/home/winetong USER=winetong LOGNAME=winetong \
+        /usr/local/libexec/winetong-gpu-smoke/run
+fi
+
+export LIBSEAT_BACKEND=seatd
+seatd_socket=/run/seatd.sock
+SEATD_VTBOUND=0 /usr/sbin/seatd -g video &
+seatd_pid=$!
+for attempt in 1 2 3 4 5; do
+    [ -S "$seatd_socket" ] && break
+    kill -0 "$seatd_pid" 2>/dev/null || break
+    sleep 1
+done
+
+# The worker passes the session's vCPU count as ncpus= and its RAM as mem=;
+# report both after the host console is attached, so the markers survive the
+# boot-time log start.
+printf 'WINETONG_CPU_COUNT=%s\n' "$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)"
+printf 'WINETONG_MEMORY_MIB=%s\n' "$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo)"
+printf '%s\n' 'WINETONG_LINUX_READY'
+if [ -S "$seatd_socket" ]; then
+    wayland_socket=wayland-0
+    /usr/bin/setpriv --reuid=winetong --regid=winetong --init-groups \
+        /usr/bin/env HOME=/home/winetong USER=winetong LOGNAME=winetong XDG_SESSION_TYPE=wayland \
+        XCURSOR_SIZE="$weston_cursor_size" \
+        /usr/bin/weston --config="$XDG_RUNTIME_DIR/weston.ini" --socket="$wayland_socket" &
+    weston_pid=$!
+    # Weston is confirmed up once its Wayland socket exists in the runtime
+    # directory; a failed launch stays weston=0 but must not abort the boot.
+    weston_up=0
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        [ -S "$XDG_RUNTIME_DIR/$wayland_socket" ] && weston_up=1 && break
+        kill -0 "$weston_pid" 2>/dev/null || break
+        sleep 1
+    done
+    if [ "$weston_up" = 1 ]; then
+        write_ctl_state 1 "$hostfs" "$hostfs_z"
+        printf '%s\n' 'WINETONG_WESTON_READY'
+    else
+        printf '%s\n' 'WINETONG_WESTON_NOT_CONFIRMED' >&2
+    fi
+    wait "$weston_pid" 2>/dev/null || true
+else
+    printf '%s\n' 'WINETONG_SEATD_FAILED' >&2
+fi
+kill "$seatd_pid" 2>/dev/null || true
+wait "$seatd_pid" 2>/dev/null || true
+sync
+printf '%s\n' 'WINETONG_SESSION_ENDED'
+# The guest must actually terminate: the app's session cannot start a new UML
+# worker while this one keeps init alive. /sbin/poweroff is the product
+# helper (the same path the kernel's orderly_poweroff runs); systemctl is the
+# fallback on a media tree that predates it. The loop remains only for a
+# diagnostic boot where neither path exists.
+if [ -x /sbin/poweroff ]; then
+    /sbin/poweroff || true
+fi
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --force --force poweroff >/dev/null 2>&1 || true
+fi
+while :; do sleep 60; done

@@ -1,0 +1,486 @@
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index cc82c42..c550a68 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -330,7 +330,7 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+       return false;
+
+    struct virgl_context_blob blob;
+-   if (!vkr_device_memory_export_blob(mem, blob_size, blob_flags, &blob))
++   if (!vkr_device_memory_export_blob(mem, res_id, blob_size, blob_flags, &blob))
+       return false;
+
+    /* If memory might get exported, store a dup'ed fd in vkr_resource for:
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 9518181..db241cf 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -147,8 +147,15 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+       }
+
+       ext_count = 0;
+-      for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++)
+-         exts[ext_count++] = args->pCreateInfo->ppEnabledExtensionNames[i];
++      for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++) {
++         const char *name = args->pCreateInfo->ppEnabledExtensionNames[i];
++         if (physical_dev->native_image_dma_buf &&
++             (!strcmp(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) ||
++              !strcmp(name, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) ||
++              (!physical_dev->KHR_external_memory_fd && !strcmp(name, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME))))
++            continue;
++         exts[ext_count++] = name;
++      }
+
+       if (physical_dev->native_memory_export)
+          exts[ext_count++] = virgl_native_memory->extension_name;
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 7585199..67edc85 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -315,7 +315,14 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    struct virgl_renderer_image_memory native = {0};
+    VkMemoryDedicatedAllocateInfo native_dedicated;
+    if (native_blob_size) {
+-      if (res_info || might_export || alloc_info->pNext != dedicated || dedicated->pNext ||
++      bool allowed_chain = true;
++      for (const VkBaseInStructure *next = alloc_info->pNext; next; next = next->pNext) {
++         if ((const void *)next != dedicated && (const void *)next != export_info)
++            allowed_chain = false;
++      }
++      if (res_info || !allowed_chain ||
++          (might_export && (!image->native_export ||
++            export_info->handleTypes != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) ||
+           alloc_info->allocationSize != native_blob_size ||
+           !(image->native_memory_type_bits & (1u << alloc_info->memoryTypeIndex))) {
+          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+@@ -326,7 +333,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+          args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+          return;
+       }
+-      if (native.size != native_blob_size || !(native.memory_type_bits & (1u << alloc_info->memoryTypeIndex))) {
++      if (native.size != native_blob_size || native.row_pitch != image->native_row_pitch ||
++          !(native.memory_type_bits & (1u << alloc_info->memoryTypeIndex))) {
+          virgl_native_memory->release_image(native.allocation);
+          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+          return;
+@@ -451,7 +459,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       }
+    }
+
+-   if (export_info) {
++   if (export_info && !native.allocation) {
+       if (export_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+          valid_fd_types |= 1 << VIRGL_RESOURCE_FD_OPAQUE;
+       if (export_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+@@ -472,7 +480,10 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+
+    mem->native_image = native.allocation;
+    mem->device = dev;
+-   mem->might_export = might_export;
++   /* Native images export to guest PRIME. Renderer re-import is not
++    * advertised and cannot use the native fd as a host dma-buf.
++    */
++   mem->might_export = might_export && !native.allocation;
+    mem->property_flags = property_flags;
+    mem->valid_fd_types = valid_fd_types;
+    mem->udmabuf_fd = udmabuf_fd;
+@@ -600,6 +611,7 @@ vkr_device_memory_release(struct vkr_device_memory *mem)
+
+ bool
+ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
++                              uint32_t resource_id,
+                               uint64_t blob_size,
+                               uint32_t blob_flags,
+                               struct virgl_context_blob *out_blob)
+@@ -635,7 +647,8 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+          return false;
+
+       const int fd = mem->native_image ?
+-         virgl_native_memory->export_image_fd(mem->native_image, blob_size) :
++         virgl_native_memory->export_image_fd(virgl_native_memory->image_export_data,
++                                              mem->native_image, resource_id, blob_size) :
+          virgl_native_memory->export_fd(mem->device->base.handle.device,
+                                          (uint64_t)(uintptr_t)mem->base.handle.device_memory, blob_size);
+       if (fd < 0) {
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+index f8aee49..f89e524 100644
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -46,6 +46,7 @@ vkr_device_memory_release(struct vkr_device_memory *mem);
+
+ bool
+ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
++                              uint32_t resource_id,
+                               uint64_t blob_size,
+                               uint32_t blob_flags,
+                               struct virgl_context_blob *out_blob);
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index 1f6f5e1..87fadd2 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -42,6 +42,7 @@ vkr_image_measure_native_blob(struct vkr_device *dev, struct vkr_image *image,
+
+    image->native_blob_size = allocation.size;
+    image->native_memory_type_bits = allocation.memory_type_bits;
++   image->native_row_pitch = allocation.row_pitch;
+    image->native_format = create->format;
+    image->native_extent = (VkExtent2D){create->extent.width, create->extent.height};
+    return true;
+@@ -62,6 +63,55 @@ vkr_image_memory_requirements(struct vkr_device *dev, const struct vkr_image *im
+    }
+ }
+
++/* Translate the guest's limited PRIME image contract to the NativeBuffer
++ * import chain. The actual pitch is measured by the platform allocator.
++ */
++static VkResult
++vkr_image_prepare_native_prime(const VkImageCreateInfo *original,
++                                VkImageCreateInfo *create,
++                                bool *exportable, const VkSubresourceLayout **plane)
++{
++   bool linear = false;
++   *exportable = false;
++   *plane = NULL;
++   for (const VkBaseInStructure *next = original->pNext; next; next = next->pNext) {
++      switch (next->sType) {
++      case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: {
++         const VkExternalMemoryImageCreateInfo *external = (const void *)next;
++         if (external->handleTypes != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
++            return VK_ERROR_FORMAT_NOT_SUPPORTED;
++         *exportable = true;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT: {
++         const VkImageDrmFormatModifierListCreateInfoEXT *list = (const void *)next;
++         for (uint32_t i = 0; i < list->drmFormatModifierCount; ++i)
++            linear |= list->pDrmFormatModifiers[i] == 0;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT: {
++         const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit = (const void *)next;
++         if (explicit->drmFormatModifier != 0 || explicit->drmFormatModifierPlaneCount != 1 ||
++             explicit->pPlaneLayouts[0].offset != 0)
++            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++         *plane = explicit->pPlaneLayouts;
++         linear = true;
++         break;
++      }
++      default:
++         return VK_ERROR_FORMAT_NOT_SUPPORTED;
++      }
++   }
++   if (original->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && !linear)
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++   if (linear && original->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++   *create = *original;
++   create->tiling = linear ? VK_IMAGE_TILING_LINEAR : original->tiling;
++   create->pNext = NULL;
++   return VK_SUCCESS;
++}
++
+ static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateImage *args)
+@@ -87,8 +137,25 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+
+    struct vkr_context *ctx = dispatch->data;
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+-   if (!vkr_image_supports_native_blob(dev, args->pCreateInfo)) {
+-      vkr_image_create_and_add(ctx, args);
++   const VkImageCreateInfo *original = args->pCreateInfo;
++   const VkExternalMemoryImageCreateInfo *requested = vkr_find_struct(original->pNext,
++      VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
++   const bool modifier = original->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++   const bool prime = dev->physical_device->native_image_dma_buf &&
++      (modifier || (requested && (requested->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)));
++   VkImageCreateInfo create = *original;
++   bool exportable = false;
++   const VkSubresourceLayout *plane = NULL;
++   if (prime) {
++      args->ret = vkr_image_prepare_native_prime(original, &create, &exportable, &plane);
++      if (args->ret != VK_SUCCESS)
++         return;
++   }
++   if (!vkr_image_supports_native_blob(dev, &create)) {
++      if (prime)
++         args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      else
++         vkr_image_create_and_add(ctx, args);
+       return;
+    }
+
+@@ -96,17 +163,23 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+       .handleTypes = virgl_native_memory->handle_type,
+    };
+-   const VkImageCreateInfo *original = args->pCreateInfo;
+-   VkImageCreateInfo create = *original;
+    create.pNext = &external;
+    args->pCreateInfo = &create;
+    struct vkr_image *image = vkr_image_create_and_add(ctx, args);
+    args->pCreateInfo = original;
+-   if (image && !vkr_image_measure_native_blob(dev, image, original)) {
++   if (!image)
++      return;
++   if (!vkr_image_measure_native_blob(dev, image, &create))
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++   else if (plane && plane->rowPitch != image->native_row_pitch)
++      args->ret = VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++   if (args->ret != VK_SUCCESS) {
+       dev->proc_table.DestroyImage(dev->base.handle.device, image->base.handle.image, NULL);
+       vkr_device_remove_object(ctx, dev, &image->base);
+-      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      return;
+    }
++   image->native_export = exportable;
++   image->native_modifier = modifier && prime;
+ }
+
+ static void
+@@ -209,9 +282,20 @@ vkr_dispatch_vkGetImageSubresourceLayout(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
++   const struct vkr_image *image = vkr_image_from_handle(args->image);
++   const VkImageAspectFlags native_aspect = image->native_modifier
++      ? VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT
++      : VK_IMAGE_ASPECT_COLOR_BIT;
++   if (image->native_blob_size && args->pSubresource->aspectMask == native_aspect &&
++       !args->pSubresource->mipLevel && !args->pSubresource->arrayLayer) {
++      *args->pLayout = (VkSubresourceLayout) {
++         .size = (VkDeviceSize)image->native_row_pitch * image->native_extent.height,
++         .rowPitch = image->native_row_pitch,
++      };
++      return;
++   }
+    vn_replace_vkGetImageSubresourceLayout_args_handle(args);
+-   vk->GetImageSubresourceLayout(args->device, args->image, args->pSubresource,
+-                                 args->pLayout);
++   vk->GetImageSubresourceLayout(args->device, args->image, args->pSubresource, args->pLayout);
+ }
+
+ static void
+@@ -247,6 +327,12 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
++   const struct vkr_image *image = vkr_image_from_handle(args->image);
++   if (image->native_modifier) {
++      args->pProperties->drmFormatModifier = 0;
++      args->ret = VK_SUCCESS;
++      return;
++   }
+    vn_replace_vkGetImageDrmFormatModifierPropertiesEXT_args_handle(args);
+    args->ret = vk->GetImageDrmFormatModifierPropertiesEXT(args->device, args->image,
+                                                           args->pProperties);
+diff --git a/src/venus/vkr_image.h b/src/venus/vkr_image.h
+index 7d1d5a7..3c0a991 100644
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -12,6 +12,9 @@ struct vkr_image {
+    struct vkr_object base;
+    VkDeviceSize native_blob_size;
+    uint32_t native_memory_type_bits;
++   uint32_t native_row_pitch;
++   bool native_export;
++   bool native_modifier;
+    VkFormat native_format;
+    VkExtent2D native_extent;
+ };
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 6466a80..78e5824 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -292,6 +292,86 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
+    }
+ }
+
++static const VkExtensionProperties native_image_extensions[] = {
++   { VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_FD_SPEC_VERSION },
++   { VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_SPEC_VERSION },
++   { VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_SPEC_VERSION },
++};
++
++static bool
++vkr_native_image_format(VkFormat format)
++{
++   return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_R8G8B8A8_UNORM;
++}
++
++static const VkFormatFeatureFlags native_image_features =
++   VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
++   VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
++
++/* The guest PRIME fd represents one linear plane. Host allocation and
++ * external ownership use the platform native handle type.
++ */
++static VkResult
++vkr_native_image_format_properties(struct vkr_physical_device *physical,
++                                    const VkPhysicalDeviceImageFormatInfo2 *info,
++                                    VkImageFormatProperties2 *props)
++{
++   const VkImageUsageFlags allowed = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++   const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *modifier = NULL;
++   const VkPhysicalDeviceExternalImageFormatInfo *external = NULL;
++   for (const VkBaseInStructure *next = info->pNext; next; next = next->pNext) {
++      switch (next->sType) {
++      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT:
++         modifier = (const void *)next;
++         break;
++      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO:
++         external = (const void *)next;
++         break;
++      default:
++         return VK_ERROR_FORMAT_NOT_SUPPORTED;
++      }
++   }
++
++   if (!vkr_native_image_format(info->format) || info->type != VK_IMAGE_TYPE_2D ||
++       !(info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || (info->usage & ~allowed) ||
++       info->flags ||
++       (info->tiling != VK_IMAGE_TILING_LINEAR && info->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) ||
++       (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) != (modifier != NULL) ||
++       (modifier && (modifier->drmFormatModifier != 0 || modifier->sharingMode != VK_SHARING_MODE_EXCLUSIVE)) ||
++       (external && external->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT))
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++
++   /* This query establishes Vulkan image limits. NativeBuffer allocation
++    * and dedicated import are separately validated when creating the image.
++    * The native driver's external export query describes a different path.
++    */
++   VkPhysicalDeviceImageFormatInfo2 query = *info;
++   query.tiling = VK_IMAGE_TILING_LINEAR;
++   query.pNext = NULL;
++   VkImageFormatProperties2 result = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
++   };
++   const VkResult status = physical->proc_table.GetPhysicalDeviceImageFormatProperties2(
++      physical->base.handle.physical_device, &query, &result);
++   if (status != VK_SUCCESS)
++      return status;
++   props->imageFormatProperties = result.imageFormatProperties;
++   props->imageFormatProperties.maxMipLevels = 1;
++   props->imageFormatProperties.maxArrayLayers = 1;
++   props->imageFormatProperties.sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
++   VkExternalImageFormatProperties *out =
++      vkr_find_struct(props->pNext, VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
++   if (out) {
++      out->externalMemoryProperties = (VkExternalMemoryProperties) {
++         .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT |
++            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT,
++         .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++      };
++   }
++   return VK_SUCCESS;
++}
++
+ static void
+ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+ {
+@@ -390,6 +470,24 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+       }
+    }
+
++   if (physical_dev->native_memory_export && virgl_native_memory->allocate_image &&
++       !physical_dev->EXT_external_memory_dma_buf) {
++      VkExtensionProperties *native = realloc(exts, sizeof(*exts) *
++         (advertised_count + ARRAY_SIZE(native_image_extensions)));
++      if (native) {
++         exts = native;
++         for (uint32_t i = 0; i < ARRAY_SIZE(native_image_extensions); ++i) {
++            const VkExtensionProperties *add = &native_image_extensions[i];
++            bool present = false;
++            for (uint32_t j = 0; j < advertised_count; ++j)
++               present |= !strcmp(exts[j].extensionName, add->extensionName);
++            if (!present)
++               exts[advertised_count++] = *add;
++         }
++         physical_dev->native_image_dma_buf = true;
++      }
++   }
++
+    physical_dev->extensions = realloc(exts, sizeof(*exts) * advertised_count);
+    physical_dev->extension_count = advertised_count;
+ }
+@@ -790,6 +888,25 @@ vkr_dispatch_vkGetPhysicalDeviceFormatProperties2(
+    vn_replace_vkGetPhysicalDeviceFormatProperties2_args_handle(args);
+    vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
+                                           args->pFormatProperties);
++   if (physical_dev->native_image_dma_buf) {
++      const VkFormatFeatureFlags flags = vkr_native_image_format(args->format) ?
++         args->pFormatProperties->formatProperties.linearTilingFeatures & native_image_features : 0;
++      const uint32_t count = (flags & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) ? 1 : 0;
++      VkDrmFormatModifierPropertiesListEXT *list = vkr_find_struct(args->pFormatProperties->pNext,
++         VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT);
++      VkDrmFormatModifierPropertiesList2EXT *list2 = vkr_find_struct(args->pFormatProperties->pNext,
++         VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT);
++      if (list && (!list->pDrmFormatModifierProperties || list->drmFormatModifierCount)) {
++         if (count && list->pDrmFormatModifierProperties)
++            list->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierPropertiesEXT){0, 1, flags};
++         list->drmFormatModifierCount = count;
++      }
++      if (list2 && (!list2->pDrmFormatModifierProperties || list2->drmFormatModifierCount)) {
++         if (count && list2->pDrmFormatModifierProperties)
++            list2->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierProperties2EXT){0, 1, flags};
++         list2->drmFormatModifierCount = count;
++      }
++   }
+ }
+
+ static void
+@@ -801,6 +918,16 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+
++   const VkPhysicalDeviceImageFormatInfo2 *info = args->pImageFormatInfo;
++   const VkPhysicalDeviceExternalImageFormatInfo *external = vkr_find_struct(info->pNext,
++      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
++   if (physical_dev->native_image_dma_buf &&
++       (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
++        (external && external->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT))) {
++      args->ret = vkr_native_image_format_properties(physical_dev, info, args->pImageFormatProperties);
++      return;
++   }
++
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
+       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index 853cdfd..0138042 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -37,6 +37,7 @@ struct vkr_physical_device {
+    bool is_dma_buf_fd_export_supported;
+    bool is_opaque_fd_export_supported;
+    bool native_memory_export;
++   bool native_image_dma_buf;
+    void *gbm_device;
+    int udmabuf_dev_fd;
+
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+index 515bce8..562e749 100644
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -184,6 +184,7 @@ struct virgl_renderer_image_memory {
+    const void *import_info;
+    uint64_t size;
+    uint32_t memory_type_bits;
++   uint32_t row_pitch;
+ };
+
+ /* Configured for the lifetime of a same-process renderer. Exported FDs belong
+@@ -195,10 +196,11 @@ struct virgl_renderer_native_memory {
+    int (*export_fd)(void *device, uint64_t memory, uint64_t size);
+    bool (*allocate_image)(void *device, uint32_t format, uint32_t width, uint32_t height,
+                           struct virgl_renderer_image_memory *result);
+-   int (*export_image_fd)(void *allocation, uint64_t size);
++   int (*export_image_fd)(void *data, void *allocation, uint32_t resource_id, uint64_t size);
+    void (*release_image)(void *allocation);
+    /* Optional diagnostic for normally freed images after guest use. */
+    void (*check_image)(void *allocation);
++   void *image_export_data;
+ };
+
+ VIRGL_EXPORT void

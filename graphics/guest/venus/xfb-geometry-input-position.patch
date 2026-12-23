@@ -1,0 +1,117 @@
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -2254,6 +2254,7 @@
+ struct vn_xfb_pipeline_link {
+    struct vn_xfb_pipeline_link *next;
+    VkShaderModule module;
++   VkShaderModule position_module;
+    VkShaderModuleCreateInfo code;
+    struct vn_xfb_stream_layout *xfb;
+    struct vn_xfb_vertex_pipeline *vertex;
+@@ -2296,6 +2297,7 @@
+    const struct vk_properties *props = &dev->physical_device->base.vk.properties;
+    VkShaderModuleCreateInfo linked = { 0 };
+    VkShaderModuleCreateInfo lowered = { 0 };
++   VkShaderModuleCreateInfo position_vertex = { 0 };
+    struct vn_xfb_stream_layout layout;
+    struct vn_xfb_indirect_pipeline *indirect = NULL;
+    uint32_t location;
+@@ -2311,6 +2313,26 @@
+       if (result == VK_SUCCESS)
+          vn_log(dev->instance, "xfb position linked from stage=0x%x location=%u", producer->stage, location);
+    }
++   if (result == VK_NOT_READY && vertex && !tes && !multistream && dev->xfb &&
++       info->pRasterizationState && info->pRasterizationState->rasterizerDiscardEnable) {
++      const VkShaderModuleCreateInfo *inline_vertex = vk_find_struct_const(vertex->pNext, SHADER_MODULE_CREATE_INFO);
++      bool discard = !inline_vertex || (vertex->pNext == inline_vertex && !inline_vertex->pNext);
++      if (info->pDynamicState) {
++         for (uint32_t i = 0; i < info->pDynamicState->dynamicStateCount; ++i)
++            discard &= info->pDynamicState->pDynamicStates[i] != VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE;
++      }
++      if (discard) {
++         const VkShaderModuleCreateInfo source = vn_pipeline_stage_code(vertex);
++         const struct vn_xfb_geometry_limits limits = {
++            .vertex_output = props->maxVertexOutputComponents,
++            .geometry_input = props->maxGeometryInputComponents,
++         };
++         result = vn_xfb_bridge_geometry_input(&source, vertex->pName, &geometry_code, geometry->pName,
++                                               &limits, &position_vertex, &linked, &location);
++         if (result == VK_SUCCESS)
++            vn_log(dev->instance, "xfb geometry input Position via varying location=%u", location);
++      }
++   }
+    if (multistream) {
+       const VkPipelineRasterizationStateCreateInfo *raster = info->pRasterizationState;
+       const VkPipelineInputAssemblyStateCreateInfo *assembly = info->pInputAssemblyState;
+@@ -2393,6 +2415,7 @@
+    if (!link) {
+       vn_xfb_indirect_pipeline_destroy(dev, indirect);
+       free((void *)linked.pCode);
++      free((void *)position_vertex.pCode);
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    link->code = linked;
+@@ -2414,16 +2437,23 @@
+    } else {
+       result = vn_CreateShaderModule(vn_device_to_handle(dev), &link->code, alloc, &link->module);
+       if (result != VK_SUCCESS) {
+-         vn_xfb_indirect_pipeline_destroy(dev, link->indirect);
+-         free((void *)link->code.pCode);
+-         vk_free(alloc, link->xfb);
+-         vk_free(alloc, link);
+-         return result;
++         free((void *)position_vertex.pCode);
++         goto fail;
+       }
+       stage->module = link->module;
+       if (inline_code)
+          stage->pNext = NULL;
+    }
++   if (position_vertex.pCode) {
++      result = vn_create_shader_module(dev, &position_vertex, alloc, &link->position_module);
++      free((void *)position_vertex.pCode);
++      if (result != VK_SUCCESS)
++         goto fail;
++      VkPipelineShaderStageCreateInfo *producer_stage = &link->stages[vertex - info->pStages];
++      producer_stage->module = link->position_module;
++      if (vk_find_struct_const(vertex->pNext, SHADER_MODULE_CREATE_INFO))
++         producer_stage->pNext = NULL;
++   }
+    if (dynamic_stride) {
+       VkShaderModuleCreateInfo source[3];
+       if (info->stageCount > ARRAY_SIZE(source)) {
+@@ -2437,16 +2467,20 @@
+       }
+       if (result != VK_SUCCESS) {
+          vn_log(dev->instance, "xfb static vertex template result=%d", result);
+-         vn_xfb_indirect_pipeline_destroy(dev, link->indirect);
+-         vn_DestroyShaderModule(vn_device_to_handle(dev), link->module, alloc);
+-         free((void *)link->code.pCode);
+-         vk_free(alloc, link->xfb);
+-         vk_free(alloc, link);
+-         return result;
++         goto fail;
+       }
+    }
+    *out = link;
+    return VK_SUCCESS;
++
++fail:
++   vn_xfb_indirect_pipeline_destroy(dev, link->indirect);
++   vn_DestroyShaderModule(vn_device_to_handle(dev), link->position_module, alloc);
++   vn_DestroyShaderModule(vn_device_to_handle(dev), link->module, alloc);
++   free((void *)link->code.pCode);
++   vk_free(alloc, link->xfb);
++   vk_free(alloc, link);
++   return result;
+ }
+
+ static VkResult
+@@ -2512,6 +2546,7 @@
+       }
+       vn_xfb_indirect_pipeline_destroy(dev, link->indirect);
+       vn_xfb_vertex_pipeline_destroy(dev, link->vertex);
++      vn_DestroyShaderModule(device, link->position_module, alloc);
+       vn_DestroyShaderModule(device, link->module, alloc);
+       free((void *)link->code.pCode);
+       vk_free(alloc, link->xfb);

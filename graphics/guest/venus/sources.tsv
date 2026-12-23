@@ -1,0 +1,7 @@
+# Ubuntu resolute Mesa 26.0.8-1ubuntu0.3, source package published by Ubuntu.
+# name<TAB>sha256<TAB>URL (defaults to the Ubuntu Mesa pool)
+mesa_26.0.8-1ubuntu0.3.dsc	e0fa1d89e75c005026cb8d684d444c91a6a2fb4625e11c0d2a32b5114c5718f4
+mesa_26.0.8.orig.tar.xz	caf1c0061a68e88dfa74967a7e780c0e85d65b6c4e334cd69095a5dc54ad78bc
+mesa_26.0.8-1ubuntu0.3.debian.tar.xz	fd7e379e86b8e4bc58b9910006ce4fce102722a9fb711f292c1d20b0301a77ff
+# leegao/bcn_layer 50993a2d51772567de9c36de4d523652773f0899, MIT.
+bcn-layer-50993a2.tar.gz	10ae457b809c273f713d4b8aea69bd653fc58bffc35a7647aa9ef6904f6dcca8	https://codeload.github.com/leegao/bcn_layer/tar.gz/50993a2d51772567de9c36de4d523652773f0899

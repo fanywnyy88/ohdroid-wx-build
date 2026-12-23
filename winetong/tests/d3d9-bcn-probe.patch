@@ -1,0 +1,39 @@
+--- a/src/bcn_layer.cpp
++++ b/src/bcn_layer.cpp
+@@ -881,6 +881,18 @@
++    const VkPhysicalDeviceFeatures &nativeFeatures = featuresMap[GetKey(physicalDevice)];
++    const char *singleViewport = std::getenv("WINETONG_D3D9_SINGLE_VIEWPORT");
++    auto prepareD3D9Device = [&](VkPhysicalDeviceFeatures &requested) {
++        if (singleViewport && std::strcmp(singleViewport, "1") == 0) {
++            Logger::log("info", "WINETONG_BCN_FEATURES native_multi_viewport=%u native_bc=%u shader_int16=%u",
++                nativeFeatures.multiViewport, nativeFeatures.textureCompressionBC, nativeFeatures.shaderInt16);
++            // The D3D9 diagnostic only submits one viewport and one scissor.
++            requested.multiViewport &= nativeFeatures.multiViewport;
++        }
++    };
++
+     VkPhysicalDeviceFeatures enabledFeatures;
+     if (createInfo.pEnabledFeatures) {
+         enabledFeatures = *createInfo.pEnabledFeatures;
++        prepareD3D9Device(enabledFeatures);
+         enabledFeatures.textureCompressionBC &= featuresMap[GetKey(physicalDevice)].textureCompressionBC;
+         if (transcode_to_etc2)
+             enabledFeatures.textureCompressionETC2 = featuresMap[GetKey(physicalDevice)].textureCompressionETC2;
+@@ -890,6 +902,7 @@
+         enabledFeatures.shaderInt16 = VK_TRUE;
+         createInfo.pEnabledFeatures = &enabledFeatures;
+     } else if (appFeatures2) {
++        prepareD3D9Device(appFeatures2->features);
+         appFeatures2->features.textureCompressionBC &= featuresMap[GetKey(physicalDevice)].textureCompressionBC;
+         if (transcode_to_etc2)
+             appFeatures2->features.textureCompressionETC2 = featuresMap[GetKey(physicalDevice)].textureCompressionETC2;
+--- a/src/bcn.cpp
++++ b/src/bcn.cpp
+@@ -1224,6 +1224,7 @@
+             auto scopedTimestampQuery = cb2->currentStagingResources->MakeScopedTimestampQuery(
+                 cb2, "decompress_bcn", format, width * height * depth,
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++            Logger::log("info", "WINETONG_BCN_DISPATCH format=%d size=%ux%ux%u", format, width, height, depth);
+             table.CmdDispatch(cb2->handle, (width + 7) / 8, (height + 7) / 8, depth);
+         }
+     };

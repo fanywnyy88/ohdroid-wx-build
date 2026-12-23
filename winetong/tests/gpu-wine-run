@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -eu
+
+probes=/usr/local/libexec/winetong-gpu-smoke
+logs=$(mktemp -d)
+test_dir=
+cleanup() {
+    cd /
+    if [ -n "$test_dir" ]; then
+        rm -f -- "$test_dir/gpu-wgl.exe" "$test_dir/gpu-vulkan.exe"
+        rmdir -- "$test_dir"
+    fi
+    rm -r -- "$logs"
+}
+trap cleanup EXIT
+test_dir=$(mktemp -d "$WINEPREFIX/drive_c/.winetong-gpu.XXXXXX")
+cp -- "$probes/gpu-wgl.exe" "$probes/gpu-vulkan.exe" "$test_dir/"
+cd "$test_dir"
+
+run_probe() {
+    name=$1
+    shift
+    path=$(printf 'C:\\%s\\gpu-%s.exe' "${test_dir##*/}" "$name")
+    printf 'WINETONG_GPU_WIN_START %s\n' "$name"
+    status=0
+    timeout -k 5 85 env LD_DEBUG=libs LD_DEBUG_OUTPUT="$logs/ld-$name" \
+        "$@" wine "$path" >"$logs/$name" 2>&1 || status=$?
+    printf 'WINETONG_GPU_WIN_RESULT %s status=%d %s\n' "$name" "$status" \
+        "$(tail -c 1200 "$logs/$name" | tr '\n' ' ')"
+    loaded=$(awk '/calling init:/ && /(x86_64|i386)-unix\/(opengl32|winevulkan)\.so|libGL\.so|libGLX_mesa|libvulkan\.so|libvulkan_virtio/ {
+        print $NF
+    }' "$logs/ld-$name".* 2>/dev/null | sort -u | paste -sd ' ' -)
+    printf 'WINETONG_GPU_WIN_LOADER %s %s\n' "$name" "$loaded"
+}
+
+# Allow the host to switch from the launcher to the live desktop Surface.
+sleep 18
+run_probe wgl
+run_probe vulkan VK_DRIVER_FILES="$probes/virtio_icd.json" LD_LIBRARY_PATH="$probes"

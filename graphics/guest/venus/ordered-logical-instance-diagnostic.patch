@@ -1,0 +1,327 @@
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -34,6 +34,8 @@
+ #include "vn_physical_device.h"
+ #include "vn_render_pass.h"
+
++#include "vn_ordered_instance.inc"
++
+ /**
+  * Fields in the VkGraphicsPipelineCreateInfo pNext chain that we must track
+  * to determine which fields are valid and which must be erased.
+@@ -281,7 +283,7 @@
+    const bool save_code = dev->xfb || dev->logic_op_tile || dev->vertex_replay ||
+                           VN_DEBUG(BLEND_PIPELINE) || VN_DEBUG(COMPUTE_STATISTICS) ||
+                           vn_xfb_position_enabled(dev) || vn_geometry_clip_enabled(dev) ||
+-                          dev->viewport_zero;
++                          dev->viewport_zero || VN_DEBUG(ORDERED_BATCH);
+    const size_t code_size = save_code ? info->codeSize : 0;
+    if (code_size > SIZE_MAX - sizeof(struct vn_shader_module))
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -401,6 +403,8 @@
+       vn_pipeline_layout_unref(dev, vn_pipeline_layout_from_handle(pipeline_layout->viewport_layout));
+    if (pipeline_layout->fragment_statistics_layout)
+       vn_pipeline_layout_unref(dev, vn_pipeline_layout_from_handle(pipeline_layout->fragment_statistics_layout));
++   if (pipeline_layout->ordered_instance_layout)
++      vn_pipeline_layout_unref(dev, vn_pipeline_layout_from_handle(pipeline_layout->ordered_instance_layout));
+    if (pipeline_layout->push_descriptor_set_layout) {
+       vn_descriptor_set_layout_unref(
+          dev, pipeline_layout->push_descriptor_set_layout);
+@@ -457,6 +461,36 @@
+           storage < props->maxDescriptorSetStorageBuffers;
+ }
+
++static bool
++vn_pipeline_has_ordered_set_space(const struct vn_device *dev,
++                                  const VkPipelineLayoutCreateInfo *info)
++{
++   const struct vk_properties *props = &dev->physical_device->base.vk.properties;
++   if (info->flags || info->pNext || info->setLayoutCount >= props->maxBoundDescriptorSets ||
++       info->setLayoutCount >= MESA_VK_MAX_DESCRIPTOR_SETS)
++      return false;
++
++   uint64_t resources = 0, uniform = 0, dynamic = 0;
++   for (uint32_t i = 0; i < info->setLayoutCount; i++) {
++      const struct vn_descriptor_set_layout *set = vn_descriptor_set_layout_from_handle(info->pSetLayouts[i]);
++      if (!set)
++         return false;
++      for (uint32_t j = 0; j <= set->last_binding; j++) {
++         const struct vn_descriptor_set_layout_binding *binding = &set->bindings[j];
++         if (binding->type == VN_DESCRIPTOR_TYPE_MUTABLE_EXT)
++            return false;
++         resources += binding->count;
++         if (binding->type == VN_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
++            uniform += binding->count;
++         if (binding->type == VN_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
++            dynamic += binding->count;
++      }
++   }
++   return resources < props->maxPerStageResources &&
++          uniform + dynamic < props->maxPerStageDescriptorUniformBuffers &&
++          uniform < props->maxDescriptorSetUniformBuffers;
++}
++
+ static VkResult
+ vn_create_pipeline_layout(VkDevice device, const VkPipelineLayoutCreateInfo *pCreateInfo,
+                           VkPipelineLayout *pPipelineLayout, bool create_viewport_layout)
+@@ -561,6 +595,26 @@
+       vn_pipeline_layout_from_handle(layout->fragment_statistics_layout)->fragment_statistics_set = pCreateInfo->setLayoutCount;
+    }
+
++   if (create_viewport_layout && dev->ordered_instance_set_layout &&
++       vn_pipeline_has_ordered_set_space(dev, pCreateInfo)) {
++      VkDescriptorSetLayout sets[MESA_VK_MAX_DESCRIPTOR_SETS];
++      VkPipelineLayoutCreateInfo extended = *pCreateInfo;
++      extended.pSetLayouts = sets;
++      extended.setLayoutCount++;
++      for (uint32_t i = 0; i < pCreateInfo->setLayoutCount; i++)
++         sets[i] = pCreateInfo->pSetLayouts[i];
++      sets[pCreateInfo->setLayoutCount] = dev->ordered_instance_set_layout;
++      const VkResult result = vn_create_pipeline_layout(device, &extended,
++                                                        &layout->ordered_instance_layout, false);
++      if (result != VK_SUCCESS) {
++         vn_pipeline_layout_unref(dev, layout);
++         *pPipelineLayout = VK_NULL_HANDLE;
++         return result;
++      }
++      vn_pipeline_layout_from_handle(layout->ordered_instance_layout)->ordered_instance_set =
++         pCreateInfo->setLayoutCount;
++   }
++
+    *pPipelineLayout = layout_handle;
+    return VK_SUCCESS;
+ }
+@@ -3178,6 +3232,10 @@
+
+    vn_xfb_indirect_pipeline_destroy(dev, pipeline->xfb_indirect);
+    vn_xfb_vertex_pipeline_destroy(dev, pipeline->xfb_vertex);
++   if (pipeline->ordered_instance_pipeline)
++      vn_DestroyPipeline(device, pipeline->ordered_instance_pipeline, pAllocator);
++   if (pipeline->ordered_instance_layout)
++      vn_pipeline_layout_unref(dev, pipeline->ordered_instance_layout);
+    if (pipeline->fragment_statistics)
+       vn_DestroyPipeline(device, pipeline->fragment_statistics, pAllocator);
+    if (pipeline->fragment_statistics_layout)
+@@ -3706,6 +3764,87 @@
+    vn_destroy_shader_module(dev, shader, shader_alloc);
+ }
+
++static void
++vn_pipeline_create_ordered_instance(struct vn_device *dev, VkPipelineCache cache,
++                                     const VkGraphicsPipelineCreateInfo *info,
++                                     const VkAllocationCallbacks *alloc,
++                                     struct vn_pipeline *pipeline)
++{
++   if (!info->stageCount || !info->layout ||
++       (vn_pipeline_create_flags2(info->pNext, info->flags) &
++        ~(VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT | VK_PIPELINE_CREATE_DERIVATIVE_BIT |
++          VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT)))
++      return;
++
++   const VkBaseInStructure *ext = info->pNext;
++   if (ext && (ext->sType != VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO || ext->pNext))
++      return;
++
++   uint32_t vertex = 0;
++   while (vertex < info->stageCount && info->pStages[vertex].stage != VK_SHADER_STAGE_VERTEX_BIT)
++      vertex++;
++   if (vertex == info->stageCount)
++      return;
++
++   const struct vn_pipeline_layout *layout = vn_pipeline_layout_from_handle(info->layout);
++   struct vn_pipeline_layout *extended =
++      vn_pipeline_layout_from_handle(layout->ordered_instance_layout);
++   const VkPipelineShaderStageCreateInfo *stage = &info->pStages[vertex];
++   const struct vn_shader_module *module = vn_shader_module_from_handle(stage->module);
++   const VkShaderModuleCreateInfo *inline_code = stage->pNext;
++   if (inline_code && (inline_code->sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO ||
++                       inline_code->pNext || module))
++      return;
++   const VkShaderModuleCreateInfo source = {
++      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++      .pCode = module ? module->code : inline_code ? inline_code->pCode : NULL,
++      .codeSize = module ? module->code_size : inline_code ? inline_code->codeSize : 0,
++   };
++   VkShaderModuleCreateInfo instrumented;
++   VkResult result = vn_ordered_instance_variant(
++      &source, stage->pName, extended ? extended->ordered_instance_set : 0, &instrumented);
++   if (result == VK_NOT_READY) {
++      pipeline->ordered_batch_capable = true;
++      return;
++   }
++   if (result != VK_SUCCESS)
++      return;
++   if (!extended) {
++      free((void *)instrumented.pCode);
++      return;
++   }
++
++   const VkDevice device = vn_device_to_handle(dev);
++   const VkAllocationCallbacks *shader_alloc = &dev->base.vk.alloc;
++   VkShaderModule shader;
++   result = vn_create_shader_module(dev, &instrumented, shader_alloc, &shader);
++   free((void *)instrumented.pCode);
++   if (result != VK_SUCCESS)
++      return;
++
++   STACK_ARRAY(VkPipelineShaderStageCreateInfo, stages, info->stageCount);
++   typed_memcpy(stages, info->pStages, info->stageCount);
++   stages[vertex].pNext = NULL;
++   stages[vertex].module = shader;
++   VkGraphicsPipelineCreateInfo variant = *info;
++   variant.flags &= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
++   variant.basePipelineHandle = VK_NULL_HANDLE;
++   variant.basePipelineIndex = -1;
++   variant.layout = layout->ordered_instance_layout;
++   variant.pStages = stages;
++   VkPipeline companion = VK_NULL_HANDLE;
++   result = vn_create_graphics_pipelines(device, cache, 1, &variant, alloc, &companion, true, NULL);
++   if (result == VK_SUCCESS) {
++      pipeline->ordered_instance_pipeline = companion;
++      pipeline->ordered_instance_layout = vn_pipeline_layout_ref(dev, extended);
++      pipeline->ordered_batch_capable = true;
++   } else {
++      vn_DestroyPipeline(device, companion, alloc);
++   }
++   STACK_ARRAY_FINISH(stages);
++   vn_destroy_shader_module(dev, shader, shader_alloc);
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_CreateGraphicsPipelines(VkDevice device,
+                            VkPipelineCache pipelineCache,
+@@ -3728,13 +3867,17 @@
+                                                  infos, pAllocator, pPipelines, fix.viewport_plans);
+       else if (result != VK_SUCCESS)
+          memset(pPipelines, 0, sizeof(*pPipelines) * createInfoCount);
+-      if (dev->compute_statistics) {
++      if (dev->compute_statistics || dev->ordered_instance_set_layout) {
+          for (uint32_t i = 0; i < createInfoCount; ++i) {
+             if (!pPipelines[i])
+                continue;
+             struct vn_pipeline *pipeline = vn_pipeline_from_handle(pPipelines[i]);
+-            vn_pipeline_record_assembly(pipeline, &infos[i]);
+-            vn_pipeline_create_fragment_statistics(dev, pipelineCache, &infos[i], pAllocator, pipeline);
++            if (dev->compute_statistics) {
++               vn_pipeline_record_assembly(pipeline, &infos[i]);
++               vn_pipeline_create_fragment_statistics(dev, pipelineCache, &infos[i], pAllocator, pipeline);
++            }
++            if (dev->ordered_instance_set_layout)
++               vn_pipeline_create_ordered_instance(dev, pipelineCache, &infos[i], pAllocator, pipeline);
+          }
+       }
+    } else {
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -40,6 +40,8 @@
+    VkPipelineLayout viewport_layout;
+    VkPipelineLayout vertex_replay_layout;
+    VkPipelineLayout fragment_statistics_layout;
++   VkPipelineLayout ordered_instance_layout;
++   uint32_t ordered_instance_set;
+    uint32_t fragment_statistics_set;
+    uint32_t vertex_replay_set;
+    uint32_t viewport_set;
+@@ -96,6 +98,9 @@
+    uint32_t local_invocations;
+    struct vn_pipeline_assembly assembly;
+    VkPipeline fragment_statistics;
++   VkPipeline ordered_instance_pipeline;
++   struct vn_pipeline_layout *ordered_instance_layout;
++   bool ordered_batch_capable;
+    struct vn_pipeline_layout *fragment_statistics_layout;
+    bool fragment_statistics_empty;
+    bool blend_render;
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -23,6 +23,7 @@
+ #include "venus-protocol/vn_protocol_driver_device.h"
+
+ #include "vn_android.h"
++#include "vn_descriptor_set.h"
+ #include "vn_instance.h"
+ #include "vn_physical_device.h"
+ #include "vn_queue.h"
+@@ -716,6 +717,21 @@
+       result = vn_viewport_device_init(dev);
+    if (result == VK_SUCCESS)
+       result = vn_vertex_replay_device_init(dev);
++   if (result == VK_SUCCESS && VN_DEBUG(ORDERED_BATCH)) {
++      const VkDescriptorSetLayoutBinding binding = {
++         .binding = 0,
++         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++         .descriptorCount = 1,
++         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
++      };
++      const VkDescriptorSetLayoutCreateInfo info = {
++         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++         .bindingCount = 1,
++         .pBindings = &binding,
++      };
++      result = vn_CreateDescriptorSetLayout(vn_device_to_handle(dev), &info, alloc,
++                                             &dev->ordered_instance_set_layout);
++   }
+    if (result == VK_SUCCESS && VN_DEBUG(NULL_INDEX) &&
+        vn_physical_device_is_maleoon_920(physical_dev) &&
+        dev->base.vk.enabled_features.maintenance5 &&
+@@ -758,6 +774,7 @@
+    for (uint32_t i = 0; i < dev->queue_count; i++)
+       vn_ordered_submit_fini(&dev->queues[i]);
+
++   vn_DestroyDescriptorSetLayout(device, dev->ordered_instance_set_layout, alloc);
+    vn_DestroyBuffer(device, dev->null_index_buffer, alloc);
+    vn_FreeMemory(device, dev->null_index_memory, alloc);
+    vn_vertex_replay_device_fini(dev);
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -58,6 +58,7 @@
+    bool blend_tile;
+    bool vertex_replay;
+    VkDescriptorSetLayout vertex_replay_set_layout;
++   VkDescriptorSetLayout ordered_instance_set_layout;
+    VkPipelineLayout vertex_restart_layout;
+    VkPipeline vertex_restart_pipeline;
+    VkPipelineLayout vertex_indirect_layout;
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -887,6 +887,12 @@
+    vn_bcn_cmd_reset(cmd);
+    if (release_resources && cmd->ordered_indirect) {
+       struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++      if (cmd->ordered_instance_pool) {
++         vn_DestroyDescriptorPool(vn_device_to_handle(dev), cmd->ordered_instance_pool,
++                                  &cmd->base.vk.pool->alloc);
++         cmd->ordered_instance_pool = VK_NULL_HANDLE;
++         cmd->ordered_instance_set = VK_NULL_HANDLE;
++      }
+       vn_feedback_buffer_destroy(dev, cmd->ordered_indirect, &cmd->base.vk.pool->alloc);
+       cmd->ordered_indirect = NULL;
+    }
+@@ -1361,6 +1367,8 @@
+       struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+       const struct vn_pipeline *state = vn_pipeline_from_handle(pipeline);
+       const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++      if (cmd->builder.ordered_batch_enabled)
++         cmd->builder.ordered_pipeline = state;
+       if (dev->compute_statistics) {
+          cmd->builder.assembly_pipeline = state;
+          cmd->builder.statistics_fragment_bound = false;
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -105,6 +105,7 @@
+    bool ordered_shadow_begun;
+    bool ordered_batch_enabled;
+    bool ordered_split;
++   const struct vn_pipeline *ordered_pipeline;
+    VkQueryPool ordered_query_pool;
+    uint32_t ordered_query;
+    VkQueryControlFlags ordered_query_flags;
+@@ -138,6 +139,8 @@
+    VkCommandBuffer ordered_suffix;
+    VkCommandBuffer ordered_batch;
+    struct vn_feedback_buffer *ordered_indirect;
++   VkDescriptorSet ordered_instance_set;
++   VkDescriptorPool ordered_instance_pool;
+    bool ordered_internal;
+ };
+ VK_DEFINE_HANDLE_CASTS(vn_command_buffer,

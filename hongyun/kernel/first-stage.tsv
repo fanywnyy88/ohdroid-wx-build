@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+slice	arm64
+source-tree	97a0c02a2ee7a63a04f364c4d3c120d3bada0647
+feature	system
+feature	network
+feature	smp
+fragment	@kernel/ohos-ubuntu-system.config
+fragment	@kernel/ohos-ubuntu-network.config
+fragment	@kernel/ohos-smp.config
+fragment	@kernel/ohos-smp-product.config
+fragment	@kernel/ohos-virtio-poc.config
+fragment	@kernel/ohos-gpu-2d.config
+fragment	@kernel/ohos-virtio-input.config
+fragment	first-stage.config
+fragment	guest-linux.config

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Unit]
+Description=Ulix Xfce desktop
+# The serial console carries the desktop markers and the X log to the host.
+BindsTo=dev-hvc0.device
+After=dev-hvc0.device local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/ulix-desktop
+StandardOutput=tty
+StandardError=inherit
+TTYPath=/dev/hvc0
+
+[Install]
+WantedBy=graphical.target

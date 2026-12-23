@@ -1,0 +1,136 @@
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1308,6 +1312,7 @@
+    vn_cs_encoder_reset(&cmd->cs);
+ }
+
++#include "vn_tess_execution_record.inc"
+ #include "vn_ordered_record.inc"
+
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -1655,7 +1660,7 @@
+       vn_CmdBindIndexBuffer2(commandBuffer, buffer, offset, VK_WHOLE_SIZE, indexType);
+       return;
+    }
+-   if (dev->vertex_replay || dev->compute_statistics)
++   if (dev->vertex_replay || dev->compute_statistics || VN_DEBUG(TESS_EXECUTION))
+       cmd->vertex_replay.index = (struct vn_vertex_replay_index) {
+          .buffer = buffer, .offset = offset, .type = indexType, .bound = true,
+       };
+@@ -1681,7 +1686,7 @@
+       if (VN_DEBUG(RESULT))
+          vn_log(dev->instance, "WINETONG_VENUS_NULL_INDEX type=%d", indexType);
+    }
+-   if (dev->vertex_replay || dev->compute_statistics)
++   if (dev->vertex_replay || dev->compute_statistics || VN_DEBUG(TESS_EXECUTION))
+       cmd->vertex_replay.index = (struct vn_vertex_replay_index) {
+          .buffer = buffer, .offset = offset, .size = size, .type = indexType, .bound = true, .sized = true,
+       };
+@@ -1695,7 +1700,7 @@
+                                 const VkDeviceSize *sizes, const VkDeviceSize *strides)
+ {
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+-   if (!dev->xfb)
++   if (!dev->xfb && !VN_DEBUG(TESS_EXECUTION))
+       return;
+    struct vn_xfb_vertex_state *state = &cmd->xfb.vertex;
+    for (uint32_t i = 0; i < count && first + i < VN_XFB_VERTEX_BINDINGS; ++i) {
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -18,6 +18,7 @@
+ #include "vn_cs.h"
+ #include "vn_xfb_capture.h"
+ #include "vn_vertex_replay_runtime.h"
++#include "vn_tess_execution.h"
+
+ struct vn_command_pool {
+    struct vn_command_pool_base base;
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -46,6 +46,7 @@
+    { "ordered_submit", VN_DEBUG_ORDERED_SUBMIT },
+    { "ordered_record", VN_DEBUG_ORDERED_RECORD },
+    { "ordered_batch", VN_DEBUG_ORDERED_BATCH },
++   { "tess_execution", VN_DEBUG_TESS_EXECUTION },
+    { "null_index", VN_DEBUG_NULL_INDEX },
+    { "load_none", VN_DEBUG_LOAD_NONE },
+    { "compute_statistics", VN_DEBUG_COMPUTE_STATISTICS },
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -114,6 +114,8 @@
+ struct vn_renderer_bo;
+ struct vn_renderer_sync;
+
++#include "vn_tess_execution_build.h"
++
+ enum vn_debug {
+    VN_DEBUG_INIT = 1ull << 0,
+    VN_DEBUG_RESULT = 1ull << 1,
+@@ -150,6 +152,7 @@
+    VN_DEBUG_ORDERED_SUBMIT = 1ull << 32,
+    VN_DEBUG_ORDERED_RECORD = 1ull << 33,
+    VN_DEBUG_ORDERED_BATCH = 1ull << 34,
++   VN_DEBUG_TESS_EXECUTION = 1ull << 35,
+ };
+
+ enum vn_perf {
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -3217,6 +3217,11 @@
+    return vn_result(dev->instance, result);
+ }
+
++struct vn_tess_execution;
++static void
++vn_tess_execution_destroy(struct vn_device *dev, struct vn_tess_execution *execution,
++                          const VkAllocationCallbacks *alloc);
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_DestroyPipeline(VkDevice device,
+                    VkPipeline _pipeline,
+@@ -3230,6 +3235,7 @@
+    if (!pipeline)
+       return;
+
++   vn_tess_execution_destroy(dev, pipeline->tess_execution, alloc);
+    vn_xfb_indirect_pipeline_destroy(dev, pipeline->xfb_indirect);
+    vn_xfb_vertex_pipeline_destroy(dev, pipeline->xfb_vertex);
+    if (pipeline->ordered_instance_pipeline)
+@@ -3845,6 +3851,9 @@
+    vn_destroy_shader_module(dev, shader, shader_alloc);
+ }
+
++#include "vn_tess_execution.h"
++#include "vn_tess_execution_pipeline.inc"
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_CreateGraphicsPipelines(VkDevice device,
+                            VkPipelineCache pipelineCache,
+@@ -3867,7 +3876,7 @@
+                                                  infos, pAllocator, pPipelines, fix.viewport_plans);
+       else if (result != VK_SUCCESS)
+          memset(pPipelines, 0, sizeof(*pPipelines) * createInfoCount);
+-      if (dev->compute_statistics || dev->ordered_instance_set_layout) {
++      if (dev->compute_statistics || dev->ordered_instance_set_layout || VN_DEBUG(TESS_EXECUTION)) {
+          for (uint32_t i = 0; i < createInfoCount; ++i) {
+             if (!pPipelines[i])
+                continue;
+@@ -3876,6 +3885,8 @@
+                vn_pipeline_record_assembly(pipeline, &infos[i]);
+                vn_pipeline_create_fragment_statistics(dev, pipelineCache, &infos[i], pAllocator, pipeline);
+             }
++            if (VN_DEBUG(TESS_EXECUTION))
++               vn_tess_execution_create(dev, pipelineCache, &pCreateInfos[i], pAllocator, pipeline);
+             if (dev->ordered_instance_set_layout)
+                vn_pipeline_create_ordered_instance(dev, pipelineCache, &infos[i], pAllocator, pipeline);
+          }
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -98,6 +98,7 @@
+    uint32_t local_invocations;
+    struct vn_pipeline_assembly assembly;
+    VkPipeline fragment_statistics;
++   struct vn_tess_execution *tess_execution;
+    VkPipeline ordered_instance_pipeline;
+    struct vn_pipeline_layout *ordered_instance_layout;
+    bool ordered_batch_capable;

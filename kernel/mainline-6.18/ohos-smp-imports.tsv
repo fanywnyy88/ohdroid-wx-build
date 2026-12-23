@@ -1,0 +1,6 @@
+# symbol	binding	relocated	provider	origin
+darwin_uml_static_guest_interrupt_sequence	GLOBAL	yes	runtime-session	runtime/session/session_state.cpp
+pause	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+uml_ohos_carrier_cpu	GLOBAL	yes	runtime-session	runtime/session/carrier_signals.c
+uml_ohos_enter_carrier	GLOBAL	yes	runtime-session	runtime/session/carrier_signals.c
+uml_ohos_leave_carrier	GLOBAL	yes	runtime-session	runtime/session/carrier_signals.c

@@ -1,0 +1,192 @@
+Subject: venus: measure cached upload memory with a diagnostic CPU copy
+
+Based on virglrenderer e0a1caf3b147bb26dfe524dbb85ded1177e7e49e with the
+OHOS Venus patch series. This fixture-only path uses a padded allocation
+to identify one upload buffer that the GPU reads between fence waits.
+
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -29,6 +29,7 @@
+    struct list_head objects;
+
+    void *mtl_device;
++   struct vkr_device_memory *upload_probe_memory;
+ };
+ VKR_DEFINE_OBJECT_CAST(device, VK_OBJECT_TYPE_DEVICE, VkDevice)
+
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -35,6 +35,10 @@
+    uint32_t memory_type_index;
+
+    bool exported;
++
++   void *upload_probe_shadow;
++   void *upload_probe_gpu;
++   size_t upload_probe_size;
+ };
+ VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)
+
+@@ -42,6 +46,9 @@
+ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx);
+
+ void
++vkr_upload_probe_publish(struct vkr_device *dev);
++
++void
+ vkr_device_memory_release(struct vkr_device_memory *mem);
+
+ bool
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -8,6 +8,10 @@
+ #include "virgl_native_memory.h"
+
+ #include <math.h>
++#include <sys/mman.h>
++#include <time.h>
++
++#include "util/anon_file.h"
+
+ #include "vn_protocol_renderer_transport.h"
+
+@@ -652,9 +656,93 @@
+       vkr_dispatch_vkGetMemoryResourcePropertiesMESA;
+ }
+
++/* Diagnostic-only allocation named by the upload fixture's padded size.
++ * The fixture writes exactly UploadProbeBytes, keeps the GPU access read-only,
++ * and waits for the submission fence before reusing the buffer.
++ */
++enum {
++   UploadProbeBytes = 1920 * 1080 * 4,
++   UploadProbeAllocation = 0x8d4000,
++   UploadProbeVectorAllocation = 0x8dc000,
++};
++
++static int
++vkr_upload_probe_map(struct vkr_device_memory *mem, int gpu_fd, size_t size)
++{
++   int shadow_fd = os_create_anonymous_file(size, "venus-upload-probe");
++   if (shadow_fd < 0)
++      return -1;
++
++   void *shadow = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, shadow_fd, 0);
++   if (shadow == MAP_FAILED) {
++      close(shadow_fd);
++      return -1;
++   }
++   void *gpu = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, gpu_fd, 0);
++   if (gpu == MAP_FAILED) {
++      munmap(shadow, size);
++      close(shadow_fd);
++      return -1;
++   }
++
++   mem->upload_probe_shadow = shadow;
++   mem->upload_probe_gpu = gpu;
++   mem->upload_probe_size = size;
++   mem->device->upload_probe_memory = mem;
++   return shadow_fd;
++}
++
++static void
++vkr_upload_probe_copy_vector(void *dest, const uint8_t *src)
++{
++   const uint8_t *end = src + UploadProbeBytes;
++   __asm__ volatile(
++      "1:\n\t"
++      "ldr q0, [%[src]]\n\t"
++      "ldr q1, [%[src], #16]\n\t"
++      "ldr q2, [%[src], #32]\n\t"
++      "ldr q3, [%[src], #48]\n\t"
++      "str q0, [%[dest]]\n\t"
++      "str q1, [%[dest], #16]\n\t"
++      "str q2, [%[dest], #32]\n\t"
++      "str q3, [%[dest], #48]\n\t"
++      "add %[src], %[src], #64\n\t"
++      "add %[dest], %[dest], #64\n\t"
++      "cmp %[src], %[end]\n\t"
++      "b.ne 1b"
++      : [src] "+&r"(src), [dest] "+&r"(dest)
++      : [end] "r"(end)
++      : "cc", "memory", "v0", "v1", "v2", "v3");
++}
++
++void
++vkr_upload_probe_publish(struct vkr_device *dev)
++{
++   const struct vkr_device_memory *mem = dev->upload_probe_memory;
++   if (!mem)
++      return;
++
++   struct timespec start, end;
++   clock_gettime(CLOCK_MONOTONIC, &start);
++   const bool vector = mem->upload_probe_size == UploadProbeVectorAllocation;
++   if (vector)
++      vkr_upload_probe_copy_vector(mem->upload_probe_gpu, mem->upload_probe_shadow);
++   else
++      memcpy(mem->upload_probe_gpu, mem->upload_probe_shadow, UploadProbeBytes);
++   __asm__ volatile("dmb sy" ::: "memory");
++   clock_gettime(CLOCK_MONOTONIC, &end);
++   const int64_t elapsed = (int64_t)(end.tv_sec - start.tv_sec) * 1000000000 + end.tv_nsec - start.tv_nsec;
++   vkr_log("upload_shadow_copy_ns=%" PRId64 " method=%s", elapsed, vector ? "vector" : "memcpy");
++}
++
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
++   if (mem->upload_probe_shadow) {
++      mem->device->upload_probe_memory = NULL;
++      munmap(mem->upload_probe_gpu, mem->upload_probe_size);
++      munmap(mem->upload_probe_shadow, mem->upload_probe_size);
++   }
+    if (mem->native_image)
+       virgl_native_memory->release_image(mem->native_image);
+    vkr_mtl_shm_free(mem->mtl_shm);
+@@ -718,6 +806,27 @@
+          vkr_log("native memory export failed");
+          return false;
+       }
++      if ((blob_size == UploadProbeAllocation || blob_size == UploadProbeVectorAllocation) &&
++          !mem->native_image &&
++          (blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE) &&
++          !(blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE) &&
++          (mem->property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
++          !mem->device->upload_probe_memory) {
++         const int shadow_fd = vkr_upload_probe_map(mem, fd, blob_size);
++         close(fd);
++         if (shadow_fd < 0) {
++            vkr_log("upload_shadow_map_failed");
++            return false;
++         }
++         mem->exported = true;
++         *out_blob = (struct virgl_context_blob){
++            .type = VIRGL_RESOURCE_FD_SHM,
++            .u.fd = shadow_fd,
++            .map_info = VIRGL_RENDERER_MAP_CACHE_CACHED,
++         };
++         vkr_log("upload_shadow_mapped resource=%u size=%" PRIu64, resource_id, blob_size);
++         return true;
++      }
+       if (mem->might_export)
+          vkr_log("probe: PRIME buffer exported resource=%u size=%llu flags=%u",
+                  resource_id, (unsigned long long)blob_size, blob_flags);
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -8,6 +8,7 @@
+ #include "vn_protocol_renderer_queue.h"
+
+ #include "vkr_context.h"
++#include "vkr_device_memory.h"
+ #include "vkr_physical_device.h"
+ #include "vkr_queue_gen.h"
+
+@@ -375,6 +376,7 @@
+    vn_replace_vkQueueSubmit_args_handle(args);
+
+    mtx_lock(&queue->vk_mutex);
++   vkr_upload_probe_publish(queue->device);
+    args->ret =
+       vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
+    mtx_unlock(&queue->vk_mutex);

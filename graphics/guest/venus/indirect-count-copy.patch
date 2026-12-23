@@ -1,0 +1,22 @@
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index 6eb450c..de42a10 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -24,4 +24,5 @@
+ #include "vn_device_memory.h"
+ #include "vn_feedback.h"
++#include "vn_indirect_count.h"
+ #include "vn_image.h"
+ #include "vn_load_none.h"
+@@ -3323,9 +3324,6 @@ vn_cmd_capture_assembly(VkCommandBuffer handle, const struct vn_xfb_indirect_dra
+       VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, draw->buffer, batch->buffer, length, copies);
+       if (count) {
+-         const VkBufferCopy copy = {
+-            .srcOffset = draw->count_offset,
+-            .dstOffset = first * sizeof(struct vn_compute_statistics_dispatch) + 3 * sizeof(uint32_t),
+-            .size = sizeof(uint32_t),
+-         };
++         const VkDeviceSize destination = first * sizeof(struct vn_compute_statistics_dispatch) + 3 * sizeof(uint32_t);
++         const VkBufferCopy copy = vn_indirect_count_copy(draw->count_offset, destination);
+          VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, draw->count_buffer, batch->buffer, 1, &copy);
+       }

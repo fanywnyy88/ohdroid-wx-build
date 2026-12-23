@@ -1,0 +1,249 @@
+Subject: vrend: implement conditional rendering with GLES occlusion queries
+
+Based on virglrenderer e0a1caf3b147bb26dfe524dbb85ded1177e7e49e after the GLES sysval patch.
+Honor wait, no-wait, whole-frame by-region and inverted predicates without a native conditional-render extension.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -114,6 +114,7 @@
+ };
+ 
+ struct vrend_query {
++   struct pipe_reference reference;
+    struct list_head waiting_queries;
+ 
+    GLuint id;
+@@ -124,6 +125,13 @@
+    int sub_ctx_id;
+    struct vrend_resource *res;
+    bool fake_samples_passed;
++   bool ended;
++};
++
++enum vrend_render_decision {
++   VREND_RENDER_PENDING,
++   VREND_RENDER_ALLOWED,
++   VREND_RENDER_DISCARDED,
+ };
+ 
+ struct global_error_state {
+@@ -795,6 +803,10 @@
+ 
+    uint32_t cond_render_q_id;
+    GLenum cond_render_gl_mode;
++   struct vrend_query *cond_render_query;
++   enum vrend_render_decision cond_render_decision;
++   bool cond_render_wait;
++   bool cond_render_inverted;
+ 
+    struct vrend_image_view image_views[PIPE_SHADER_TYPES][PIPE_MAX_SHADER_IMAGES];
+    uint32_t images_used_mask[PIPE_SHADER_TYPES];
+@@ -882,9 +894,11 @@
+ 
+ static int get_glsl_version(void);
+ static void vrend_pause_render_condition(struct vrend_context *ctx, bool pause);
++static bool vrend_render_condition_allows(struct vrend_sub_context *sub);
+ static void vrend_update_viewport_state(struct vrend_sub_context *sub_ctx);
+ static void vrend_update_scissor_state(struct vrend_sub_context *sub_ctx);
+ static void vrend_destroy_query_object(void *obj_ptr);
++static void vrend_query_reference(struct vrend_query **ptr, struct vrend_query *query);
+ static void vrend_finish_context_switch(struct vrend_context *ctx);
+ static void vrend_patch_blend_state(struct vrend_sub_context *sub_ctx);
+ static void vrend_update_frontface_state(struct vrend_sub_context *ctx);
+@@ -4826,6 +4840,9 @@
+    if (ctx->ctx_switch_pending)
+       vrend_finish_context_switch(ctx);
+ 
++   if (!vrend_render_condition_allows(sub_ctx))
++      return;
++
+    vrend_update_frontface_state(sub_ctx);
+    if (sub_ctx->stencil_state_dirty)
+       vrend_update_stencil_state(sub_ctx);
+@@ -4938,6 +4955,8 @@
+       return;
+    }
+ 
++   if (render_condition_enabled && !vrend_render_condition_allows(sub_ctx))
++      return;
+    if (render_condition_enabled == false)
+       vrend_pause_render_condition(ctx, true);
+ 
+@@ -5987,6 +6006,9 @@
+    if (ctx->ctx_switch_pending)
+       vrend_finish_context_switch(ctx);
+ 
++   if (!vrend_render_condition_allows(sub_ctx))
++      return 0;
++
+    vrend_update_frontface_state(sub_ctx);
+    if (ctx->sub->stencil_state_dirty)
+       vrend_update_stencil_state(sub_ctx);
+@@ -6245,7 +6267,10 @@
+    if (!has_feature(feat_compute_shader))
+       return;
+ 
+-    struct vrend_sub_context *sub_ctx = ctx->sub;
++   struct vrend_sub_context *sub_ctx = ctx->sub;
++
++   if (!vrend_render_condition_allows(sub_ctx))
++      return;
+ 
+    if (sub_ctx->cs_shader_dirty) {
+       struct vrend_linked_shader_program *prog;
+@@ -7984,6 +8009,7 @@
+    vrend_set_num_vbo_sub(sub, 0);
+    vrend_resource_reference((struct vrend_resource **)&sub->ib.buffer, NULL);
+ 
++   vrend_query_reference(&sub->cond_render_query, NULL);
+    vrend_object_fini_ctx_table(sub->object_hash);
+    vrend_clicbs->destroy_gl_context(sub->gl_context);
+ 
+@@ -11359,6 +11385,8 @@
+       return;
+    }
+ 
++   if (info->render_condition_enable && !vrend_render_condition_allows(ctx->sub))
++      return;
+    if (info->render_condition_enable == false)
+       vrend_pause_render_condition(ctx, true);
+ 
+@@ -11800,6 +11828,7 @@
+    if (!q)
+       return ENOMEM;
+ 
++   pipe_reference_init(&q->reference, 1);
+    int err = 0;
+ 
+    list_inithead(&q->waiting_queries);
+@@ -11897,10 +11926,18 @@
+    free(query);
+ }
+ 
++static void vrend_query_reference(struct vrend_query **ptr, struct vrend_query *query)
++{
++   struct vrend_query *old = *ptr;
++   if (pipe_reference(old ? &old->reference : NULL, query ? &query->reference : NULL))
++      vrend_destroy_query(old);
++   *ptr = query;
++}
++
+ static void vrend_destroy_query_object(void *obj_ptr)
+ {
+    struct vrend_query *query = obj_ptr;
+-   vrend_destroy_query(query);
++   vrend_query_reference(&query, NULL);
+ }
+ 
+ int vrend_begin_query(struct vrend_context *ctx, uint32_t handle)
+@@ -11908,7 +11945,7 @@
+    struct vrend_query *q;
+ 
+    q = vrend_object_lookup(ctx->sub->object_hash, handle, VIRGL_OBJECT_QUERY);
+-   if (!q)
++   if (!q || ctx->sub->cond_render_query == q)
+       return EINVAL;
+ 
+    if (q->index > 0 && !has_feature(feat_transform_feedback3))
+@@ -11919,6 +11956,7 @@
+    if (q->gltype == GL_TIMESTAMP)
+       return 0;
+ 
++   q->ended = false;
+    if (q->index > 0)
+       glBeginQueryIndexed(q->gltype, q->index, q->id);
+    else
+@@ -11952,6 +11990,7 @@
+       glEndQueryIndexed(q->gltype, q->index);
+    else
+       glEndQuery(q->gltype);
++   q->ended = true;
+    return 0;
+ }
+ 
+@@ -12076,6 +12115,33 @@
+   return 0;
+ }
+ 
++static bool vrend_emulates_conditional_render(void)
++{
++   return vrend_state.use_gles && has_feature(feat_occlusion_query_boolean) &&
++          !has_feature(feat_gl_conditional_render) && !has_feature(feat_nv_conditional_render);
++}
++
++static bool vrend_render_condition_allows(struct vrend_sub_context *sub)
++{
++   if (!sub->cond_render_query)
++      return true;
++   if (sub->cond_render_decision == VREND_RENDER_PENDING) {
++      GLuint result = 0;
++      const GLuint query = sub->cond_render_query->id;
++      if (!sub->cond_render_wait) {
++         GLuint available = GL_FALSE;
++         glGetQueryObjectuiv(query, GL_QUERY_RESULT_AVAILABLE, &available);
++         /* NO_WAIT may execute commands before the query completes. */
++         if (!available)
++            return true;
++      }
++      glGetQueryObjectuiv(query, GL_QUERY_RESULT, &result);
++      const bool passed = (result != 0) != sub->cond_render_inverted;
++      sub->cond_render_decision = passed ? VREND_RENDER_ALLOWED : VREND_RENDER_DISCARDED;
++   }
++   return sub->cond_render_decision == VREND_RENDER_ALLOWED;
++}
++
+ static void vrend_pause_render_condition(struct vrend_context *ctx, bool pause)
+ {
+    if (pause) {
+@@ -12114,6 +12180,7 @@
+       }
+       ctx->sub->cond_render_q_id = 0;
+       ctx->sub->cond_render_gl_mode = 0;
++      vrend_query_reference(&ctx->sub->cond_render_query, NULL);
+       return;
+    }
+ 
+@@ -12121,6 +12188,24 @@
+    if (!q)
+       return;
+ 
++   if (vrend_emulates_conditional_render()) {
++      if (!q->ended || (q->gltype != GL_ANY_SAMPLES_PASSED &&
++                       q->gltype != GL_ANY_SAMPLES_PASSED_CONSERVATIVE &&
++                       q->gltype != GL_SAMPLES_PASSED))
++         return;
++      if (mode != PIPE_RENDER_COND_WAIT && mode != PIPE_RENDER_COND_BY_REGION_WAIT &&
++          mode != PIPE_RENDER_COND_NO_WAIT && mode != PIPE_RENDER_COND_BY_REGION_NO_WAIT)
++         return;
++
++      /* A whole-frame predicate is valid for both by-region modes. */
++      vrend_query_reference(&ctx->sub->cond_render_query, q);
++      ctx->sub->cond_render_decision = VREND_RENDER_PENDING;
++      ctx->sub->cond_render_wait = mode == PIPE_RENDER_COND_WAIT ||
++                                   mode == PIPE_RENDER_COND_BY_REGION_WAIT;
++      ctx->sub->cond_render_inverted = condition;
++      return;
++   }
++
+    if (condition && !has_feature(feat_conditional_render_inverted))
+       return;
+    switch (mode) {
+@@ -12314,7 +12399,8 @@
+       set_format_bit(&caps->v1.vertexbuffer, VIRGL_FORMAT_R11G11B10_FLOAT);
+ 
+    if (has_feature(feat_nv_conditional_render) ||
+-       has_feature(feat_gl_conditional_render))
++       has_feature(feat_gl_conditional_render) ||
++       vrend_emulates_conditional_render())
+       caps->v1.bset.conditional_render = 1;
+ 
+    if (has_feature(feat_indep_blend))
+@@ -12389,7 +12475,7 @@
+       caps->v1.bset.shader_stencil_export = 1;
+    }
+ 
+-   if (has_feature(feat_conditional_render_inverted))
++   if (has_feature(feat_conditional_render_inverted) || vrend_emulates_conditional_render())
+       caps->v1.bset.conditional_render_inverted = 1;
+ 
+    if (gl_ver >= 45) {

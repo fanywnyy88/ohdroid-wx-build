@@ -1,0 +1,4 @@
+# Additional host imports for the Ubuntu system management console.
+recvfrom	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+sendto	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+unlink	GLOBAL	yes	ohos-libc	OHOS NDK libc.so

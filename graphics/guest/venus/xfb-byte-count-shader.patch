@@ -1,0 +1,28 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+index f5d9622..f3304e8 100644
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -155,6 +155,14 @@ indirect_draw_mask_shader = custom_target(
+              '@INPUT@', '-o', '@OUTPUT@'],
+ )
+
++xfb_byte_count_shader = custom_target(
++  'venus_xfb_byte_count_shader',
++  input : 'xfb-byte-count.comp',
++  output : 'vn_xfb_byte_count.spv.h',
++  command : [bcn_glslc, '--target-env=vulkan1.1', '-O', '-mfmt=c', '-c',
++             '@INPUT@', '-o', '@OUTPUT@'],
++)
++
+ libvn_files = files(
+   'vn_acceleration_structure.c',
+   'vn_bcn.c',
+@@ -200,7 +208,7 @@ libvn_files = files(
+   'vn_renderer_util.c',
+ ) + [bcn_shaders, blend_transfer, blend_transfer_f32, blend_transfer_unorm, xfb_scatter,
+      vertex_index_shader, vertex_restart_shader, vertex_indirect_shader, compute_statistics_shader,
+-     statistics_restart_shader, indirect_draw_mask_shader, clipping_statistics_shader]
++     statistics_restart_shader, indirect_draw_mask_shader, xfb_byte_count_shader, clipping_statistics_shader]
+
+ vn_incs = [
+   inc_include,

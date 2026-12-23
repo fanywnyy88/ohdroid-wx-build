@@ -1,0 +1,5 @@
+# Additional imports for ohos-disk.config. See ohos-shell-imports.tsv for the base.
+chdir	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+fallocate	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+getcwd	GLOBAL	yes	ohos-libc	OHOS NDK libc.so
+recv	GLOBAL	yes	ohos-libc	OHOS NDK libc.so

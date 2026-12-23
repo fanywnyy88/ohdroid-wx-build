@@ -1,0 +1,71 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -eu
+
+busybox=/bin/busybox
+if "$busybox" grep -Eq ' - cgroup2? ' /proc/self/mountinfo; then
+    printf 'Run this probe in the diagnostic initramfs before cgroup setup.\n' >&2
+    exit 2
+fi
+
+work=$("$busybox" mktemp -d /tmp/r28-cgroups.XXXXXX)
+child=
+cleanup() {
+    if [ -n "$child" ]; then
+        if [ -w "$work/v2/probe/cgroup.freeze" ]; then
+            printf '0\n' > "$work/v2/probe/cgroup.freeze"
+        fi
+        kill "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+    fi
+    for controller in cpuset v2 cpu blkio; do
+        "$busybox" rmdir "$work/$controller/probe" 2>/dev/null || true
+        "$busybox" umount "$work/$controller" 2>/dev/null || true
+        "$busybox" rmdir "$work/$controller" 2>/dev/null || true
+    done
+    "$busybox" rmdir "$work"
+}
+trap cleanup EXIT
+
+"$busybox" mkdir "$work/blkio" "$work/cpu" "$work/v2" "$work/cpuset"
+"$busybox" mount -t cgroup -o blkio cgroup "$work/blkio"
+"$busybox" mount -t cgroup -o cpu cgroup "$work/cpu"
+"$busybox" mount -t cgroup2 cgroup2 "$work/v2"
+"$busybox" grep -qw memory "$work/v2/cgroup.controllers"
+printf '+memory\n' > "$work/v2/cgroup.subtree_control"
+"$busybox" mkdir "$work/blkio/probe" "$work/cpu/probe" "$work/v2/probe"
+
+"$busybox" sleep 60 &
+child=$!
+for controller in blkio cpu v2; do
+    printf '%s\n' "$child" > "$work/$controller/probe/cgroup.procs"
+done
+"$busybox" grep -Eq '^[1-9][0-9]*:blkio:/probe$' "/proc/$child/cgroup"
+"$busybox" grep -Eq '^[1-9][0-9]*:cpu:/probe$' "/proc/$child/cgroup"
+"$busybox" grep -qx '0::/probe' "/proc/$child/cgroup"
+printf '512\n' > "$work/cpu/probe/cpu.shares"
+"$busybox" grep -qx 512 "$work/cpu/probe/cpu.shares"
+printf '67108864\n' > "$work/v2/probe/memory.max"
+"$busybox" grep -qx 67108864 "$work/v2/probe/memory.max"
+printf '1\n' > "$work/v2/probe/cgroup.freeze"
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if "$busybox" grep -qx 'frozen 1' "$work/v2/probe/cgroup.events"; then
+        break
+    fi
+    "$busybox" sleep 0.2
+done
+"$busybox" grep -qx 'frozen 1' "$work/v2/probe/cgroup.events"
+printf '0\n' > "$work/v2/probe/cgroup.freeze"
+printf 'UML_R28_CGROUP_V1_BLKIO_CPU_V2_MEMORY_FREEZER=pass\n'
+
+if ! "$busybox" mount -t cgroup -o cpuset cgroup "$work/cpuset"; then
+    printf 'UML_R28_CGROUP_V1_CPUSET=unavailable\n'
+    exit 1
+fi
+"$busybox" mkdir "$work/cpuset/probe"
+for setting in cpuset.cpus cpuset.mems; do
+    "$busybox" cat "$work/cpuset/$setting" > "$work/cpuset/probe/$setting"
+done
+printf '%s\n' "$child" > "$work/cpuset/probe/cgroup.procs"
+"$busybox" grep -Eq '^[1-9][0-9]*:cpuset:/probe$' "/proc/$child/cgroup"
+printf 'UML_R28_CGROUP_V1_CPUSET=pass\n'

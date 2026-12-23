@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+#ifndef STORAGE_FORMAT
+#define STORAGE_FORMAT rgba16f
+#endif
+layout(set = 0, binding = 0, STORAGE_FORMAT) uniform image2D logical_image;
+layout(set = 0, binding = 1, STORAGE_FORMAT) uniform image2DArray channels;
+
+layout(push_constant) uniform Area {
+    ivec2 offset;
+    uvec2 extent;
+    uint merge;
+} area;
+
+void main()
+{
+    uvec2 position = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(position, area.extent)))
+        return;
+    ivec2 pixel = area.offset + ivec2(position);
+    if (area.merge == 0) {
+        vec4 color = imageLoad(logical_image, pixel);
+        for (int i = 0; i < 4; ++i)
+            imageStore(channels, ivec3(pixel, i), vec4(color[i], 0, 0, 0));
+    } else {
+        vec4 color;
+        for (int i = 0; i < 4; ++i)
+            color[i] = imageLoad(channels, ivec3(pixel, i)).r;
+        imageStore(logical_image, pixel, color);
+    }
+}

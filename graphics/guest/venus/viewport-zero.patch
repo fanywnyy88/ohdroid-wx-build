@@ -1,0 +1,296 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+index f0ceef2..183ef37 100644
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -111,4 +111,5 @@ libvn_files = files(
+   'vn_tess_isoline.c',
+   'vn_geometry_clip.c',
++  'vn_viewport.c',
+   'vn_buffer.c',
+   'vn_command_buffer.c',
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index f411f1c..79ced2c 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1267,4 +1267,12 @@ vn_CmdBindPipeline(VkCommandBuffer commandBuffer,
+ }
+
++static bool
++vn_cmd_viewport_zero(VkCommandBuffer handle)
++{
++   const struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   return dev->viewport_zero;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdSetViewport(VkCommandBuffer commandBuffer,
+@@ -1273,4 +1281,9 @@ vn_CmdSetViewport(VkCommandBuffer commandBuffer,
+                   const VkViewport *pViewports)
+ {
++   if ((firstViewport || viewportCount > 1) && vn_cmd_viewport_zero(commandBuffer)) {
++      if (firstViewport)
++         return;
++      viewportCount = 1;
++   }
+    VN_CMD_ENQUEUE(vkCmdSetViewport, commandBuffer, firstViewport,
+                   viewportCount, pViewports);
+@@ -1283,4 +1296,9 @@ vn_CmdSetScissor(VkCommandBuffer commandBuffer,
+                  const VkRect2D *pScissors)
+ {
++   if ((firstScissor || scissorCount > 1) && vn_cmd_viewport_zero(commandBuffer)) {
++      if (firstScissor)
++         return;
++      scissorCount = 1;
++   }
+    VN_CMD_ENQUEUE(vkCmdSetScissor, commandBuffer, firstScissor, scissorCount,
+                   pScissors);
+@@ -3035,4 +3053,6 @@ vn_CmdSetScissorWithCount(VkCommandBuffer commandBuffer,
+                           const VkRect2D *pScissors)
+ {
++   if (scissorCount > 1 && vn_cmd_viewport_zero(commandBuffer))
++      scissorCount = 1;
+    VN_CMD_ENQUEUE(vkCmdSetScissorWithCount, commandBuffer, scissorCount,
+                   pScissors);
+@@ -3064,4 +3084,6 @@ vn_CmdSetViewportWithCount(VkCommandBuffer commandBuffer,
+                            const VkViewport *pViewports)
+ {
++   if (viewportCount > 1 && vn_cmd_viewport_zero(commandBuffer))
++      viewportCount = 1;
+    VN_CMD_ENQUEUE(vkCmdSetViewportWithCount, commandBuffer, viewportCount,
+                   pViewports);
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+index f43de0e..f3cacf4 100644
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -44,4 +44,5 @@ static const struct debug_control vn_debug_options[] = {
+    { "xfb_streams", VN_DEBUG_XFB_STREAMS },
+    { "int64_lower", VN_DEBUG_INT64_LOWER },
++   { "viewport_zero", VN_DEBUG_VIEWPORT_ZERO },
+    { NULL, 0 },
+    /* clang-format on */
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+index 70bd3fb..1d5c9ba 100644
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -136,4 +136,5 @@ enum vn_debug {
+    VN_DEBUG_XFB_STREAMS = 1ull << 18,
+    VN_DEBUG_INT64_LOWER = 1ull << 19,
++   VN_DEBUG_VIEWPORT_ZERO = 1ull << 20,
+ };
+
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+index 2d0b362..fa49a36 100644
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -475,11 +475,13 @@ vn_get_timestamp(struct vk_device *device, uint64_t *timestamp)
+
+ static void
+-vn_d3d9_trial_mask_host_features(const struct vn_physical_device *physical_dev,
++vn_trial_mask_host_features(const struct vn_physical_device *physical_dev,
+                                 VkPhysicalDeviceFeatures *features)
+ {
+-   features->textureCompressionBC &= physical_dev->renderer_texture_compression_bc;
+    features->multiViewport &= physical_dev->renderer_multi_viewport;
+-   if (VN_DEBUG(BLEND_PIPELINE))
+-      features->dualSrcBlend &= physical_dev->renderer_dual_src_blend;
++   if (VN_DEBUG(D3D9_TRIAL) && VN_DEBUG(BCN_DECODE)) {
++      features->textureCompressionBC &= physical_dev->renderer_texture_compression_bc;
++      if (VN_DEBUG(BLEND_PIPELINE))
++         features->dualSrcBlend &= physical_dev->renderer_dual_src_blend;
++   }
+ }
+
+@@ -506,6 +508,9 @@ vn_device_init(struct vn_device *dev,
+    dev->renderer = instance->renderer;
+    dev->primary_ring = instance->ring.ring;
++   dev->viewport_zero = vn_physical_device_viewport_zero_trial(physical_dev) &&
++                        dev->base.vk.enabled_features.multiViewport;
+
+-   if (VN_DEBUG(D3D9_TRIAL) && VN_DEBUG(BCN_DECODE)) {
++   const bool d3d9_trial = VN_DEBUG(D3D9_TRIAL) && VN_DEBUG(BCN_DECODE);
++   if (d3d9_trial || dev->viewport_zero) {
+       const VkPhysicalDeviceFeatures2 *features2 = vk_find_struct_const(
+          create_info->pNext, PHYSICAL_DEVICE_FEATURES_2);
+@@ -516,14 +521,16 @@ vn_device_init(struct vn_device *dev,
+             return VK_ERROR_FEATURE_NOT_PRESENT;
+          trial_features2 = *features2;
+-         vn_d3d9_trial_mask_host_features(physical_dev, &trial_features2.features);
++         vn_trial_mask_host_features(physical_dev, &trial_features2.features);
+          trial_create_info.pNext = &trial_features2;
+       } else if (create_info->pEnabledFeatures) {
+          trial_features = *create_info->pEnabledFeatures;
+-         vn_d3d9_trial_mask_host_features(physical_dev, &trial_features);
++         vn_trial_mask_host_features(physical_dev, &trial_features);
+          trial_create_info.pEnabledFeatures = &trial_features;
+       }
+-      vn_log(instance, "WINETONG_VENUS_D3D9_TRIAL rendererBC=%u rendererMultiViewport=%u",
+-             physical_dev->renderer_texture_compression_bc,
+-             physical_dev->renderer_multi_viewport);
++      if (d3d9_trial) {
++         vn_log(instance, "WINETONG_VENUS_D3D9_TRIAL rendererBC=%u rendererMultiViewport=%u",
++                physical_dev->renderer_texture_compression_bc,
++                physical_dev->renderer_multi_viewport);
++      }
+       create_info = &trial_create_info;
+    }
+diff --git a/src/virtio/vulkan/vn_device.h b/src/virtio/vulkan/vn_device.h
+index 1bb850e..e3f7e82 100644
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -50,4 +50,5 @@ struct vn_device {
+
+    bool has_sync2;
++   bool viewport_zero;
+
+    simple_mtx_t mutex;
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index e471240..709ba37 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1708,4 +1708,11 @@ vn_physical_device_init(struct vn_physical_device *physical_dev)
+    vn_physical_device_init_features(physical_dev);
+    vn_physical_device_init_properties(physical_dev);
++   /* Diagnostic capability for exercising the public viewport array API.
++    * Only shaders using the default viewport are accepted by this trial.
++    */
++   if (vn_physical_device_viewport_zero_trial(physical_dev)) {
++      physical_dev->base.vk.supported_features.multiViewport = true;
++      physical_dev->base.vk.properties.maxViewports = MESA_VK_MAX_VIEWPORTS;
++   }
+
+    /* global priority props caching relies on initialized features */
+diff --git a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/vn_physical_device.h
+index 6a456c8..808fd39 100644
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -168,3 +168,10 @@ vn_physical_device_is_maleoon_920(const struct vn_physical_device *dev)
+ }
+
++static inline bool
++vn_physical_device_viewport_zero_trial(const struct vn_physical_device *dev)
++{
++   return VN_DEBUG(VIEWPORT_ZERO) && !dev->renderer_multi_viewport &&
++          vn_physical_device_is_maleoon_920(dev);
++}
++
+ #endif /* VN_PHYSICAL_DEVICE_H */
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+index e24a9d5..77aa115 100644
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -16,4 +16,5 @@
+ #include "vn_int64.h"
+ #include "vn_tess_isoline.h"
++#include "vn_viewport.h"
+ #include "vn_xfb_position.h"
+ #include "vn_xfb_capture.h"
+@@ -72,4 +73,5 @@ struct vn_graphics_pipeline_info_self {
+          /** VkPipelineViewportStateCreateInfo::pScissors */
+          bool viewport_state_scissors : 1;
++         bool viewport_state_fold : 1;
+
+          /** VkPipelineMultisampleStateCreateInfo::pSampleMask */
+@@ -274,5 +276,6 @@ vn_create_shader_module(struct vn_device *dev,
+ {
+    const bool save_code = dev->xfb || VN_DEBUG(BLEND_PIPELINE) ||
+-                          vn_xfb_position_enabled(dev) || vn_geometry_clip_enabled(dev);
++                          vn_xfb_position_enabled(dev) || vn_geometry_clip_enabled(dev) ||
++                          dev->viewport_zero;
+    const size_t code_size = save_code ? info->codeSize : 0;
+    if (code_size > SIZE_MAX - sizeof(struct vn_shader_module))
+@@ -1572,5 +1575,6 @@ vn_fix_graphics_pipeline_create_info_self(
+
+    /* VkPipelineViewportStateCreateInfo */
+-   if (ignore->viewport_state_viewports || ignore->viewport_state_scissors) {
++   if (ignore->viewport_state_viewports || ignore->viewport_state_scissors ||
++       ignore->viewport_state_fold) {
+       /* Swap original pViewportState with temporary state. */
+       fix_tmp->viewport_state_infos[index] = *info->pViewportState;
+@@ -1582,4 +1586,10 @@ vn_fix_graphics_pipeline_create_info_self(
+       if (ignore->viewport_state_scissors)
+          fix_tmp->viewport_state_infos[index].pScissors = NULL;
++      if (ignore->viewport_state_fold) {
++         VkPipelineViewportStateCreateInfo *state = &fix_tmp->viewport_state_infos[index];
++         /* WITH_COUNT uses a create-time count of zero. */
++         state->viewportCount = MIN2(state->viewportCount, 1);
++         state->scissorCount = MIN2(state->scissorCount, 1);
++      }
+    }
+ }
+@@ -1756,4 +1766,45 @@ vn_pipeline_create_flags2(const void *pnext, VkPipelineCreateFlags flags)
+ }
+
++static VkShaderModuleCreateInfo
++vn_pipeline_stage_code(const VkPipelineShaderStageCreateInfo *stage)
++{
++   const struct vn_shader_module *module = vn_shader_module_from_handle(stage->module);
++   if (module) {
++      return (VkShaderModuleCreateInfo) { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++         .pCode = module->code, .codeSize = module->code_size };
++   }
++
++   const VkShaderModuleCreateInfo *inline_code = vk_find_struct_const(
++      stage->pNext, SHADER_MODULE_CREATE_INFO);
++   return inline_code ? *inline_code : (VkShaderModuleCreateInfo) { 0 };
++}
++
++static bool
++vn_viewport_zero_prepare(const VkGraphicsPipelineCreateInfo *info,
++                         struct vn_graphics_pipeline_info_self *fix)
++{
++   if (!fix->shader_stages && info->pStages) {
++      for (uint32_t i = 0; i < info->stageCount; i++) {
++         const VkShaderModuleCreateInfo code = vn_pipeline_stage_code(&info->pStages[i]);
++         if (!vn_viewport_uses_default(&code))
++            return false;
++      }
++   }
++
++   const VkPipelineViewportStateCreateInfo *state = info->pViewportState;
++   if (!fix->viewport_state && state &&
++       (state->viewportCount > 1 || state->scissorCount > 1)) {
++      /* Depth clip control is common across the viewport array. Other
++       * extensions may include per-viewport arrays which would need folding.
++       */
++      for (const VkBaseInStructure *ext = state->pNext; ext; ext = ext->pNext) {
++         if (ext->sType != VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT)
++            return false;
++      }
++      fix->viewport_state_fold = true;
++   }
++   return true;
++}
++
+ static VkResult
+ vn_create_graphics_pipelines(VkDevice device,
+@@ -1794,4 +1845,10 @@ vn_create_graphics_pipelines(VkDevice device,
+       vn_graphics_pipeline_state_fill(&pCreateInfos[i], flags2,
+                                       &pipeline->state, &fix_descs[i]);
++      if (dev->viewport_zero &&
++          !vn_viewport_zero_prepare(&pCreateInfos[i], &fix_descs[i].self)) {
++         vn_destroy_pipeline_handles(dev, createInfoCount, pPipelines, alloc);
++         STACK_ARRAY_FINISH(fix_descs);
++         return vn_error(dev->instance, VK_ERROR_FEATURE_NOT_PRESENT);
++      }
+    }
+
+@@ -2008,18 +2065,4 @@ struct vn_xfb_pipeline_link {
+ };
+
+-static VkShaderModuleCreateInfo
+-vn_pipeline_stage_code(const VkPipelineShaderStageCreateInfo *stage)
+-{
+-   const struct vn_shader_module *module = vn_shader_module_from_handle(stage->module);
+-   if (module) {
+-      return (VkShaderModuleCreateInfo) { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+-         .pCode = module->code, .codeSize = module->code_size };
+-   }
+-
+-   const VkShaderModuleCreateInfo *inline_code = vk_find_struct_const(
+-      stage->pNext, SHADER_MODULE_CREATE_INFO);
+-   return inline_code ? *inline_code : (VkShaderModuleCreateInfo) { 0 };
+-}
+-
+ static VkResult
+ vn_link_xfb_pipeline(struct vn_device *dev, const VkAllocationCallbacks *alloc,

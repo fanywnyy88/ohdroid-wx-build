@@ -1,0 +1,101 @@
+diff --git a/darwin/device/vsock/host_events.hpp b/darwin/device/vsock/host_events.hpp
+index b0816dc323630a69ee0c185265d8d35386dc50a5..de8df50610e62d6b0b46d53a130050ffc6b1933b 100644
+--- a/darwin/device/vsock/host_events.hpp
++++ b/darwin/device/vsock/host_events.hpp
+@@ -5,20 +5,14 @@
+ 
+ #include <chrono>
+ #include <cstdint>
++#include <map>
+ #include <vector>
+ 
+ namespace uml::vsock {
+ 
+-/* The readiness of the host ends of the connections, as one kqueue the
+- * vhost-user transport polls (VhostUserDevice::eventDescriptor). Each host
+- * descriptor has a read filter and a write filter, both dispatched: a filter
+- * that fired is disabled until the device enables it again, so the device
+- * sees a readiness once, can decline to act on it while the guest has no
+- * credit or no buffer, and is not woken again until it asks. A filter only
+- * fires while enabled and the condition holds, which is level-triggered, so
+- * data that arrived while it was disabled is reported when it is enabled.
+- * A draining connection can also arm one timer to wake the poller.
+- *
++/* One pollable descriptor for both independent socket readiness filters and
++ * the cross-thread wake. Readiness is level-triggered and consumed once per
++ * enable, so a socket with no guest credit does not continuously wake us.
+  * Everything but trigger() belongs to the device's thread. */
+ class HostEvents final {
+ public:
+@@ -33,7 +27,7 @@ public:
+         std::uint64_t id {};
+     };
+ 
+-    /* Throws std::runtime_error when the kqueue cannot be made. */
++    /* Throws std::system_error if the pollable descriptors cannot be made. */
+     HostEvents();
+ 
+     [[nodiscard]] int descriptor() const noexcept { return queue_.get(); }
+@@ -46,6 +40,7 @@ public:
+     void watch(int descriptor, std::uint64_t id);
+     void setReadEnabled(int descriptor, std::uint64_t id, bool enabled);
+     void setWriteEnabled(int descriptor, std::uint64_t id, bool enabled);
++
+     void startDrainTimer(std::uint64_t id, std::chrono::milliseconds delay);
+     void cancelDrainTimer(std::uint64_t id) noexcept;
+ 
+@@ -54,14 +49,18 @@ public:
+     void collect(std::vector<Event>& events);
+ 
+ private:
+-    void change(
+-        std::uintptr_t identifier,
+-        std::uint64_t id,
+-        std::int16_t filter,
+-        std::uint16_t flags,
+-        std::intptr_t data = 0);
++    static void change(int queue, int descriptor, std::uint64_t id,
++        std::uint32_t events, bool enabled);
++    static void collectReady(int queue, Kind kind, std::vector<Event>& events);
++
++    bool armDrainTimer() noexcept;
+ 
+     uml::gpu::UniqueDescriptor queue_;
++    uml::gpu::UniqueDescriptor read_;
++    uml::gpu::UniqueDescriptor write_;
++    uml::gpu::UniqueDescriptor wake_;
++    uml::gpu::UniqueDescriptor timer_;
++    std::map<std::uint64_t, std::chrono::steady_clock::time_point> drainTimers_;
+ };
+ 
+ } // namespace uml::vsock
+diff --git a/darwin/device/vsock/virtio_vsock_device.cpp b/darwin/device/vsock/virtio_vsock_device.cpp
+index 176c38980273bde0a407add74e00197e3953c0c8..98e59dc0dcb49055c843d26493337105c7ba21f1 100644
+--- a/darwin/device/vsock/virtio_vsock_device.cpp
++++ b/darwin/device/vsock/virtio_vsock_device.cpp
+@@ -476,10 +476,10 @@ void VirtioVsockDevice::receiveStream(
+     std::size_t written = 0;
+     if (connection.pending.empty()) {
+         while (written < payload.size()) {
+-            const ssize_t count = ::write(
++            const ssize_t count = ::send(
+                 connection.stream.get(),
+                 payload.data() + written,
+-                payload.size() - written);
++                payload.size() - written, MSG_NOSIGNAL);
+             if (count > 0) {
+                 written += static_cast<std::size_t>(count);
+                 connection.credit.forwarded += static_cast<std::uint32_t>(count);
+@@ -505,10 +505,10 @@ void VirtioVsockDevice::flushPending(Connection& connection)
+ {
+     while (!connection.pending.empty() && connection.stream.get() >= 0) {
+         const auto& chunk = connection.pending.front();
+-        const ssize_t count = ::write(
++        const ssize_t count = ::send(
+             connection.stream.get(),
+             chunk.data() + connection.pendingOffset,
+-            chunk.size() - connection.pendingOffset);
++            chunk.size() - connection.pendingOffset, MSG_NOSIGNAL);
+         if (count > 0) {
+             connection.credit.forwarded += static_cast<std::uint32_t>(count);
+             connection.pendingOffset += static_cast<std::size_t>(count);

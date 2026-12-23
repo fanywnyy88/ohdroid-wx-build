@@ -1,0 +1,37 @@
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -56,6 +56,8 @@
+ static void
+ vn_ordered_record_flush_queries(VkCommandBuffer handle);
+ static void
++vn_ordered_record_stream_draw(VkCommandBuffer handle, VkCommandTypeEXT opcode);
++static void
+ vn_cmd_xfb_before_transfer(VkCommandBuffer handle);
+ static void
+ vn_cmd_xfb_publish_transfer(VkCommandBuffer handle);
+@@ -109,8 +111,10 @@
+ #define VN_CMD_EMIT_AND_FLUSH(cmd_name, commandBuffer, track_state, ordered, ...) \
+    do {                                                                        \
+       vn_cmd_flush_xfb_order(commandBuffer);                                    \
+-      if (unlikely(vn_command_buffer_from_handle(commandBuffer)->builder.ordered_record)) \
++      if (unlikely(vn_command_buffer_from_handle(commandBuffer)->builder.ordered_record)) { \
+          vn_ordered_record_flush_queries(commandBuffer);                        \
++         vn_ordered_record_stream_draw(commandBuffer, VK_COMMAND_TYPE_ ## cmd_name ## _EXT); \
++      }                                                                         \
+       VN_CMD_EMIT_RECORD(cmd_name, commandBuffer, track_state, ordered, ##__VA_ARGS__); \
+    } while (0)
+
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -71,9 +71,11 @@
+ struct vn_ordered_query_scope {
+    VkQueryPool pool;
+    struct vn_compute_statistics_batch *batch;
++   VkBuffer stream_fallback;
+    uint32_t query;
+    VkQueryControlFlags flags;
+    bool inside, open, finished;
++   bool native_stream_draw;
+ };
+
+ struct vn_command_buffer_builder {

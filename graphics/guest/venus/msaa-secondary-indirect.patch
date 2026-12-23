@@ -1,0 +1,11 @@
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -914,6 +914,8 @@
+    case VK_CMD_END_QUERY:
+    case VK_CMD_DRAW:
+    case VK_CMD_DRAW_INDEXED:
++   case VK_CMD_DRAW_INDIRECT:
++   case VK_CMD_DRAW_INDEXED_INDIRECT:
+    case VK_CMD_CLEAR_ATTACHMENTS:
+    case VK_CMD_SET_VIEWPORT:
+    case VK_CMD_SET_VIEWPORT_WITH_COUNT:

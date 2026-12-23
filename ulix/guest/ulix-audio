@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Start the guest audio stack on the virtio sound card. The session runs this
+# in the background before Xfce, so a missing card or a failed daemon costs
+# sound only, never the desktop.
+set -u
+
+runtime=${XDG_RUNTIME_DIR:-/run/user/1000}
+cache=${XDG_CACHE_HOME:-$HOME/.cache}
+log=$cache/ulix-audio.log
+mkdir -p "$cache" 2>/dev/null || true
+
+# The virtio-snd card is registered by its driver; a cold boot may need a
+# moment before the control device appears.
+attempt=0
+while [ ! -e /dev/snd/controlC0 ] && [ "$attempt" -lt 20 ]; do
+    sleep 0.5
+    attempt=$((attempt + 1))
+done
+if [ ! -e /dev/snd/controlC0 ]; then
+    printf '%s\n' 'ulix-audio: no sound card' >>"$log"
+    exit 0
+fi
+
+start()
+{
+    command -v "$1" >/dev/null 2>&1 || return 0
+    nohup "$1" >>"$log" 2>&1 &
+}
+
+start pipewire
+# WirePlumber connects to the PipeWire socket once it exists.
+attempt=0
+while [ ! -S "$runtime/pipewire-0" ] && [ "$attempt" -lt 20 ]; do
+    sleep 0.2
+    attempt=$((attempt + 1))
+done
+start wireplumber
+start pipewire-pulse
+exit 0

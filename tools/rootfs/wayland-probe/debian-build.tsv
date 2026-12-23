@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Build-time scanner, client headers and stable xdg-shell XML from Debian trixie.
+fefa3c28220df0ea600456fd2300e248391f046c66934f134d17d3208cb8233d pool/main/w/wayland/libwayland-bin_1.23.1-3_arm64.deb ./usr/bin/wayland-scanner
+0f93e9f114479730d172c244289b983959159d22c1eeb954bead49a4e6072af2 pool/main/w/wayland/libwayland-dev_1.23.1-3_arm64.deb ./usr/include/wayland-client.h ./usr/include/wayland-client-core.h ./usr/include/wayland-client-protocol.h ./usr/include/wayland-egl.h ./usr/include/wayland-egl-core.h ./usr/include/wayland-util.h ./usr/include/wayland-version.h
+3bbe8044f92fbf6822039064764d1d4b3a1dbb931083ab40ea189c9fd1d7a04f pool/main/w/wayland-protocols/wayland-protocols_1.44-1_all.deb ./usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml

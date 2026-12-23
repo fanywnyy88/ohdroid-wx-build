@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "app.hackeris.ulix",
+    "vendor": "hackeris",
+    "versionCode": 1000007,
+    "versionName": "1.0.7",
+    "icon": "$media:ulix_icon",
+    "label": "$string:app_name"
+  }
+}

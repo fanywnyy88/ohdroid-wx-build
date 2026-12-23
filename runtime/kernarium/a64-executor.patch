@@ -1,0 +1,598 @@
+diff --git a/darwin/cpu/arm64/detail/memory_copy_set.hpp b/darwin/cpu/arm64/detail/memory_copy_set.hpp
+index 03140d066dd333ae64eff5f4e4e08323732a7175..ab53d8ee944140e03ca700fcc4503ae94b70bc74 100644
+--- a/darwin/cpu/arm64/detail/memory_copy_set.hpp
++++ b/darwin/cpu/arm64/detail/memory_copy_set.hpp
+@@ -185,11 +185,12 @@ template <MopsFamily family, typename Store = MopsDirectStore>
+ 	auto to = destination;
+ 	auto from = set ? std::uint64_t{} : source;
+ 	const int fill = set ? static_cast<int>(source & 0xffU) : 0;
++	// Capture the register bundle for toolchains that lack structured-binding capture.
+ 	const auto commit = [&] {
+-		count = remaining;
+-		destination = to;
++		registers.count = remaining;
++		registers.destination = to;
+ 		if constexpr (!set)
+-			source = from;
++			registers.source = from;
+ 	};
+ 	while (remaining != 0) {
+ 		std::uint64_t amount;
+diff --git a/darwin/cpu/arm64/gadgets/afp_twin.cpp b/darwin/cpu/arm64/gadgets/afp_twin.cpp
+index 847ee559c88df3172ecf4507a2dd1d99adf39838..1488b61a2e40a66358e9b847e8bd2ab479bb67d8 100644
+--- a/darwin/cpu/arm64/gadgets/afp_twin.cpp
++++ b/darwin/cpu/arm64/gadgets/afp_twin.cpp
+@@ -17,13 +17,17 @@ public:
+ 	TwinIndex()
+ 		: rows_{afp_twins().begin(), afp_twins().end()}
+ 	{
+-		std::ranges::sort(rows_, {}, &AfpTwin::base_begin);
++		std::sort(rows_.begin(), rows_.end(), [](const AfpTwin &a, const AfpTwin &b) {
++			return a.base_begin < b.base_begin;
++		});
+ 	}
+ 
+ 	[[nodiscard]] std::uintptr_t select(std::uintptr_t entry) const noexcept
+ 	{
+-		const auto after = std::ranges::upper_bound(rows_, entry, {},
+-			&AfpTwin::base_begin);
++		const auto after = std::upper_bound(rows_.begin(), rows_.end(), entry,
++			[](std::uintptr_t address, const AfpTwin &row) {
++				return address < row.base_begin;
++			});
+ 		if (after == rows_.begin())
+ 			return entry;
+ 		const auto &row = *(after - 1);
+diff --git a/darwin/cpu/arm64/gadgets/engine_adapter.cpp b/darwin/cpu/arm64/gadgets/engine_adapter.cpp
+index d86e43b3b08f7ffb6c02358db4cc0c2f1e01698d..58b0e9e8a99445c8a810d2faa3450979f268c6f2 100644
+--- a/darwin/cpu/arm64/gadgets/engine_adapter.cpp
++++ b/darwin/cpu/arm64/gadgets/engine_adapter.cpp
+@@ -41,6 +41,7 @@ public:
+ 		}
+ 	}
+ 
++#if !UML_GADGET_A64_ONLY
+ 	[[nodiscard]] ExecutionResult run_aarch32(
+ 		ExecutionRequest &request) noexcept override
+ 	{
+@@ -51,6 +52,8 @@ public:
+ 		}
+ 	}
+ 
++#endif
++
+ private:
+ 	gadgets::GadgetExecutor executor_;
+ };
+diff --git a/darwin/cpu/arm64/gadgets/executor.cpp b/darwin/cpu/arm64/gadgets/executor.cpp
+index 51e7b27b9e3998925f7d455920195a85929f259f..ed2ff89f6c361bc947d50b437ae17cb02b8d1bf4 100644
+--- a/darwin/cpu/arm64/gadgets/executor.cpp
++++ b/darwin/cpu/arm64/gadgets/executor.cpp
+@@ -16,7 +16,9 @@
+ #include "cpu/arm64/aarch32/guest_validation.hpp"
+ #include "cpu/arm64/code_synchronization.hpp"
+ #include "cpu/arm64/detail/floating_exception.hpp"
++#if !UML_GADGET_A64_ONLY
+ #include "cpu/arm64/gadgets/a32/a32_builder.hpp"
++#endif
+ #include "cpu/gadget_body_arena.hpp"
+ #include "cpu/gadget_cache_budget.hpp"
+ #include "cpu/gadget_cache_geometry.hpp"
+@@ -41,7 +43,7 @@
+ #include <functional>
+ #include <iterator>
+ #include <memory>
+-#include <memory_resource>
++#include "cpu/gadget_pmr.hpp"
+ #include <mutex>
+ #include <new>
+ #include <optional>
+@@ -661,7 +663,7 @@ class Space final {
+ public:
+ 	explicit Space(SpaceKey key, std::uint64_t changes)
+ 		: key_{std::move(key)}, gate_{changes}, reset_done_{changes},
+-		  bodies_{std::pmr::new_delete_resource()}, account_{shed, this}
++		  bodies_{gadget_pmr::new_delete_resource()}, account_{shed, this}
+ 	{
+ 		bodies_.meter(&account_);
+ 		for (auto &shard : shards_) {
+@@ -860,14 +862,13 @@ public:
+ 			store_pair(&entry, target_pc, word_of(target));
+ 			return;
+ 		}
+-		std::atomic_ref<std::uint8_t> replacement{site.next_replacement};
+-		const auto next = replacement.load(std::memory_order_relaxed);
++		const auto next = __atomic_load_n(&site.next_replacement, __ATOMIC_RELAXED);
+ 		store_pair(&site.entries[next %
+ 				arm64::gadgets::indirect_link_entries],
+ 			target_pc, word_of(target));
+-		replacement.store(static_cast<std::uint8_t>((next + 1U) %
+-			arm64::gadgets::indirect_link_entries),
+-			std::memory_order_relaxed);
++		__atomic_store_n(&site.next_replacement,
++			static_cast<std::uint8_t>((next + 1U) %
++				arm64::gadgets::indirect_link_entries), __ATOMIC_RELAXED);
+ 	}
+ 
+ 	/* Store a freshly built translation, or adopt the equal one another
+@@ -1032,8 +1033,7 @@ public:
+ 				for (auto &entry : site->entries)
+ 					store_pair(&entry, empty_pc,
+ 						word_of(empty_link_));
+-				std::atomic_ref<std::uint8_t>{site->next_replacement}
+-					.store(0, std::memory_order_relaxed);
++				__atomic_store_n(&site->next_replacement, 0, __ATOMIC_RELAXED);
+ 			}
+ 			shard.live_indirect.clear();
+ 		}
+@@ -1339,8 +1339,7 @@ private:
+ 	[[nodiscard]] static std::uint64_t cell_pc(
+ 		arm64::gadgets::IndirectLinkEntry &entry) noexcept
+ 	{
+-		return std::atomic_ref<std::uint64_t>{entry.guest_pc}.load(
+-			std::memory_order_relaxed);
++		return __atomic_load_n(&entry.guest_pc, __ATOMIC_RELAXED);
+ 	}
+ 
+ 	[[nodiscard]] static bool untrained(
+@@ -2124,7 +2123,7 @@ public:
+ 	 * costs no allocation until it is stored. Only one build is ever in
+ 	 * flight on an executor.
+ 	 */
+-	[[nodiscard]] std::pmr::memory_resource *program_storage() noexcept
++	[[nodiscard]] gadget_pmr::memory_resource *program_storage() noexcept
+ 	{
+ 		build_scratch_.release();
+ 		return &build_scratch_;
+@@ -2294,7 +2293,9 @@ private:
+ 	/* Slabs come from the cache's own heap, which a cache that ends gives back
+ 	 * whole. */
+ 	struct SlabDelete final {
+-		::uml::memory::DomainHeap *heap{};
++		SlabDelete() noexcept : heap{nullptr} {}
++		explicit SlabDelete(::uml::memory::DomainHeap *owner) noexcept : heap{owner} {}
++		::uml::memory::DomainHeap *heap;
+ 		void operator()(Slab *slab) const noexcept
+ 		{
+ 			slab->~Slab();
+@@ -2963,7 +2964,9 @@ private:
+ 	void sweep_records(Generation &state, GadgetCacheDiagnostics &diagnostics)
+ 	{
+ 		auto &space = *state.space;
+-		auto [links, sites] = space.marks();
++		auto marks = space.marks();
++		auto &links = marks.first;
++		auto &sites = marks.second;
+ 		std::vector<std::uint64_t> seen((slot_count + 63) / 64);
+ 		std::vector<std::uint32_t> held;
+ 		const auto visit = [&](std::uint32_t index) {
+@@ -3047,7 +3050,7 @@ private:
+ 	 * stream that doubles its way to 272 words consumes 510 words of
+ 	 * scratch on the way. */
+ 	std::array<std::byte, 32U << 10> scratch_;
+-	std::pmr::monotonic_buffer_resource build_scratch_;
++	gadget_pmr::monotonic_buffer_resource build_scratch_;
+ 	/* At most uml_gadget_resident_generations + 1 entries, so finding one is
+ 	 * cheap; the state each holds is what makes retiring it proportional.
+ 	 * The running one stays valid across insertion; only retiring this very
+@@ -3094,6 +3097,8 @@ struct GadgetExecutor::AotState final {
+ #else
+ struct GadgetExecutor::AotState final {};
+ #endif
++GadgetExecutor::SmeModeCache::SmeModeCache() = default;
++GadgetExecutor::SmeModeCache::~SmeModeCache() = default;
+ 
+ GadgetExecutor::GadgetExecutor(arm64::gadgets::BuildOptions build_options)
+ 	: build_options_{build_options},
+@@ -3503,8 +3508,12 @@ GadgetExecutor::run_block_body(
+ 	}
+ 	tlb_.tagged_addresses = cpu.tbi_enabled;
+ 	if (cpu.svcr != 0U) [[unlikely]]
++#if UML_GADGET_A64_ONLY
++		return ::uml::cpu::EngineEvent::fatal;
++#else
+ 		return run_sme_block(cpu, memory, generation,
+ 			sequences.code_changes, executed);
++#endif
+ 	/* CpuState::effective_fpcr(), open-coded: through the member this
+ 	 * block-entry test lowers to a word load and mask instead of a byte
+ 	 * test, and run_block inlines more around it. */
+@@ -3704,6 +3713,7 @@ std::optional<::uml::cpu::EngineEvent> GadgetExecutor::run_aot(
+ }
+ #endif
+ 
++#if !UML_GADGET_A64_ONLY
+ /* The SME modes' run_block. Its cache, links and target table are the
+  * mode's own, so everything the program can reach was translated for the
+  * mode it runs in; a guest SVCR write ends its block, and the next run looks
+@@ -3959,7 +3969,7 @@ private:
+ 	const auto output = arm64::gadgets::a32::build(
+ 		{.key = key, .code = bytes.first(count * unit),
+ 		 .it = arm64::aarch32::ItState{cpu.a32_itstate}, .single = true},
+-		{}, std::pmr::get_default_resource(), {}, build_options_,
++		{}, gadget_pmr::get_default_resource(), {}, build_options_,
+ 		a32::decode_profile(build_options_),
+ 		block_instruction_count);
+ 	if (output.units == 0) {
+@@ -4067,6 +4077,8 @@ private:
+ 	return event;
+ }
+ 
++#endif
++
+ ::uml::cpu::EngineEvent GadgetExecutor::run_trap_enabled_instruction(
+ 	arm64::CpuState &cpu, StaticGuestMemory &memory, std::size_t &executed)
+ {
+@@ -4088,14 +4100,18 @@ private:
+ 	}
+ 
+ 	auto options = build_options_;
++#if !UML_GADGET_A64_ONLY
+ 	options.svcr = static_cast<std::uint8_t>(cpu.svcr & arm64::svcr_mask);
++#endif
++
+ 	auto built = arm64::gadgets::Builder{}.build(
+ 		cpu.pc, std::span{&instruction, 1}, {},
+-		std::pmr::get_default_resource(), {}, options);
++		gadget_pmr::get_default_resource(), {}, options);
+ 	if (!built.complete || built.program.instruction_count() != 1) {
+ 		cpu.pc = built.stop_address;
+ 		return ::uml::cpu::EngineEvent::illegal_instruction;
+ 	}
++#if !UML_GADGET_A64_ONLY
+ 	if (options.svcr != 0U) {
+ 		cpu.access_sme_state();
+ 		if ((options.svcr & arm64::svcr_sm) != 0U) {
+@@ -4119,6 +4135,8 @@ private:
+ 		}
+ 	}
+ 
++#endif
++
+ 	const bool transactional =
+ 		arm64::detail::needs_floating_exception_transaction(
+ 			cpu.effective_fpcr(),
+diff --git a/darwin/cpu/arm64/gadgets/executor.hpp b/darwin/cpu/arm64/gadgets/executor.hpp
+index 3efa8888362ae259c6a4b3bfb9c126659caf65ca..8356de58edcd138f5fbd6da46ffa862efa699862 100644
+--- a/darwin/cpu/arm64/gadgets/executor.hpp
++++ b/darwin/cpu/arm64/gadgets/executor.hpp
+@@ -244,6 +244,8 @@ private:
+ 	 * links, indirect sites and target table apart means no program can
+ 	 * reach another mode's code. */
+ 	struct SmeModeCache final {
++		SmeModeCache();
++		~SmeModeCache();
+ 		std::unique_ptr<ProgramCache> programs;
+ 		unsigned long generation{};
+ 		std::uint64_t changes{};
+diff --git a/darwin/cpu/arm64/gadgets/guest_sampler_disabled.cpp b/darwin/cpu/arm64/gadgets/guest_sampler_disabled.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..352b4dd397e8a0b467780f57d1ec3d8507c2c97d
+--- /dev/null
++++ b/darwin/cpu/arm64/gadgets/guest_sampler_disabled.cpp
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "guest_sampler.hpp"
++
++/*
++ * From Kernarium 538de0dddaa0af5779bfbf7bb8e12e0938c3389a,
++ * darwin/cpu/arm64/gadgets/guest_sampler_disabled.cpp.
++ * OHOS uses these hooks in place of the Mach thread sampler.
++ */
++namespace uml::cpu::arm64::gadgets::diagnostics {
++
++GuestSamplingSlot *guest_sampling_register(
++	const SampledExecutor &) noexcept
++{
++	return nullptr;
++}
++
++void guest_sampling_enter(GuestSamplingSlot &) noexcept {}
++
++void guest_sampling_leave(GuestSamplingSlot &) noexcept {}
++
++void guest_sampling_thread(
++	GuestSamplingSlot &, const std::uint64_t *) noexcept
++{
++}
++
++void guest_sampling_unregister(GuestSamplingSlot &) noexcept {}
++
++} // namespace uml::cpu::arm64::gadgets::diagnostics
+diff --git a/darwin/cpu/arm64/gadgets/program.hpp b/darwin/cpu/arm64/gadgets/program.hpp
+index 68698fd98d15f7c3a0f5444bc66389758e7e2f83..498c597fd39dd519df32c384781a29dff4135c4d 100644
+--- a/darwin/cpu/arm64/gadgets/program.hpp
++++ b/darwin/cpu/arm64/gadgets/program.hpp
+@@ -14,7 +14,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <functional>
+-#include <memory_resource>
++#include "cpu/gadget_pmr.hpp"
+ #include <optional>
+ #include <span>
+ #include <utility>
+@@ -42,7 +42,7 @@ public:
+ 		std::size_t size;
+ 	};
+ 
+-	explicit ProgramWords(std::pmr::memory_resource *resource) noexcept
++	explicit ProgramWords(gadget_pmr::memory_resource *resource) noexcept
+ 		: resource_{resource}
+ 	{}
+ 
+@@ -53,7 +53,7 @@ public:
+ 	{}
+ 
+ 	ProgramWords(const ProgramWords &other)
+-		: resource_{std::pmr::get_default_resource()}
++		: resource_{gadget_pmr::get_default_resource()}
+ 	{
+ 		reserve(other.size_);
+ 		std::copy_n(other.data(), other.size_, data());
+@@ -184,7 +184,7 @@ private:
+ 				alignof(std::uintptr_t));
+ 	}
+ 
+-	std::pmr::memory_resource *resource_;
++	gadget_pmr::memory_resource *resource_;
+ 	std::size_t size_{};
+ 	std::size_t capacity_{inline_capacity};
+ 	std::uintptr_t *heap_{};
+@@ -465,8 +465,8 @@ public:
+ 		std::uint64_t guest_address,
+ 		std::span<const std::uint32_t> instructions,
+ 		LinkResolver resolve_link = {},
+-		std::pmr::memory_resource *storage =
+-			std::pmr::get_default_resource(),
++		gadget_pmr::memory_resource *storage =
++			gadget_pmr::get_default_resource(),
+ 		IndirectLinkResolver resolve_indirect_link = {},
+ 		BuildOptions options = {}) const;
+ };
+diff --git a/darwin/cpu/arm64/gadgets/program_builder.cpp b/darwin/cpu/arm64/gadgets/program_builder.cpp
+index 4ea3fcbfad50fd148564fe40cb3d1e51601d3961..45a36a136cd83444202659d4da0fd09f3249ebaf 100644
+--- a/darwin/cpu/arm64/gadgets/program_builder.cpp
++++ b/darwin/cpu/arm64/gadgets/program_builder.cpp
+@@ -968,7 +968,7 @@ const void *recount(ProgramWords &words, const Candidate &led,
+ BuildResult Builder::build(
+ 	std::uint64_t guest_address,
+ 	std::span<const std::uint32_t> instructions,
+-	LinkResolver resolve_link, std::pmr::memory_resource *storage,
++	LinkResolver resolve_link, gadget_pmr::memory_resource *storage,
+ 	IndirectLinkResolver resolve_indirect_link, BuildOptions options) const
+ {
+ 	const ::uml::cpu::HostCapabilitiesScope capabilities_scope{
+@@ -986,7 +986,13 @@ BuildResult Builder::build(
+ 	 * streaming mode; forwarding contracts do not reach into them, and its
+ 	 * executor loads the FP state before it enters, so it needs no FP link
+ 	 * entry. */
++#if UML_GADGET_A64_ONLY
++	if (options.svcr != 0U)
++		return {Program{guest_address, 0, std::move(words), false}, false, guest_address};
++	constexpr bool streaming = false;
++#else
+ 	const bool streaming = (options.svcr & svcr_sm) != 0U;
++#endif
+ 	if (streaming) [[unlikely]] {
+ 		options.scalar_forwarding = false;
+ 		options.vector_forwarding = false;
+@@ -1151,6 +1157,7 @@ BuildResult Builder::build(
+ 		previous_scalar = current_scalar.destination;
+ 		if (vector_mask != 0 && options.vector_forwarding)
+ 			words[emitted_start] = current_vector.contract->entries[vector_mask];
++#if !UML_GADGET_A64_ONLY
+ 		if (streaming && words.size() > emitted_start &&
+ 		    !select_streaming_entries(std::span{words.data(),
+ 			    words.size()}.subspan(emitted_start))) [[unlikely]] {
+@@ -1165,6 +1172,8 @@ BuildResult Builder::build(
+ 			compiled = compiled_before;
+ 			decoded = decode_streaming_fallback(context);
+ 		}
++#endif
++
+ 		/* A run element is never a leader or a follower: a head may do it
+ 		 * without dispatching its word. */
+ 		if (same_base) {
+diff --git a/darwin/cpu/arm64/gadgets/program_builder_branch_system_impl.ipp b/darwin/cpu/arm64/gadgets/program_builder_branch_system_impl.ipp
+index 9497f4a6b1882ea84b41d61bc873c2f99e2030a9..478c5fdac080b4257e390a7ce5330af49d9bfd01 100644
+--- a/darwin/cpu/arm64/gadgets/program_builder_branch_system_impl.ipp
++++ b/darwin/cpu/arm64/gadgets/program_builder_branch_system_impl.ipp
+@@ -275,8 +275,13 @@ DecodeResult decode_branch_system(DecodeContext &context)
+ 			uml_arm64_gadget_xaflag);
+ 	} else if ((instruction & 0xfff8'f01fU) == 0xd500'401fU) {
+ 		const auto selected = pstate_immediate_gadget(instruction);
+-		if (!selected.valid)
++		if (!selected.valid) {
++#if UML_GADGET_A64_ONLY
++			return illegal_instruction(context);
++#else
+ 			return decode_sme_pstate(context);
++#endif
++		}
+ 		emit(words, selected.gadget);
+ 		if (selected.fault_address)
+ 			emit(words, address);
+@@ -331,7 +336,11 @@ DecodeResult decode_branch_system(DecodeContext &context)
+ 		 * SME's. Unknown 64-bit registers plus FEAT_SYSREG128/SYSINSTR128
+ 		 * operations are inaccessible in the current userspace
+ 		 * architectural profile. */
++#if UML_GADGET_A64_ONLY
++		return illegal_instruction(context);
++#else
+ 		return decode_sme_system_register(context);
++#endif
+ 	} else if ((instruction & 0xfff8'0000U) == 0xd508'0000U ||
+ 		   (instruction & 0xfff8'0000U) == 0xd528'0000U) {
+ 		const auto operation = instruction & 0xffff'ffe0U;
+@@ -392,7 +401,11 @@ DecodeResult decode_branch_system(DecodeContext &context)
+ 		 * implement; DRPS and the ERET forms are not EL0 instructions. */
+ 		return illegal_instruction(context);
+ 	} else {
++#if UML_GADGET_A64_ONLY
++		return illegal_instruction(context);
++#else
+ 		return decode_sme_space(context);
++#endif
+ 	}
+ 	return DecodeResult::decoded;
+ }
+diff --git a/darwin/cpu/arm64/gadgets/program_builder_decode.hpp b/darwin/cpu/arm64/gadgets/program_builder_decode.hpp
+index 079cc19a0ea687b0e51a6dc78a338ba17e625a8d..f6d9cf6b91126a938e975dfe10d870771a321c05 100644
+--- a/darwin/cpu/arm64/gadgets/program_builder_decode.hpp
++++ b/darwin/cpu/arm64/gadgets/program_builder_decode.hpp
+@@ -11,7 +11,6 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <limits>
+-#include <memory_resource>
+ #include <optional>
+ #include <span>
+ #include <vector>
+diff --git a/darwin/cpu/arm64/gadgets/program_execution.cpp b/darwin/cpu/arm64/gadgets/program_execution.cpp
+index 45e353536bbc9ea9db0146b8c3c1d4ff8c454d63..20a338ee7366412863570ff76d159c9621d1c668 100644
+--- a/darwin/cpu/arm64/gadgets/program_execution.cpp
++++ b/darwin/cpu/arm64/gadgets/program_execution.cpp
+@@ -94,6 +94,7 @@ Program::Program(std::uint64_t guest_address, std::size_t instruction_count,
+ 	return event;
+ }
+ 
++#if !UML_GADGET_A64_ONLY
+ ::uml::cpu::EngineEvent execute_streaming_preserving_native_fp_environment(
+ 	const Program &program, CpuState &cpu, ::uml::memory::Tlb &tlb,
+ 	std::size_t &executed, bool zt0) noexcept
+@@ -118,4 +119,6 @@ Program::Program(std::uint64_t guest_address, std::size_t instruction_count,
+ 	return event;
+ }
+ 
++#endif
++
+ } // namespace uml::cpu::arm64::gadgets
+diff --git a/darwin/cpu/gadget_body_arena.hpp b/darwin/cpu/gadget_body_arena.hpp
+index 68cd46dfc6a860d4b09dca83d9f1fbb9980a2366..3ca789e5068f02d68fd5d8b492e366ee2ddf8a93 100644
+--- a/darwin/cpu/gadget_body_arena.hpp
++++ b/darwin/cpu/gadget_body_arena.hpp
+@@ -8,7 +8,7 @@
+ #include <cstdint>
+ #include <iterator>
+ #include <memory>
+-#include <memory_resource>
++#include "cpu/gadget_pmr.hpp"
+ #include <new>
+ #include <vector>
+ 
+@@ -67,7 +67,7 @@ namespace uml::cpu::gadget_cache {
+  */
+ class BodyArena final {
+ public:
+-	explicit BodyArena(std::pmr::memory_resource *upstream) noexcept
++	explicit BodyArena(gadget_pmr::memory_resource *upstream) noexcept
+ 		: upstream_{upstream}
+ 	{}
+ 
+@@ -619,7 +619,7 @@ private:
+ 		return address < chunk.base + chunk_bytes ? &chunk : nullptr;
+ 	}
+ 
+-	std::pmr::memory_resource *upstream_;
++	gadget_pmr::memory_resource *upstream_;
+ 	gadget_cache::Account *meter_{};
+ 	/* In address order. */
+ 	std::vector<Chunk> chunks_;
+diff --git a/darwin/cpu/gadget_pmr.hpp b/darwin/cpu/gadget_pmr.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7748af76c30d6dc8922704748344dd39bdc705b
+--- /dev/null
++++ b/darwin/cpu/gadget_pmr.hpp
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#if !UML_GADGET_EXPERIMENTAL_PMR
++#include <memory_resource>
++
++namespace uml::cpu {
++namespace gadget_pmr = std::pmr;
++}
++#else
++#include <experimental/memory_resource>
++
++#include <algorithm>
++#include <cstddef>
++#include <limits>
++#include <memory>
++#include <new>
++
++namespace uml::cpu::gadget_pmr {
++
++using std::experimental::pmr::get_default_resource;
++using std::experimental::pmr::memory_resource;
++using std::experimental::pmr::new_delete_resource;
++
++// OHOS NDK libc++ has the experimental resource interface and heap resource,
++// but no monotonic resource. A build starts in the executor's own buffer and
++// retains any aligned spill blocks until the next build or executor teardown.
++class monotonic_buffer_resource final : public memory_resource {
++public:
++    monotonic_buffer_resource(void *buffer, std::size_t capacity,
++        memory_resource *upstream = get_default_resource()) noexcept
++        : buffer_{static_cast<std::byte *>(buffer)}, capacity_{capacity},
++          upstream_{upstream}, next_{buffer_}, remaining_{capacity_}
++    {}
++
++    ~monotonic_buffer_resource() override { release(); }
++    monotonic_buffer_resource(const monotonic_buffer_resource &) = delete;
++    monotonic_buffer_resource &operator=(const monotonic_buffer_resource &) = delete;
++
++    void release() noexcept
++    {
++        while (blocks_ != nullptr) {
++            auto *block = blocks_;
++            blocks_ = block->next;
++            upstream_->deallocate(block, block->bytes, block->alignment);
++        }
++        next_ = buffer_;
++        remaining_ = capacity_;
++    }
++
++private:
++    struct Block {
++        Block *next;
++        std::size_t bytes;
++        std::size_t alignment;
++    };
++
++    void *do_allocate(std::size_t bytes, std::size_t alignment) override
++    {
++        bytes = std::max(bytes, std::size_t{1});
++        void *candidate = next_;
++        auto available = remaining_;
++        if (std::align(alignment, bytes, candidate, available) != nullptr) {
++            next_ = static_cast<std::byte *>(candidate) + bytes;
++            remaining_ = available - bytes;
++            return candidate;
++        }
++
++        const auto block_alignment = std::max(alignment, alignof(Block));
++        const auto payload_offset = (sizeof(Block) + block_alignment - 1) & ~(block_alignment - 1);
++        if (bytes > std::numeric_limits<std::size_t>::max() - payload_offset)
++            throw std::bad_alloc{};
++        const auto total = payload_offset + bytes;
++        auto *storage = upstream_->allocate(total, block_alignment);
++        blocks_ = ::new (storage) Block{blocks_, total, block_alignment};
++        return static_cast<std::byte *>(storage) + payload_offset;
++    }
++
++    void do_deallocate(void *, std::size_t, std::size_t) noexcept override {}
++    bool do_is_equal(const memory_resource &other) const noexcept override { return this == &other; }
++
++    std::byte *buffer_;
++    std::size_t capacity_;
++    memory_resource *upstream_;
++    std::byte *next_;
++    std::size_t remaining_;
++    Block *blocks_{};
++};
++
++} // namespace uml::cpu::gadget_pmr
++#endif

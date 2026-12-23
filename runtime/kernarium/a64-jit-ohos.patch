@@ -1,0 +1,547 @@
+diff --git a/darwin/cpu/arm64/jit/engine_adapter.cpp b/darwin/cpu/arm64/jit/engine_adapter.cpp
+index 6ce18b24eb49e715048c19f6249ae1ecc8b97b58..50ec2b906f20f91157cfe90003c79ea691ac7279 100644
+--- a/darwin/cpu/arm64/jit/engine_adapter.cpp
++++ b/darwin/cpu/arm64/jit/engine_adapter.cpp
+@@ -2,7 +2,12 @@
+ #include "cpu/arm64/engine_adapters.hpp"
+ 
+ #include "cpu/arm64/engine_execution.hpp"
++#if !defined(UML_ARM64_JIT_AARCH32)
++#define UML_ARM64_JIT_AARCH32 1
++#endif
++#if UML_ARM64_JIT_AARCH32
+ #include "cpu/arm64/jit/a32/a32_loop.hpp"
++#endif
+ #include "cpu/arm64/jit/jit_cache_geometry.hpp"
+ #include "cpu/arm64/jit/jit_executor.hpp"
+ #include "cpu/arm64/jit/jit_executor_pool.hpp"
+@@ -30,6 +35,16 @@ public:
+ 		return EngineKind::jit;
+ 	}
+ 
++	/* A standalone engine is usable only when its executor mapped its
++	 * arenas. The managed-pool path admits executors through its own
++	 * configuration check. */
++	[[nodiscard]] bool valid() const noexcept
++	{
++		if (session_ == 0)
++			return standalone_ != nullptr && standalone_->valid();
++		return pool_configuration_admitted_;
++	}
++
+ 	[[nodiscard]] ExecutionResult run(ExecutionRequest &request) noexcept override
+ 	{
+ 		return with_executor(request, [](JitExecutor &executor,
+@@ -47,10 +62,15 @@ public:
+ 	[[nodiscard]] ExecutionResult run_aarch32(
+ 		ExecutionRequest &request) noexcept override
+ 	{
++#if UML_ARM64_JIT_AARCH32
+ 		return with_executor(request, [](JitExecutor &executor,
+ 						 ExecutionRequest &entry) {
+ 			return jit::a32::run_a32_loop(executor, entry);
+ 		});
++#else
++		(void)request;
++		return {.reason = ExitReason::fatal};
++#endif
+ 	}
+ 
+ private:
+@@ -90,7 +110,10 @@ private:
+ 
+ std::unique_ptr<CpuEngine> make_jit_engine(EngineConfiguration configuration)
+ {
+-	return std::make_unique<JitEngine>(configuration);
++	auto engine = std::make_unique<JitEngine>(configuration);
++	if (!engine->valid())
++		return nullptr;
++	return engine;
+ }
+ 
+ bool native_jit_engine_available() noexcept
+diff --git a/darwin/cpu/arm64/jit/jit_a32_frame.S b/darwin/cpu/arm64/jit/jit_a32_frame.S
+index 723abf8d1e8d9b25f1ff3b7f7b858f4d20c6cc3b..bcb78637bdf82627f09175b8f3f48a9fb06c1aa7 100644
+--- a/darwin/cpu/arm64/jit/jit_a32_frame.S
++++ b/darwin/cpu/arm64/jit/jit_a32_frame.S
+@@ -1,5 +1,12 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "cpu/arm64/layout/assembly_offsets.h"
++#include "cpu/arm64/layout/assembly_symbols.h"
++
++#ifdef __ELF__
++#define JIT_PRIVATE(name) .hidden name
++#else
++#define JIT_PRIVATE(name) .private_extern name
++#endif
+ 
+ /*
+  * The frame of an AArch32 translation, shared by all of them. A translation
+@@ -42,15 +49,15 @@
+ 	ldrb	w21, [x19, #24]
+ 	.endm
+ 
+-	.private_extern _uml_arm64_jit_a32_enter
+-	.globl	_uml_arm64_jit_a32_enter
+-_uml_arm64_jit_a32_enter:
++	JIT_PRIVATE(CSYM(uml_arm64_jit_a32_enter))
++	.globl	CSYM(uml_arm64_jit_a32_enter)
++CSYM(uml_arm64_jit_a32_enter):
+ 	UML_A32_FRAME
+ 	br	x3
+ 
+-	.private_extern _uml_arm64_jit_a32_enter_kept
+-	.globl	_uml_arm64_jit_a32_enter_kept
+-_uml_arm64_jit_a32_enter_kept:
++	JIT_PRIVATE(CSYM(uml_arm64_jit_a32_enter_kept))
++	.globl	CSYM(uml_arm64_jit_a32_enter_kept)
++CSYM(uml_arm64_jit_a32_enter_kept):
+ 	UML_A32_FRAME
+ 	mov	x16, x3
+ 	ldp	x3, x4, [x15, #0]
+@@ -63,9 +70,9 @@ _uml_arm64_jit_a32_enter_kept:
+ 	ldr	x28, [x15, #112]
+ 	br	x16
+ 
+-	.private_extern _uml_arm64_jit_a32_leave
+-	.globl	_uml_arm64_jit_a32_leave
+-_uml_arm64_jit_a32_leave:
++	JIT_PRIVATE(CSYM(uml_arm64_jit_a32_leave))
++	.globl	CSYM(uml_arm64_jit_a32_leave)
++CSYM(uml_arm64_jit_a32_leave):
+ 	str	x20, [x19]
+ 	ldp	x19, x20, [sp, #48]
+ 	ldr	x21, [sp, #40]
+@@ -75,3 +82,7 @@ _uml_arm64_jit_a32_leave:
+ 	ldr	x28, [sp, #112]
+ 	ldp	x29, x30, [sp], #128
+ 	ret
++
++#ifdef __ELF__
++	.section .note.GNU-stack,"",%progbits
++#endif
+diff --git a/darwin/cpu/arm64/jit/jit_compile_arena.hpp b/darwin/cpu/arm64/jit/jit_compile_arena.hpp
+index 679006102237d2f92bea581d69475ac0e561d3f0..bbc855b98b2885f58fb09de9f218c0a72d50b645 100644
+--- a/darwin/cpu/arm64/jit/jit_compile_arena.hpp
++++ b/darwin/cpu/arm64/jit/jit_compile_arena.hpp
+@@ -34,7 +34,7 @@ public:
+   explicit CompileArena(std::size_t capacity)
+       : storage_{capacity == 0
+                      ? nullptr
+-                     : std::make_unique_for_overwrite<std::byte[]>(capacity)},
++                     : new std::byte[capacity]},
+         capacity_{capacity} {}
+ 
+   CompileArena(const CompileArena &) = delete;
+diff --git a/darwin/cpu/arm64/jit/jit_compiler_families.cpp b/darwin/cpu/arm64/jit/jit_compiler_families.cpp
+index 2f841ea2822138c7b8aa504f1ec970982c93034a..c423fcbc58180f2e721030f98f929ece97e352fd 100644
+--- a/darwin/cpu/arm64/jit/jit_compiler_families.cpp
++++ b/darwin/cpu/arm64/jit/jit_compiler_families.cpp
+@@ -47,15 +47,17 @@ void JitCompilerFamilies::attach_indirect_link_resolver(
+ 
+ bool JitCompilerFamilies::gpr_slots_unbound() const noexcept {
+   return gpr_cache_enabled_ &&
+-         std::ranges::all_of(gpr_slots_, [](const auto &slot) {
+-           return slot.guest == unbound_guest;
+-         });
++         std::all_of(gpr_slots_.begin(), gpr_slots_.end(),
++                     [](const auto &slot) {
++                       return slot.guest == unbound_guest;
++                     });
+ }
+ 
+ bool JitCompilerFamilies::no_gprs_bound() const noexcept {
+-  return std::ranges::all_of(gpr_slots_, [](const auto &slot) {
+-    return slot.guest == unbound_guest;
+-  });
++  return std::all_of(gpr_slots_.begin(), gpr_slots_.end(),
++                     [](const auto &slot) {
++                       return slot.guest == unbound_guest;
++                     });
+ }
+ 
+ void JitCompilerFamilies::begin_scratch_gpr_window() noexcept {
+diff --git a/darwin/cpu/arm64/jit/jit_executor.hpp b/darwin/cpu/arm64/jit/jit_executor.hpp
+index 0e0ab1cbfbcb5ce70e80f9bd2ffd8a8fc909d149..d5eb67699a90af1187dd3aec0838597526965e64 100644
+--- a/darwin/cpu/arm64/jit/jit_executor.hpp
++++ b/darwin/cpu/arm64/jit/jit_executor.hpp
+@@ -272,6 +272,10 @@ public:
+ 	 * and run_block() fail-closes if called directly despite that result.
+ 	 */
+ 	[[nodiscard]] bool budget_admitted() const noexcept;
++	/* False when an executable arena could not be mapped. An executor with
++	 * this result owns no usable code memory; callers must not select it.
++	 */
++	[[nodiscard]] bool valid() const noexcept;
+ #if UML_JIT_RUNTIME_DIAGNOSTICS
+ 	[[nodiscard]] JitCacheValidationDiagnostics
+ 	cache_validation_diagnostics() const noexcept;
+diff --git a/darwin/cpu/arm64/jit/jit_executor_internal.hpp b/darwin/cpu/arm64/jit/jit_executor_internal.hpp
+index cf67bd1363b194cd97a5c1d80e962b36d8f07216..3cc39ece130f19285588d9fd04c03127a27158e4 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_internal.hpp
++++ b/darwin/cpu/arm64/jit/jit_executor_internal.hpp
+@@ -104,6 +104,7 @@ public:
+   [[nodiscard]] bool fault_alignment() const noexcept;
+   [[nodiscard]] std::uint32_t floating_point_syndrome() const noexcept;
+   [[nodiscard]] bool budget_admitted() const noexcept;
++  [[nodiscard]] bool valid() const noexcept;
+ #if UML_JIT_RUNTIME_DIAGNOSTICS
+   [[nodiscard]] JitCacheValidationDiagnostics
+   cache_validation_diagnostics() const noexcept;
+diff --git a/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp b/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
+index 8448e9dd35c48273672b6971091321d24b1059e4..8f88b0461f8769d9c94ed8f2cf955be2862e6b33 100644
+--- a/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
++++ b/darwin/cpu/arm64/jit/jit_executor_lifecycle.cpp
+@@ -39,8 +39,7 @@ JitExecutor::Implementation::Implementation(
+       saved_words_capacity_{geometry_.saved_guest_word_bytes() /
+                             sizeof(std::uint32_t)},
+ #endif
+-      saved_words_{std::make_unique_for_overwrite<std::uint32_t[]>(
+-          saved_words_capacity_)},
++      saved_words_{new std::uint32_t[saved_words_capacity_]},
+       empty_link_{.guest_pc = 1},
+ #if UML_JIT_RUNTIME_DIAGNOSTICS
+       links_{diagnostic_table_capacity(diagnostics.direct_link_capacity,
+@@ -223,6 +222,11 @@ JitExecutor::Implementation::budget_admitted() const noexcept {
+   return cache_lease_.admitted();
+ }
+ 
++[[nodiscard]] bool JitExecutor::Implementation::valid() const noexcept {
++  return arena_.valid() && tracked_store_arena_.valid() &&
++         single_instruction_arena_.valid();
++}
++
+ #if UML_JIT_RUNTIME_DIAGNOSTICS
+ [[nodiscard]] JitCacheValidationDiagnostics
+ JitExecutor::Implementation::cache_validation_diagnostics() const noexcept {
+@@ -354,6 +358,10 @@ bool JitExecutor::budget_admitted() const noexcept {
+   return implementation_ != nullptr;
+ }
+ 
++bool JitExecutor::valid() const noexcept {
++  return implementation_ != nullptr && implementation_->valid();
++}
++
+ #if UML_JIT_RUNTIME_DIAGNOSTICS
+ JitCacheValidationDiagnostics
+ JitExecutor::cache_validation_diagnostics() const noexcept {
+diff --git a/darwin/cpu/arm64/jit/jit_linking.cpp b/darwin/cpu/arm64/jit/jit_linking.cpp
+index 195eca9a21c535935c4a3368b587864a61dadba3..705ce04cacb5430f413188506727f08b039cdd70 100644
+--- a/darwin/cpu/arm64/jit/jit_linking.cpp
++++ b/darwin/cpu/arm64/jit/jit_linking.cpp
+@@ -96,8 +96,8 @@ JitBlockLinkTable::JitBlockLinkTable(std::size_t capacity)
+   if (capacity_ != 0 && allocation_bytes(capacity_) == 0)
+     throw std::length_error{"JIT block-link table is too large"};
+   if (index_capacity_ != 0) {
+-    index_ =
+-        std::make_unique_for_overwrite<JitBlockLink *[]>(index_capacity_);
++    index_ = std::unique_ptr<JitBlockLink *[]>(
++        new JitBlockLink *[index_capacity_]);
+     std::fill_n(index_.get(), index_capacity_, nullptr);
+     records_ = allocate_records<JitBlockLink>(capacity_);
+   }
+@@ -175,7 +175,8 @@ JitIndirectLinkTable::JitIndirectLinkTable(
+   if (capacity_ != 0 && allocation_bytes(capacity_) == 0)
+     throw std::length_error{"JIT indirect-link table is too large"};
+   if (index_capacity_ != 0) {
+-    index_ = std::make_unique_for_overwrite<std::uint32_t[]>(index_capacity_);
++    index_ = std::unique_ptr<std::uint32_t[]>(
++        new std::uint32_t[index_capacity_]);
+     std::fill_n(index_.get(), index_capacity_, std::uint32_t{0});
+     records_ = allocate_records<JitIndirectLink>(capacity_);
+   }
+diff --git a/darwin/cpu/arm64/jit/jit_publication_state.cpp b/darwin/cpu/arm64/jit/jit_publication_state.cpp
+index 7e51b6e96583f35e13ad37aa41e118e2b0a32c6b..7d030c0fa52cd2525b73090b58550edf460f947e 100644
+--- a/darwin/cpu/arm64/jit/jit_publication_state.cpp
++++ b/darwin/cpu/arm64/jit/jit_publication_state.cpp
+@@ -46,8 +46,8 @@ bool has_published_jit_store(
+   if (jit_store_overflow_count.load(std::memory_order_acquire) == 0)
+     return false;
+   std::scoped_lock lock{jit_store_participants_mutex};
+-  return std::ranges::any_of(
+-      jit_store_participants,
++  return std::any_of(
++      jit_store_participants.begin(), jit_store_participants.end(),
+       [excluded](const JitStoreParticipant *participant) {
+         return participant != excluded &&
+                participant->published_ == &participant->local_ &&
+@@ -96,7 +96,8 @@ void register_jit_store_participant(JitStoreParticipant &participant) {
+   /* Implementations register exactly once in their constructor. Treat a
+    * repeated registration as the same lifetime instead of inserting a second
+    * raw pointer which a single destructor could leave stale. */
+-  if (std::ranges::find(jit_store_participants, &participant) !=
++  if (std::find(jit_store_participants.begin(),
++                jit_store_participants.end(), &participant) !=
+       jit_store_participants.end())
+     return;
+   jit_store_participants.push_back(&participant);
+@@ -132,7 +133,8 @@ void register_jit_store_participant(JitStoreParticipant &participant) {
+ void unregister_jit_store_participant(JitStoreParticipant &participant) {
+   std::scoped_lock lock{jit_store_participants_mutex};
+   const auto found =
+-      std::ranges::find(jit_store_participants, &participant);
++      std::find(jit_store_participants.begin(),
++                jit_store_participants.end(), &participant);
+   if (found == jit_store_participants.end())
+     return;
+   jit_store_participants.erase(found);
+diff --git a/darwin/cpu/arm64/jit/jit_semantic_memory.cpp b/darwin/cpu/arm64/jit/jit_semantic_memory.cpp
+index 87bc25bfe5a88db7e006c87a45073c73b529833f..68def3adf544ef8db29fd9d8f3a7bb447abc1ce1 100644
+--- a/darwin/cpu/arm64/jit/jit_semantic_memory.cpp
++++ b/darwin/cpu/arm64/jit/jit_semantic_memory.cpp
+@@ -548,8 +548,7 @@ uml_arm64_jit_execute_pair(CpuState *cpu, Tlb *tlb,
+  */
+ template <typename Integer>
+ [[nodiscard]] std::uint64_t ordered_load_at(void *pointer) noexcept {
+-  return std::atomic_ref<Integer>{*static_cast<Integer *>(pointer)}.load(
+-      std::memory_order_seq_cst);
++  return __atomic_load_n(static_cast<Integer *>(pointer), __ATOMIC_SEQ_CST);
+ }
+ 
+ [[nodiscard]] bool ordered_access_is_atomic(const void *pointer,
+diff --git a/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp b/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp
+index c1350807925c59652842d86bdc787dbf1fcf5f49..282fe0487e57d33cd3126ab02de14bb9001adbb6 100644
+--- a/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp
++++ b/darwin/cpu/arm64/jit/jit_semantic_reservation.cpp
+@@ -104,21 +104,33 @@ void reservation_store(CpuState &writer, std::uintptr_t key) noexcept
+ 		writer.exclusive_version = before + 1;
+ }
+ 
++[[nodiscard]] constexpr int host_memory_order(std::memory_order order) noexcept
++{
++	switch (order) {
++	case std::memory_order_relaxed: return __ATOMIC_RELAXED;
++	case std::memory_order_consume: return __ATOMIC_CONSUME;
++	case std::memory_order_acquire: return __ATOMIC_ACQUIRE;
++	case std::memory_order_release: return __ATOMIC_RELEASE;
++	case std::memory_order_acq_rel: return __ATOMIC_ACQ_REL;
++	case std::memory_order_seq_cst: return __ATOMIC_SEQ_CST;
++	}
++	return __ATOMIC_SEQ_CST;
++}
++
+ template<typename Integer>
+ [[nodiscard]] std::uint64_t atomic_load_at(
+ 	std::byte *pointer, std::memory_order order) noexcept
+ {
+-	auto &value = *reinterpret_cast<Integer *>(pointer);
+-	return std::atomic_ref<Integer>{value}.load(order);
++	return __atomic_load_n(reinterpret_cast<Integer *>(pointer),
++		host_memory_order(order));
+ }
+ 
+ template<typename Integer>
+ void atomic_store_at(std::byte *pointer, std::uint64_t value,
+ 			     std::memory_order order) noexcept
+ {
+-	auto &destination = *reinterpret_cast<Integer *>(pointer);
+-	std::atomic_ref<Integer>{destination}.store(
+-		static_cast<Integer>(value), order);
++	__atomic_store_n(reinterpret_cast<Integer *>(pointer),
++		static_cast<Integer>(value), host_memory_order(order));
+ }
+ 
+ template<typename Integer>
+@@ -126,11 +138,10 @@ template<typename Integer>
+ 	std::uint64_t compare, std::uint64_t replacement,
+ 	std::memory_order success_order, std::memory_order failure_order) noexcept
+ {
+-	auto &value = *reinterpret_cast<Integer *>(pointer);
+ 	auto expected = static_cast<Integer>(compare);
+-	(void)std::atomic_ref<Integer>{value}.compare_exchange_strong(
+-		expected, static_cast<Integer>(replacement), success_order,
+-		failure_order);
++	(void)__atomic_compare_exchange_n(reinterpret_cast<Integer *>(pointer),
++		&expected, static_cast<Integer>(replacement), false,
++		host_memory_order(success_order), host_memory_order(failure_order));
+ 	return expected;
+ }
+ 
+@@ -532,9 +543,8 @@ template<typename Integer>
+ [[nodiscard]] std::uint64_t atomic_rmw_at(std::byte *pointer,
+ 	unsigned operation, std::uint64_t operand, std::memory_order order) noexcept
+ {
+-	auto &value = *reinterpret_cast<Integer *>(pointer);
+-	auto reference = std::atomic_ref<Integer>{value};
+-	auto expected = reference.load(std::memory_order_relaxed);
++	auto *value = reinterpret_cast<Integer *>(pointer);
++	auto expected = __atomic_load_n(value, __ATOMIC_RELAXED);
+ 	const auto failure_order = order == std::memory_order_acquire ||
+ 		order == std::memory_order_acq_rel ? std::memory_order_acquire :
+ 		std::memory_order_relaxed;
+@@ -542,8 +552,8 @@ template<typename Integer>
+ 		const auto observed = expected;
+ 		const auto desired = static_cast<Integer>(atomic_operation_result(
+ 			operation, observed, operand, sizeof(Integer)));
+-		if (reference.compare_exchange_weak(
+-				expected, desired, order, failure_order))
++		if (__atomic_compare_exchange_n(value, &expected, desired, true,
++				host_memory_order(order), host_memory_order(failure_order)))
+ 			return observed;
+ 	}
+ }
+diff --git a/darwin/cpu/arm64/jit/jit_sme_transition.S b/darwin/cpu/arm64/jit/jit_sme_transition.S
+index f20291e9397910cc6eade68b51f03e09c4764d1d..582d35a11a8e82d48b38884fabde6dbdce44f361 100644
+--- a/darwin/cpu/arm64/jit/jit_sme_transition.S
++++ b/darwin/cpu/arm64/jit/jit_sme_transition.S
+@@ -1,5 +1,14 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "cpu/arm64/layout/assembly_offsets.h"
++#include "cpu/arm64/layout/assembly_symbols.h"
++
++#ifndef JIT_PRIVATE
++#ifdef __ELF__
++#define JIT_PRIVATE(name) .hidden name
++#else
++#define JIT_PRIVATE(name) .private_extern name
++#endif
++#endif
+ 
+ /*
+  * Host streaming-mode transitions for SM=1 JIT translations. Guest Z, P,
+@@ -57,9 +66,9 @@
+  * guest's FPCR.
+  */
+ 	.p2align	2
+-	.private_extern _uml_arm64_jit_sme_enter
+-	.globl	_uml_arm64_jit_sme_enter
+-_uml_arm64_jit_sme_enter:
++	JIT_PRIVATE(CSYM(uml_arm64_jit_sme_enter))
++	.globl	CSYM(uml_arm64_jit_sme_enter)
++CSYM(uml_arm64_jit_sme_enter):
+ 	mrs	x10, fpsr
+ 	tbz	w9, #JIT_SME_HOST_ZA_BIT, 1f
+ 	smstart
+@@ -165,9 +174,9 @@ _uml_arm64_jit_sme_enter:
+  * instructions.
+  */
+ 	.p2align	2
+-	.private_extern _uml_arm64_jit_sme_leave
+-	.globl	_uml_arm64_jit_sme_leave
+-_uml_arm64_jit_sme_leave:
++	JIT_PRIVATE(CSYM(uml_arm64_jit_sme_leave))
++	.globl	CSYM(uml_arm64_jit_sme_leave)
++CSYM(uml_arm64_jit_sme_leave):
+ 	ldrb	w9, [x15, #UML_ARM64_CPU_SME_HOST_MODE]
+ 	cbz	w9, 4f
+ 	mrs	x10, fpsr
+diff --git a/darwin/cpu/arm64/jit/jit_tlb_translate.S b/darwin/cpu/arm64/jit/jit_tlb_translate.S
+index 529c7956a362a3fa665f6637e240c54f9673acb5..efabba5c223755142c361a62c5421824f5cb41e7 100644
+--- a/darwin/cpu/arm64/jit/jit_tlb_translate.S
++++ b/darwin/cpu/arm64/jit/jit_tlb_translate.S
+@@ -1,6 +1,13 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "cpu/arm64/layout/assembly_offsets.h"
+ #include "cpu/arm64/layout/tlb_victim.h"
++#include "cpu/arm64/layout/assembly_symbols.h"
++
++#ifdef __ELF__
++#define JIT_PRIVATE(name) .hidden name
++#else
++#define JIT_PRIVATE(name) .private_extern name
++#endif
+ 
+ /* Keep the rare bridge coupled to the verified neutral ABI, not to gadget
+  * implementation headers.  C++ static assertions live in assembly_layout.hpp. */
+@@ -25,9 +32,9 @@
+ 
+ 	.text
+ 	.p2align	2
+-	.private_extern _uml_arm64_jit_tlb_translate_preserving
+-	.globl	_uml_arm64_jit_tlb_translate_preserving
+-_uml_arm64_jit_tlb_translate_preserving:
++	JIT_PRIVATE(CSYM(uml_arm64_jit_tlb_translate_preserving))
++	.globl	CSYM(uml_arm64_jit_tlb_translate_preserving)
++CSYM(uml_arm64_jit_tlb_translate_preserving):
+ 	/*
+ 	 * x0 = the TLB, x1 = the address, w2 = 0 for a read.  The caller has
+ 	 * found that the access stays in one page.  A read that the displaced
+@@ -85,7 +92,7 @@ Lwalk:
+ 	msr	fpcr, x10
+ 	msr	fpsr, x11
+ 1:
+-	bl	_uml_arm64_jit_tlb_translate
++	bl	CSYM(uml_arm64_jit_tlb_translate)
+ 
+ 	ldp	q4, q5, [sp, #464]
+ 	ldp	q2, q3, [sp, #432]
+diff --git a/darwin/cpu/arm64/jit/v2/v2_trampolines.S b/darwin/cpu/arm64/jit/v2/v2_trampolines.S
+index 95a8ec1fa8a355a9c59e8dfe67735d1afb0d4406..f8254a18075e25f0f018f0de1a71048e98cd4da0 100644
+--- a/darwin/cpu/arm64/jit/v2/v2_trampolines.S
++++ b/darwin/cpu/arm64/jit/v2/v2_trampolines.S
+@@ -1,8 +1,15 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "cpu/arm64/layout/assembly_offsets.h"
+ #include "cpu/arm64/layout/tlb_victim.h"
++#include "cpu/arm64/layout/assembly_symbols.h"
+ #include "cpu/arm64/jit/v2/v2_layout.h"
+ 
++#ifdef __ELF__
++#define JIT_PRIVATE(name) .hidden name
++#else
++#define JIT_PRIVATE(name) .private_extern name
++#endif
++
+ /*
+  * The entry and the exits of the v2 A64 backend.
+  *
+@@ -132,9 +139,9 @@
+ 
+ 	.text
+ 	.p2align	4
+-	.private_extern _uml_arm64_jit_v2_enter
+-	.globl	_uml_arm64_jit_v2_enter
+-_uml_arm64_jit_v2_enter:
++	JIT_PRIVATE(CSYM(uml_arm64_jit_v2_enter))
++	.globl	CSYM(uml_arm64_jit_v2_enter)
++CSYM(uml_arm64_jit_v2_enter):
+ 	sub	sp, sp, #UML_V2_FRAME_BYTES
+ 	stp	x29, x30, [sp]
+ 	mov	x29, sp
+@@ -226,9 +233,9 @@ _uml_arm64_jit_v2_enter:
+  * entries, which the assembler resolves.
+  */
+ 	.p2align	4
+-	.private_extern _uml_arm64_jit_v2_thunk
+-	.globl	_uml_arm64_jit_v2_thunk
+-_uml_arm64_jit_v2_thunk:
++	JIT_PRIVATE(CSYM(uml_arm64_jit_v2_thunk))
++	.globl	CSYM(uml_arm64_jit_v2_thunk)
++CSYM(uml_arm64_jit_v2_thunk):
+ /* x26 = the guest PC, x27 = the patch word of the site the unit left by. */
+ Lv2_exit_link:
+ 	ldr	x28, [sp, #UML_V2_SLOT_CTX]
+@@ -697,16 +704,20 @@ Lv2_mops_link:
+ Lv2_thunk_end:
+ 
+ 	.p2align	2
+-	.private_extern _uml_arm64_jit_v2_thunk_layout
+-	.globl	_uml_arm64_jit_v2_thunk_layout
+-_uml_arm64_jit_v2_thunk_layout:
+-	.long	Lv2_thunk_end - _uml_arm64_jit_v2_thunk
+-	.long	Lv2_exit_continued - _uml_arm64_jit_v2_thunk
+-	.long	Lv2_exit_system_call - _uml_arm64_jit_v2_thunk
+-	.long	Lv2_exit_memory_fault - _uml_arm64_jit_v2_thunk
+-	.long	Lv2_exit_illegal - _uml_arm64_jit_v2_thunk
+-	.long	Lv2_exit_breakpoint - _uml_arm64_jit_v2_thunk
+-	.long	Lv2_mem_slow - _uml_arm64_jit_v2_thunk
+-	.long	Lv2_exit_link - _uml_arm64_jit_v2_thunk
+-	.long	Lv2_exit_indirect - _uml_arm64_jit_v2_thunk
+-	.long	Lv2_mops_guard - _uml_arm64_jit_v2_thunk
++	JIT_PRIVATE(CSYM(uml_arm64_jit_v2_thunk_layout))
++	.globl	CSYM(uml_arm64_jit_v2_thunk_layout)
++CSYM(uml_arm64_jit_v2_thunk_layout):
++	.long	Lv2_thunk_end - CSYM(uml_arm64_jit_v2_thunk)
++	.long	Lv2_exit_continued - CSYM(uml_arm64_jit_v2_thunk)
++	.long	Lv2_exit_system_call - CSYM(uml_arm64_jit_v2_thunk)
++	.long	Lv2_exit_memory_fault - CSYM(uml_arm64_jit_v2_thunk)
++	.long	Lv2_exit_illegal - CSYM(uml_arm64_jit_v2_thunk)
++	.long	Lv2_exit_breakpoint - CSYM(uml_arm64_jit_v2_thunk)
++	.long	Lv2_mem_slow - CSYM(uml_arm64_jit_v2_thunk)
++	.long	Lv2_exit_link - CSYM(uml_arm64_jit_v2_thunk)
++	.long	Lv2_exit_indirect - CSYM(uml_arm64_jit_v2_thunk)
++	.long	Lv2_mops_guard - CSYM(uml_arm64_jit_v2_thunk)
++
++#ifdef __ELF__
++	.section .note.GNU-stack,"",%progbits
++#endif

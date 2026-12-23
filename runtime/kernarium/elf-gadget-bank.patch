@@ -1,0 +1,462 @@
+diff --git a/darwin/cpu/arm64/gadgets/engine.S b/darwin/cpu/arm64/gadgets/engine.S
+index bf73cb15548396adcef53e81a1f43275758b38cb..a4c8b5f5eb03a08ebd5af1e64462efcc6ef8dba8 100644
+--- a/darwin/cpu/arm64/gadgets/engine.S
++++ b/darwin/cpu/arm64/gadgets/engine.S
+@@ -34,17 +34,29 @@
+  * part.
+  * The names are the arm64 engine's own, so the x86-64 engine's sections never
+  * interleave with them in an image that carries both. */
+-#define GADGET_SECTION_BANK __TEXT,__a64_bank,regular,pure_instructions
+-#define GADGET_SECTION_FORWARD __TEXT,__a64_forward,regular,pure_instructions
+-#define GADGET_SECTION_VECTOR_FORWARD __TEXT,__a64_vforward,regular,pure_instructions
+-#define GADGET_SECTION_COLD __TEXT,__a64_cold,regular,pure_instructions
+-#define GADGET_SECTION_AFP __TEXT,__a64_afp,regular,pure_instructions
+-#define GADGET_SECTION_VENEER __TEXT,__a64_veneer,regular,pure_instructions
+-#define GADGET_SECTION_SME __TEXT,__a64_sme,regular,pure_instructions
+-#define GADGET_SECTION_A32_BANK __TEXT,__a32_bank,regular,pure_instructions
+-#define GADGET_SECTION_A32_COLD __TEXT,__a32_cold,regular,pure_instructions
+-#define GADGET_SECTION_A32_VENEER __TEXT,__a32_veneer,regular,pure_instructions
+-#define GADGET_SECTION_RUNS __TEXT,__a64_runs,regular,pure_instructions
++#include "../layout/assembly_symbols.h"
++
++#ifdef __ELF__
++#define GADGET_CODE_SECTION(name) .text.uml_gadget.name,"ax",%progbits
++#define GADGET_TABLE_SECTION(name) .data.rel.ro.name,"aw",%progbits
++#define GADGET_PRIVATE(name) .globl name; .hidden name
++#else
++#define GADGET_CODE_SECTION(name) __TEXT,name,regular,pure_instructions
++#define GADGET_TABLE_SECTION(name) __DATA_CONST,name
++#define GADGET_PRIVATE(name) .private_extern name
++#endif
++
++#define GADGET_SECTION_BANK GADGET_CODE_SECTION(__a64_bank)
++#define GADGET_SECTION_FORWARD GADGET_CODE_SECTION(__a64_forward)
++#define GADGET_SECTION_VECTOR_FORWARD GADGET_CODE_SECTION(__a64_vforward)
++#define GADGET_SECTION_COLD GADGET_CODE_SECTION(__a64_cold)
++#define GADGET_SECTION_AFP GADGET_CODE_SECTION(__a64_afp)
++#define GADGET_SECTION_VENEER GADGET_CODE_SECTION(__a64_veneer)
++#define GADGET_SECTION_SME GADGET_CODE_SECTION(__a64_sme)
++#define GADGET_SECTION_A32_BANK GADGET_CODE_SECTION(__a32_bank)
++#define GADGET_SECTION_A32_COLD GADGET_CODE_SECTION(__a32_cold)
++#define GADGET_SECTION_A32_VENEER GADGET_CODE_SECTION(__a32_veneer)
++#define GADGET_SECTION_RUNS GADGET_CODE_SECTION(__a64_runs)
+ 
+ /* Unreachable bytes ahead of each part's first entry, which set the part's
+  * 64-byte phase. The bank's phase is the one the iPad measured fastest with
+@@ -64,19 +76,18 @@
+ #define GADGET_PHASE_A32_VENEER 0
+ #define GADGET_PHASE_RUNS 0
+ 
+-/* Zero-size bounds of each part, for the guest sampler's PC test. CSYM() is
+- * not defined until core_integer.inc. */
++/* Zero-size bounds of each part, for layout checks and the guest sampler. */
+ .macro gadget_bank_bound name
+-	.globl _\name
+-_\name:
++	.globl CSYM(\name)
++CSYM(\name):
+ .endm
+ 
+ /* The start of one part: its boundary, a private label at offset 0 that the
+  * order file names, and the phase pad. */
+ .macro gadget_region_start part, alignment, phase
+ 	.p2align \alignment
+-	.private_extern _uml_arm64_gadget_region_\part
+-_uml_arm64_gadget_region_\part:
++	GADGET_PRIVATE(CSYM(uml_arm64_gadget_region_\part))
++CSYM(uml_arm64_gadget_region_\part):
+ 	.space \phase
+ .endm
+ 
+@@ -116,6 +127,7 @@ _uml_arm64_gadget_region_\part:
+ 	.endif
+ 	gadget_bank_bound uml_arm64_gadget_veneer_section_\edge
+ 	.popsection
++#if !UML_GADGET_A64_ONLY
+ 	.pushsection GADGET_SECTION_SME
+ 	.ifc \edge,begin
+ 	gadget_region_start sme, 6, GADGET_PHASE_SME
+@@ -140,6 +152,7 @@ _uml_arm64_gadget_region_\part:
+ 	.endif
+ 	gadget_bank_bound uml_arm64_gadget_a32_veneer_section_\edge
+ 	.popsection
++#endif
+ 	.pushsection GADGET_SECTION_RUNS
+ 	.ifc \edge,begin
+ 	gadget_region_start runs, 6, GADGET_PHASE_RUNS
+@@ -162,7 +175,7 @@ _uml_arm64_gadget_region_\part:
+ 	.ifndef Lveneer_\symbol
+ 	.pushsection GADGET_SECTION_VENEER
+ Lveneer_\symbol:
+-	b _\symbol
++	b CSYM(\symbol)
+ 	.popsection
+ 	.endif
+ 	.if Lsme_twin
+@@ -199,10 +212,12 @@ Lveneer_\symbol:
+ #include "engine/return_x30.inc"
+ /* Only into the run part, after every other part. */
+ #include "engine/run_heads.inc"
++#if !UML_GADGET_A64_ONLY
+ /* Only into the SME part, after every base part's code. */
+ #include "engine/sme.inc"
+ /* Only into the AArch32 part's sections, after every part before it. */
+ #include "engine/a32.inc"
++#endif
+ /* Only into the run part, behind the run heads, so no established gadget
+  * moves. */
+ #include "engine/same_base.inc"
+@@ -222,3 +237,7 @@ Lgadget_chain_limit_exit:
+ 	.popsection
+ 	afp_twin_table_end
+ 	gadget_bank_bounds end
++
++#ifdef __ELF__
++	.section .note.GNU-stack,"",%progbits
++#endif
+diff --git a/darwin/cpu/arm64/gadgets/engine/a32.inc b/darwin/cpu/arm64/gadgets/engine/a32.inc
+index a88cede5f9a8e8289724c01050cfb1f0e90cdc12..f4a2ad82fc54dfafc59289babb327406f060eb6d 100644
+--- a/darwin/cpu/arm64/gadgets/engine/a32.inc
++++ b/darwin/cpu/arm64/gadgets/engine/a32.inc
+@@ -62,7 +62,7 @@ CSYM(uml_arm64_gadget_\name):
+ 	.ifndef La32veneer_\symbol
+ 	.pushsection GADGET_SECTION_A32_VENEER
+ La32veneer_\symbol:
+-	b _\symbol
++	b CSYM(\symbol)
+ 	.popsection
+ 	.endif
+ 	bl La32veneer_\symbol
+diff --git a/darwin/cpu/arm64/gadgets/engine/afp_twin.inc b/darwin/cpu/arm64/gadgets/engine/afp_twin.inc
+index 770235b966e3c08b58d8d9bc51d3ec7daf92927c..6eaa6598b7d24d2d32641b5216f6cfb24a376674 100644
+--- a/darwin/cpu/arm64/gadgets/engine/afp_twin.inc
++++ b/darwin/cpu/arm64/gadgets/engine/afp_twin.inc
+@@ -9,7 +9,7 @@
+  * so no established entry moves and other hosts translate exactly as before.
+  * Each row of the table below maps one entry, or one equal-stride
+  * fixed-point table, to its twin. */
+-.pushsection __DATA_CONST,__gadget_afp
++.pushsection GADGET_TABLE_SECTION(__gadget_afp)
+ .p2align 3
+ .globl CSYM(uml_arm64_afp_twin_begin)
+ CSYM(uml_arm64_afp_twin_begin):
+@@ -25,7 +25,7 @@ CSYM(uml_arm64_afp_twin_begin):
+ 
+ /* Entries [base_begin, base_end) run as [twin_begin, twin_end). */
+ .macro afp_twin_row base_begin, base_end, twin_begin, twin_end
+-	.pushsection __DATA_CONST,__gadget_afp
++	.pushsection GADGET_TABLE_SECTION(__gadget_afp)
+ 	.quad \base_begin, \base_end, \twin_begin, \twin_end
+ 	.popsection
+ .endm
+@@ -52,7 +52,7 @@ CSYM(uml_arm64_afp_twin_begin):
+ .endm
+ 
+ .macro afp_twin_table_end
+-	.pushsection __DATA_CONST,__gadget_afp
++	.pushsection GADGET_TABLE_SECTION(__gadget_afp)
+ 	.globl CSYM(uml_arm64_afp_twin_end)
+ CSYM(uml_arm64_afp_twin_end):
+ 	.popsection
+diff --git a/darwin/cpu/arm64/gadgets/engine/core_integer.inc b/darwin/cpu/arm64/gadgets/engine/core_integer.inc
+index a36acc20e06d66dc0d505e460ccd7c144133e538..3f3b62a13bf71feab75ac35574957884521f18cb 100644
+--- a/darwin/cpu/arm64/gadgets/engine/core_integer.inc
++++ b/darwin/cpu/arm64/gadgets/engine/core_integer.inc
+@@ -10,9 +10,9 @@
+ 
+ /* Apple Silicon exposes the Armv8 CRC and cryptographic extensions. Keep the
+  * assembler aware of them so extension-backed gadgets can use native ops. */
++#ifndef __ELF__
+ .arch armv8.6-a+crc+crypto+sha3+rcpc+i8mm+fp16
+-
+-#define CSYM(symbol) _##symbol
++#endif
+ 
+ _vcpu .req x1
+ _swtlb .req x2
+diff --git a/darwin/cpu/arm64/gadgets/engine/generate_a32.py b/darwin/cpu/arm64/gadgets/engine/generate_a32.py
+index 042b173849722d5002e89f373627d7d63dafb457..b2e8299e6b234cacfabd64c6ee59335ea612e5af 100644
+--- a/darwin/cpu/arm64/gadgets/engine/generate_a32.py
++++ b/darwin/cpu/arm64/gadgets/engine/generate_a32.py
+@@ -1582,7 +1582,7 @@ def write_assembly(path: Path, asm: Assembly, hand: list[str]) -> None:
+     ]
+     out += asm.text
+     out += [
+-        ".pushsection __DATA_CONST,__gadget_a32",
++        ".pushsection GADGET_TABLE_SECTION(__gadget_a32)",
+         ".p2align 3",
+         ".globl CSYM(uml_arm64_a32_gadgets)",
+         "CSYM(uml_arm64_a32_gadgets):",
+diff --git a/darwin/cpu/arm64/gadgets/engine/generate_streaming.py b/darwin/cpu/arm64/gadgets/engine/generate_streaming.py
+index 5ad13ea55a4ad53676e38f4a9b0b7c2d8d81915f..8529705dafa8e42b386b8b7f347d81c929210771 100644
+--- a/darwin/cpu/arm64/gadgets/engine/generate_streaming.py
++++ b/darwin/cpu/arm64/gadgets/engine/generate_streaming.py
+@@ -1008,7 +1008,7 @@ def render_assembly(forms: list) -> str:
+         "\t.globl CSYM(uml_arm64_gadget_sm_generated_end)",
+         "CSYM(uml_arm64_gadget_sm_generated_end):",
+         "",
+-        ".pushsection __DATA_CONST,__gadget_sme",
++        ".pushsection GADGET_TABLE_SECTION(__gadget_sme)",
+         "\t.p2align 3",
+         "\t.globl CSYM(uml_arm64_gadget_sm_generated_entries)",
+         "CSYM(uml_arm64_gadget_sm_generated_entries):",
+@@ -1403,7 +1403,7 @@ def render_memory_assembly(kinds: list) -> str:
+         "\t.globl CSYM(uml_arm64_gadget_sm_memory_end)",
+         "CSYM(uml_arm64_gadget_sm_memory_end):",
+         "",
+-        ".pushsection __DATA_CONST,__gadget_sme",
++        ".pushsection GADGET_TABLE_SECTION(__gadget_sme)",
+         "\t.p2align 3",
+         "\t.globl CSYM(uml_arm64_gadget_sm_memory_entries)",
+         "CSYM(uml_arm64_gadget_sm_memory_entries):",
+diff --git a/darwin/cpu/arm64/gadgets/engine/inplace_extended.inc b/darwin/cpu/arm64/gadgets/engine/inplace_extended.inc
+index caf71303ab5cb7eb7d58dc8fcfecc3689ebbd368..3be6ae534e6e882c4e23c7def5ec1258c42e6faf 100644
+--- a/darwin/cpu/arm64/gadgets/engine/inplace_extended.inc
++++ b/darwin/cpu/arm64/gadgets/engine/inplace_extended.inc
+@@ -238,7 +238,7 @@ simd_fused_inplace_shapes fmls, fmls
+ 	.endr
+ .endm
+ 
+-.pushsection __DATA_CONST,__gadget_inplace
++.pushsection GADGET_TABLE_SECTION(__gadget_inplace)
+ .p2align 3
+ 
+ /* index = ((bits64 * 2 + operation) ... ) see the C++ selectors. */
+diff --git a/darwin/cpu/arm64/gadgets/engine/inplace_immediate.inc b/darwin/cpu/arm64/gadgets/engine/inplace_immediate.inc
+index 4bffc0ab9020bfc74091c24b319827e466737421..2cb45bc177f42c25d50ea94a6b7e9d0e3efec447 100644
+--- a/darwin/cpu/arm64/gadgets/engine/inplace_immediate.inc
++++ b/darwin/cpu/arm64/gadgets/engine/inplace_immediate.inc
+@@ -89,7 +89,7 @@ add_sub_immediate_inplace_modes 1, 1, 1, x_sub_s
+ 	.endr
+ .endm
+ 
+-.pushsection __DATA_CONST,__gadget_inplace
++.pushsection GADGET_TABLE_SECTION(__gadget_inplace)
+ .p2align 3
+ .globl CSYM(uml_arm64_gadget_add_sub_immediate_inplace_table)
+ CSYM(uml_arm64_gadget_add_sub_immediate_inplace_table):
+diff --git a/darwin/cpu/arm64/gadgets/engine/inplace_memory.inc b/darwin/cpu/arm64/gadgets/engine/inplace_memory.inc
+index 0083066e203895edb32702249e8e5090d2940535..7e869ee1a1249879b818864154834daf54781568 100644
+--- a/darwin/cpu/arm64/gadgets/engine/inplace_memory.inc
++++ b/darwin/cpu/arm64/gadgets/engine/inplace_memory.inc
+@@ -58,7 +58,7 @@ scalar_unsigned_inplace_modes 1, 1, load64_unsigned_inplace
+ 	.endr
+ .endm
+ 
+-.pushsection __DATA_CONST,__gadget_inplace
++.pushsection GADGET_TABLE_SECTION(__gadget_inplace)
+ .p2align 3
+ .globl CSYM(uml_arm64_gadget_scalar_unsigned_inplace_table)
+ CSYM(uml_arm64_gadget_scalar_unsigned_inplace_table):
+diff --git a/darwin/cpu/arm64/gadgets/engine/same_base.inc b/darwin/cpu/arm64/gadgets/engine/same_base.inc
+index 9b7d42379f8359a30022a882533375cf2a5dd34a..43eb7decf025627f4eabe7cb8f96f5fa3a691504 100644
+--- a/darwin/cpu/arm64/gadgets/engine/same_base.inc
++++ b/darwin/cpu/arm64/gadgets/engine/same_base.inc
+@@ -574,7 +574,7 @@ sb_vector_pair load128, 1, q, 16
+ 	.quad (\family) | ((\dfields) << 8)
+ .endm
+ 
+-.pushsection __DATA_CONST,__gadget_inplace
++.pushsection GADGET_TABLE_SECTION(__gadget_inplace)
+ .p2align 3
+ .globl CSYM(uml_arm64_gadget_same_base_rows)
+ CSYM(uml_arm64_gadget_same_base_rows):
+diff --git a/darwin/cpu/arm64/gadgets/engine/scalar_contract.inc b/darwin/cpu/arm64/gadgets/engine/scalar_contract.inc
+index 50bb48f80990986924e4c72165eeaf1940f6d862..7851d6cac904bb5e45bb9da39ca9aef22920fabb 100644
+--- a/darwin/cpu/arm64/gadgets/engine/scalar_contract.inc
++++ b/darwin/cpu/arm64/gadgets/engine/scalar_contract.inc
+@@ -30,7 +30,7 @@ _scalar_w16 .req w0
+ .set Lscalar_register16, (3 << 12) | (5 << 6) | 16
+ .set Lscalar_sp, 0x8000 | UML_GADGET_CPU_SP
+ 
+-.pushsection __DATA_CONST,__gadget_scalar
++.pushsection GADGET_TABLE_SECTION(__gadget_scalar)
+ .p2align 3
+ .globl CSYM(uml_arm64_scalar_contract_begin)
+ CSYM(uml_arm64_scalar_contract_begin):
+@@ -83,7 +83,7 @@ CSYM(uml_arm64_scalar_contract_begin):
+  .if \forward == 0
+  gadget \name
+  .set Lscalar_sources\@, ((\first != Lscalar_none) & 1) | (((\second != Lscalar_none) & 1) << 1) | (((\third != Lscalar_none) & 1) << 2)
+- .pushsection __DATA_CONST,__gadget_scalar
++ .pushsection GADGET_TABLE_SECTION(__gadget_scalar)
+  .quad CSYM(uml_arm64_gadget_\name)
+  scalar_pointer \name, 1, Lscalar_sources\@
+  scalar_pointer \name, 2, Lscalar_sources\@
+diff --git a/darwin/cpu/arm64/gadgets/engine/scalar_forwarding.inc b/darwin/cpu/arm64/gadgets/engine/scalar_forwarding.inc
+index d0d2f5ad3eb8c917c924888e2cc75910cb9e9359..6baff43de14392703ae4da7677e7f03125ba6dca 100644
+--- a/darwin/cpu/arm64/gadgets/engine/scalar_forwarding.inc
++++ b/darwin/cpu/arm64/gadgets/engine/scalar_forwarding.inc
+@@ -1,5 +1,5 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+-.pushsection __DATA_CONST,__gadget_scalar
++.pushsection GADGET_TABLE_SECTION(__gadget_scalar)
+ .globl CSYM(uml_arm64_scalar_contract_end)
+ CSYM(uml_arm64_scalar_contract_end):
+ .popsection
+diff --git a/darwin/cpu/arm64/gadgets/engine/sme.inc b/darwin/cpu/arm64/gadgets/engine/sme.inc
+index d075288b0417476e274f3e9d32376264eec3737a..6e1d94943953b0b6ca3ed9b6ea474ab02ba9f3c4 100644
+--- a/darwin/cpu/arm64/gadgets/engine/sme.inc
++++ b/darwin/cpu/arm64/gadgets/engine/sme.inc
+@@ -35,7 +35,7 @@
+  * [begin, end) the builder checks every selected entry against. A base row
+  * holds only gadgets whose code, with everything it can reach, uses no
+  * AdvSIMD instruction, calls no helper and touches no V register. */
+-.pushsection __DATA_CONST,__gadget_sme
++.pushsection GADGET_TABLE_SECTION(__gadget_sme)
+ .p2align 3
+ .globl CSYM(uml_arm64_gadget_streaming_rows_begin)
+ CSYM(uml_arm64_gadget_streaming_rows_begin):
+@@ -533,12 +533,12 @@ Lsme_trampoline_\cpu\()_\symbol:
+ /* Twin rows: entries [base, base + 4) run as [twin, twin + 4), the layout
+  * of the FEAT_AFP twin table. */
+ .macro sme_twin_row base, twin
+-	.pushsection __DATA_CONST,__gadget_sme
++	.pushsection GADGET_TABLE_SECTION(__gadget_sme)
+ 	.quad \base, \base + 4, \twin, \twin + 4
+ 	.popsection
+ .endm
+ 
+-.pushsection __DATA_CONST,__gadget_sme
++.pushsection GADGET_TABLE_SECTION(__gadget_sme)
+ .p2align 3
+ .globl CSYM(uml_arm64_sme_twin_begin)
+ CSYM(uml_arm64_sme_twin_begin):
+@@ -702,15 +702,15 @@ sme_inplace_twins load64_unsigned_inplace, load64_unsigned_fast
+ #undef uml_arm64_gadget_memory_fault_indexed
+ #undef uml_arm64_gadget_memory_fault
+ #undef GADGET_SECTION_FORWARD
+-#define GADGET_SECTION_FORWARD __TEXT,__a64_forward,regular,pure_instructions
++#define GADGET_SECTION_FORWARD GADGET_CODE_SECTION(__a64_forward)
+ #undef GADGET_SECTION_COLD
+-#define GADGET_SECTION_COLD __TEXT,__a64_cold,regular,pure_instructions
++#define GADGET_SECTION_COLD GADGET_CODE_SECTION(__a64_cold)
+ #undef UML_GADGET_SME_TWIN
+ 
+ 	.globl CSYM(uml_arm64_gadget_sm_twins_end)
+ CSYM(uml_arm64_gadget_sm_twins_end):
+ 
+-.pushsection __DATA_CONST,__gadget_sme
++.pushsection GADGET_TABLE_SECTION(__gadget_sme)
+ .globl CSYM(uml_arm64_sme_twin_end)
+ CSYM(uml_arm64_sme_twin_end):
+ .popsection
+diff --git a/darwin/cpu/arm64/gadgets/engine/vector_contract.inc b/darwin/cpu/arm64/gadgets/engine/vector_contract.inc
+index 7dd87f8a09a4b762cbac3b619d73726b1fff76c2..6bb3f728cae26e8a5f2a93a8c359a43c55e76b92 100644
+--- a/darwin/cpu/arm64/gadgets/engine/vector_contract.inc
++++ b/darwin/cpu/arm64/gadgets/engine/vector_contract.inc
+@@ -6,7 +6,7 @@
+ .set Lvector_register8, 0x4000 | 8
+ .set Lvector_register16, 0x4000 | 16
+ 
+-.pushsection __DATA_CONST,__gadget_vector
++.pushsection GADGET_TABLE_SECTION(__gadget_vector)
+ .p2align 3
+ .globl CSYM(uml_arm64_vector_contract_begin)
+ CSYM(uml_arm64_vector_contract_begin):
+@@ -24,7 +24,7 @@ CSYM(uml_arm64_vector_contract_begin):
+  .if \forward == 0
+  gadget \name
+  .set Lvector_sources\@, ((\first != Lscalar_none) & 1) | (((\second != Lscalar_none) & 1) << 1) | (((\third != Lscalar_none) & 1) << 2)
+- .pushsection __DATA_CONST,__gadget_vector
++ .pushsection GADGET_TABLE_SECTION(__gadget_vector)
+  .quad CSYM(uml_arm64_gadget_\name)
+  .irp mask, 1, 2, 3, 4, 5, 6, 7
+  vector_pointer \name, \mask, Lvector_sources\@
+diff --git a/darwin/cpu/arm64/gadgets/engine/vector_forwarding.inc b/darwin/cpu/arm64/gadgets/engine/vector_forwarding.inc
+index f888d7144bd2fe0c2b5abf0d8241242ba8a66c57..ae423162efc718ffb7ed51211780790eabae9f7a 100644
+--- a/darwin/cpu/arm64/gadgets/engine/vector_forwarding.inc
++++ b/darwin/cpu/arm64/gadgets/engine/vector_forwarding.inc
+@@ -1,5 +1,5 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+-.pushsection __DATA_CONST,__gadget_vector
++.pushsection GADGET_TABLE_SECTION(__gadget_vector)
+ .globl CSYM(uml_arm64_vector_contract_end)
+ CSYM(uml_arm64_vector_contract_end):
+ .popsection
+diff --git a/darwin/cpu/arm64/gadgets/executor.cpp b/darwin/cpu/arm64/gadgets/executor.cpp
+index 4266d0d518be9f9256ecf84ed931247c915b99fc..51e7b27b9e3998925f7d455920195a85929f259f 100644
+--- a/darwin/cpu/arm64/gadgets/executor.cpp
++++ b/darwin/cpu/arm64/gadgets/executor.cpp
+@@ -8,6 +8,8 @@
+ #endif
+ #endif
+ 
++#include "gadget_entry.hpp"
++
+ #include "cpu/arm64/aarch32/breakpoint_immediate.hpp"
+ #include "cpu/arm64/aarch32/guest_fetch.hpp"
+ #include "cpu/arm64/aarch32/guest_key.hpp"
+@@ -255,7 +257,6 @@ constexpr std::size_t uml_gadget_resident_generations =
+ 	::uml::cpu::gadget_cache::resident_generations;
+ 
+ extern "C" void uml_arm64_gadget_link_exit();
+-extern "C" void uml_arm64_gadget_fp_link_entry();
+ 
+ namespace {
+ 
+diff --git a/darwin/cpu/arm64/gadgets/gadget_entry.hpp b/darwin/cpu/arm64/gadgets/gadget_entry.hpp
+index 0e86f90ee834504272c751d55380ecb774b282f2..70c5dce679a654fd7958b49a3b5235ecf3d0fc26 100644
+--- a/darwin/cpu/arm64/gadgets/gadget_entry.hpp
++++ b/darwin/cpu/arm64/gadgets/gadget_entry.hpp
+@@ -24,6 +24,8 @@ extern "C" EngineResult uml_arm64_gadget_enter(
+ #endif
+ 	);
+ 
++extern "C" void uml_arm64_gadget_fp_link_entry();
++
+ /* uml_arm64_gadget_enter for a program translated for SVCR.SM = 1, in the
+  * SME part: it puts the host in the guest's SME mode first, with guest ZA
+  * and ZT0 loaded into host ZA and ZT0, and takes it out again after. */
+diff --git a/darwin/cpu/arm64/layout/assembly_symbols.h b/darwin/cpu/arm64/layout/assembly_symbols.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6de560af6a1944449472280debfe062e913f0b51
+--- /dev/null
++++ b/darwin/cpu/arm64/layout/assembly_symbols.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef UML_ARM64_ASSEMBLY_SYMBOLS_H
++#define UML_ARM64_ASSEMBLY_SYMBOLS_H
++
++#ifdef __ELF__
++#define CSYM(symbol) symbol
++#else
++#define CSYM(symbol) _##symbol
++#endif
++
++#endif
+diff --git a/darwin/cpu/arm64/native_environment.S b/darwin/cpu/arm64/native_environment.S
+index c3379ed13d6972a0cb6c9e7a59a11471018e60bf..f05769e796a96d9b646343745ad158174ff76265 100644
+--- a/darwin/cpu/arm64/native_environment.S
++++ b/darwin/cpu/arm64/native_environment.S
+@@ -1,7 +1,8 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+ #include "cpu/arm64/layout/assembly_offsets.h"
++#include "cpu/arm64/layout/assembly_symbols.h"
+ 
+-#define CSYM(symbol) _##symbol
++	.text
+ 
+ /* Shared execution-boundary helpers.  Both precompiled gadgets and native
+  * translated blocks may retain guest floating-point state in architectural
+@@ -23,3 +24,7 @@ CSYM(uml_arm64_restore_native_fp_environment):
+ 	strb wzr, [x0, #UML_ARM64_CPU_FP_ACTIVE]
+ 97:
+ 	ret
++
++#ifdef __ELF__
++	.section .note.GNU-stack,"",%progbits
++#endif
+diff --git a/darwin/cpu/arm64/tlb.cpp b/darwin/cpu/arm64/tlb.cpp
+index 1a71fa960de7675d6d188e875af7cbc51ab13b0d..acd95844c0ccbd42cc540edd429f8e3cc4fad560 100644
+--- a/darwin/cpu/arm64/tlb.cpp
++++ b/darwin/cpu/arm64/tlb.cpp
+@@ -51,7 +51,7 @@ void Tlb::flush()
+ {
+ 	victim_page = tlb_empty_key;
+ 	if (dirty_count > tlb_dirty_capacity) {
+-		std::ranges::fill(entries, TlbEntry{});
++		std::fill(entries.begin(), entries.end(), TlbEntry{});
+ 	} else {
+ 		for (std::uint32_t index = 0; index < dirty_count; ++index)
+ 			entries[dirty_entries[index]] = TlbEntry{};

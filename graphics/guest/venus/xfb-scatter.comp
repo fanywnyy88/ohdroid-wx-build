@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 64) in;
+
+struct Slot {
+    uint stream;
+    uint stride;
+    uint base_word;
+    uint byte_range;
+};
+
+struct Field {
+    uint slot;
+    uint source_word;
+    uint target_word;
+    uint word_count;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer Records { uint words[]; } records;
+layout(std430, set = 0, binding = 1) readonly buffer Counter { uint bytes; } counter;
+layout(std430, set = 0, binding = 2) buffer Workspace { uint words[]; } work;
+layout(std430, set = 0, binding = 3) buffer Control {
+    uvec4 start_bytes;
+    uvec4 next_bytes;
+    uvec4 queries[4];
+    uint record_words;
+    uint record_capacity;
+    uint group_count;
+    uint field_count;
+    uvec4 query_mask;
+    Slot slots[4];
+    uvec4 needed;
+    uvec4 written;
+    Field fields[];
+} control;
+layout(std430, set = 0, binding = 4) writeonly buffer Output0 { uint words[]; } output0;
+layout(std430, set = 0, binding = 5) writeonly buffer Output1 { uint words[]; } output1;
+layout(std430, set = 0, binding = 6) writeonly buffer Output2 { uint words[]; } output2;
+layout(std430, set = 0, binding = 7) writeonly buffer Output3 { uint words[]; } output3;
+layout(push_constant) uniform Phase { uint value; } phase;
+
+shared uvec4 scan[64];
+
+uvec4 inclusive_scan(uvec4 value)
+{
+    uint lane = gl_LocalInvocationID.x;
+    scan[lane] = value;
+    barrier();
+    for (uint step = 1; step < 64; step *= 2) {
+        uvec4 previous = lane >= step ? scan[lane - step] : uvec4(0);
+        barrier();
+        scan[lane] += previous;
+        barrier();
+    }
+    return scan[lane];
+}
+
+uint group_word(uint group)
+{
+    return control.record_capacity + group * 4;
+}
+
+void count_records()
+{
+    uint index = gl_GlobalInvocationID.x;
+    uint count = min(counter.bytes / (4 * control.record_words), control.record_capacity);
+    uint stream = index < count ? records.words[index * control.record_words] : 4;
+    uvec4 entry = uvec4(0);
+    if (stream < 4)
+        entry[stream] = 1;
+    uvec4 prefix = inclusive_scan(entry);
+    if (stream < 4)
+        work.words[index] = prefix[stream] - 1;
+    if (gl_LocalInvocationID.x == 63) {
+        uint offset = group_word(gl_WorkGroupID.x);
+        for (uint s = 0; s < 4; ++s)
+            work.words[offset + s] = prefix[s];
+    }
+}
+
+void count_groups()
+{
+    uint lane = gl_LocalInvocationID.x;
+    uvec4 total = uvec4(0);
+    for (uint first = 0; first < control.group_count; first += 64) {
+        uint group = first + lane;
+        uint offset = group_word(group);
+        uvec4 entries = uvec4(0);
+        if (group < control.group_count)
+            for (uint s = 0; s < 4; ++s)
+                entries[s] = work.words[offset + s];
+        uvec4 prefix = inclusive_scan(entries);
+        if (group < control.group_count) {
+            uvec4 base = total + prefix - entries;
+            for (uint s = 0; s < 4; ++s)
+                work.words[offset + s] = base[s];
+        }
+        total += scan[63];
+        barrier();
+    }
+    if (lane == 0) {
+        uvec4 written = total;
+        for (uint i = 0; i < 4; ++i) {
+            Slot slot = control.slots[i];
+            if (slot.stride != 0) {
+                uint start = control.start_bytes[i];
+                uint remaining = start < slot.byte_range && start % 4 == 0 ?
+                    slot.byte_range - start : 0;
+                written[slot.stream] = min(written[slot.stream], remaining / (4 * slot.stride));
+            }
+        }
+        for (uint i = 0; i < 4; ++i) {
+            Slot slot = control.slots[i];
+            control.next_bytes[i] = control.start_bytes[i] + 4 * slot.stride * written[slot.stream];
+        }
+        // A native query writes two uint64_t values over needed before
+        // the dispatch. Its generated count is independent of capture size.
+        uvec2 native_needed = control.needed.zw;
+        control.needed = total;
+        control.written = written;
+        for (uint stream = 0; stream < 4; ++stream) {
+            if ((control.query_mask.x & (1u << stream)) == 0)
+                continue;
+            uvec4 old = control.queries[stream];
+            uint sum_written = old.x + written[stream];
+            uvec2 needed = control.query_mask.y == stream + 1
+                ? native_needed : uvec2(total[stream], 0);
+            uint sum_needed = old.z + needed.x;
+            control.queries[stream] = uvec4(sum_written, old.y + uint(sum_written < old.x),
+                                           sum_needed, old.w + needed.y + uint(sum_needed < old.z));
+        }
+    }
+}
+
+void store_word(uint slot, uint index, uint value)
+{
+    switch (slot) {
+    case 0: output0.words[index] = value; break;
+    case 1: output1.words[index] = value; break;
+    case 2: output2.words[index] = value; break;
+    case 3: output3.words[index] = value; break;
+    }
+}
+
+void scatter_records()
+{
+    uint index = gl_GlobalInvocationID.x;
+    uint count = min(counter.bytes / (4 * control.record_words), control.record_capacity);
+    if (index >= count)
+        return;
+    uint record = index * control.record_words;
+    uint stream = records.words[record];
+    if (stream >= 4)
+        return;
+    uint rank = work.words[index] + work.words[group_word(gl_WorkGroupID.x) + stream];
+    if (rank >= control.written[stream])
+        return;
+    for (uint i = 0; i < control.field_count; ++i) {
+        Field field = control.fields[i];
+        Slot slot = control.slots[field.slot];
+        if (slot.stream != stream)
+            continue;
+        uint dest = slot.base_word + control.start_bytes[field.slot] / 4 +
+                    field.target_word + rank * slot.stride;
+        for (uint word = 0; word < field.word_count; ++word)
+            store_word(field.slot, dest + word, records.words[record + field.source_word + word]);
+    }
+}
+
+void main()
+{
+    if (phase.value == 0)
+        count_records();
+    else if (phase.value == 1)
+        count_groups();
+    else
+        scatter_records();
+}

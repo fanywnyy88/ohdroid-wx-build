@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) writeonly buffer Arguments {
+    uint words[];
+} args;
+
+void main()
+{
+#ifdef XFB_SEQUENCE
+    // The first two records can be submitted as one draw with a 20-byte stride.
+    args.words[1] = 1;
+    args.words[2] = 1;
+    args.words[3] = 0;
+    args.words[4] = 0;
+    args.words[6] = 2;
+    args.words[7] = 1;
+    args.words[8] = 1;
+    args.words[9] = 0;
+    // An empty draw precedes the payload in two of the test cases.
+    args.words[16] = 0;
+    args.words[17] = 1;
+    args.words[18] = 0;
+    args.words[19] = 0;
+    // Repeat the first record at byte 104 so separate draws can use nonadjacent offsets.
+    args.words[26] = 1;
+    args.words[27] = 1;
+    args.words[28] = 0;
+    args.words[29] = 0;
+#else
+    // VkDrawIndirectCommand at byte 4, followed by an indexed command at byte 24.
+    args.words[1] = 4;
+    args.words[2] = 1;
+    args.words[3] = 0;
+    args.words[4] = 0;
+#ifdef PACKED_XFB
+    args.words[6] = 6;
+#else
+    args.words[6] = 5;
+#endif
+    args.words[7] = 1;
+    args.words[8] = 1;
+    args.words[9] = uint(-1);
+    args.words[10] = 0;
+#endif
+}

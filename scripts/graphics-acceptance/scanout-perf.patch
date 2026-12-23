@@ -1,0 +1,70 @@
+--- a/runtime/display/virgl_scanout.cpp
++++ b/runtime/display/virgl_scanout.cpp
+@@ -9,0 +10 @@
++#include <chrono>
+@@ -13,0 +15,15 @@
++using PerfClock = std::chrono::steady_clock;
++
++static long long perfUs(PerfClock::time_point start, PerfClock::time_point end)
++{
++    return std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
++}
++
++struct WindowPerf {
++    long long blitUs;
++    long long swapUs;
++    long long postedUs;
++};
++
++thread_local WindowPerf windowPerf;
++
+@@ -236,0 +253 @@
++    const auto copyStart = PerfClock::now();
+@@ -253 +270,6 @@
+-    return eglSwapBuffers(display_, surface_) || eglFailure("swap_window");
++    const auto swapStart = PerfClock::now();
++    if (!eglSwapBuffers(display_, surface_))
++        return eglFailure("swap_window");
++    const auto posted = PerfClock::now();
++    windowPerf = {perfUs(copyStart, swapStart), perfUs(swapStart, posted), perfUs({}, posted)};
++    return true;
+@@ -282,0 +305 @@
++    const auto begin = PerfClock::now();
+@@ -284,0 +308 @@
++    const auto afterFinish = PerfClock::now();
+@@ -292,0 +317,3 @@
++    const auto afterBind = PerfClock::now();
++    long long storeUs = 0;
++    long long fenceUs = 0;
+@@ -294,0 +322,2 @@
++        const auto afterStore = PerfClock::now();
++        storeUs = perfUs(afterBind, afterStore);
+@@ -297,0 +327 @@
++        fenceUs = perfUs(afterStore, PerfClock::now());
+@@ -303,0 +334,9 @@
++    if (result == Result::Presented) {
++        OH_LOG_Print(LOG_APP, LOG_INFO, 0, "UMLGraphicsPerf",
++            "M5_SCANOUT begin_us=%{public}lld posted_us=%{public}lld extent=%{public}ux%{public}u "
++            "finish=%{public}lld bind=%{public}lld store=%{public}lld fence=%{public}lld "
++            "blit=%{public}lld swap=%{public}lld total=%{public}lld",
++            perfUs({}, begin), windowPerf.postedUs, area.width, area.height,
++            perfUs(begin, afterFinish), perfUs(afterFinish, afterBind), storeUs, fenceUs,
++            windowPerf.blitUs, windowPerf.swapUs, perfUs(begin, PerfClock::now()));
++    }
+--- a/runtime/frontend/desktop_session.cpp
++++ b/runtime/frontend/desktop_session.cpp
+@@ -12,0 +13 @@
++#include <chrono>
+@@ -174,2 +175,10 @@
+-        if (const int key = LinuxKey(first))
+-            return Send(keyboard_.get(), {action, key, second});
++        if (const int key = LinuxKey(first)) {
++            const int result = Send(keyboard_.get(), {action, key, second});
++            if (!result && key == KEY_F9 && second == 1) {
++                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
++                    std::chrono::steady_clock::now().time_since_epoch()).count();
++                OH_LOG_Print(LOG_APP, LOG_INFO, 0, "UMLGraphicsPerf", "M5_KEY forward_us=%{public}lld",
++                    static_cast<long long>(us));
++            }
++            return result;
++        }

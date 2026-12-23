@@ -1,0 +1,12 @@
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -2073,6 +2073,8 @@
+                                              geometry->pName, props->maxGeometryOutputComponents / 4,
+                                              stride, rasterizes ? &raster_limits : NULL,
+                                              &lowered, &layout);
++         if (result == VK_SUCCESS)
++            layout.input_topology = assembly->topology;
+       } else {
+          result = VK_NOT_READY;
+       }

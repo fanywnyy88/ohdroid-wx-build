@@ -1,0 +1,378 @@
+diff --git a/src/bcn_layer.cpp b/src/bcn_layer.cpp
+index c4fbc13..eeddee3 100644
+--- a/src/bcn_layer.cpp
++++ b/src/bcn_layer.cpp
+@@ -1,0 +2 @@
++#include "image.hpp"
+@@ -346,0 +348,3 @@ BCnLayer_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice physicalDevice,
++            if (raw_bcn_copies_enabled() && (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
++                !raw_bcn_image_supported(type, tiling, flags))
++                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+@@ -391,0 +396,3 @@ BCnLayer_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice
++            if (raw_bcn_copies_enabled() && (pImageFormatInfo->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
++                !raw_bcn_image_supported(pImageFormatInfo->type, pImageFormatInfo->tiling, pImageFormatInfo->flags))
++                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+@@ -444,0 +452,2 @@ BCnLayer_GetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice,
++            if (raw_bcn_copies_enabled())
++                pFormatProperties->optimalTilingFeatures |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+@@ -495,0 +505,2 @@ BCnLayer_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
++            if (raw_bcn_copies_enabled())
++                pFormatProperties->formatProperties.optimalTilingFeatures |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+@@ -508,0 +520,2 @@ BCnLayer_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
++                    if (raw_bcn_copies_enabled())
++                        props3->optimalTilingFeatures |= VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT;
+@@ -940,0 +954,2 @@ BCnLayer_CreateDevice(VkPhysicalDevice physicalDevice,
++    if (!table.CmdCopyBufferToImage2)
++        table.CmdCopyBufferToImage2 = (PFN_vkCmdCopyBufferToImage2)gdpa(*pDevice, "vkCmdCopyBufferToImage2KHR");
+@@ -942,0 +958,2 @@ BCnLayer_CreateDevice(VkPhysicalDevice physicalDevice,
++    if (!table.CmdCopyImage2)
++        table.CmdCopyImage2 = (PFN_vkCmdCopyImage2)gdpa(*pDevice, "vkCmdCopyImage2KHR");
+@@ -944,0 +962,3 @@ BCnLayer_CreateDevice(VkPhysicalDevice physicalDevice,
++    table.CmdCopyImageToBuffer2 = (PFN_vkCmdCopyImageToBuffer2)gdpa(*pDevice, "vkCmdCopyImageToBuffer2");
++    if (!table.CmdCopyImageToBuffer2)
++        table.CmdCopyImageToBuffer2 = (PFN_vkCmdCopyImageToBuffer2)gdpa(*pDevice, "vkCmdCopyImageToBuffer2KHR");
+@@ -994,0 +1015,3 @@ BCnLayer_CreateDevice(VkPhysicalDevice physicalDevice,
++    for (uint32_t type = 0; type < memoryProps.memoryTypeCount; ++type)
++        if (memoryProps.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
++            device->device_local_memory_types |= (1u << type);
+@@ -1009 +1032 @@ BCnLayer_CreateDevice(VkPhysicalDevice physicalDevice,
+-    if (!transcode_to_etc2 && !transcode_to_astc && !add_watermark) { // transcoding is mutually exclusive with use_image_view
++    if (!transcode_to_etc2 && !transcode_to_astc && !add_watermark && !raw_bcn_copies_enabled()) {
+@@ -1126,0 +1150,10 @@ BCnLayer_GetDeviceProcAddr(VkDevice device,
++    if (raw_bcn_copies_enabled()) {
++        GETPROCADDR(CmdCopyImageToBuffer);
++        GETPROCADDR(CmdCopyImageToBuffer2);
++        if (!strcmp(pName, "vkCmdCopyBufferToImage2KHR"))
++            return (PFN_vkVoidFunction)&BCnLayer_CmdCopyBufferToImage2;
++        if (!strcmp(pName, "vkCmdCopyImageToBuffer2KHR"))
++            return (PFN_vkVoidFunction)&BCnLayer_CmdCopyImageToBuffer2;
++        if (!strcmp(pName, "vkCmdCopyImage2KHR"))
++            return (PFN_vkVoidFunction)&BCnLayer_CmdCopyImage2;
++    }
+diff --git a/src/bcn_layer.hpp b/src/bcn_layer.hpp
+index 5768fd8..2109647 100755
+--- a/src/bcn_layer.hpp
++++ b/src/bcn_layer.hpp
+@@ -110,0 +111 @@ struct device {
++    uint32_t device_local_memory_types;
+diff --git a/src/command_buffer.cpp b/src/command_buffer.cpp
+index 7aa6ae1..b8a76b4 100755
+--- a/src/command_buffer.cpp
++++ b/src/command_buffer.cpp
+@@ -400,0 +401,165 @@ void TranscodeAndCopyBufferToImage(
++static VkDeviceSize block_offset(const struct image& image, VkImageSubresourceLayers layers,
++                                 VkOffset3D offset, uint32_t layer, uint32_t row)
++{
++    const auto& mip = image.raw_mips[layers.mipLevel];
++    const VkDeviceSize y = VkDeviceSize(layers.baseArrayLayer + layer) * mip.blocks_y + offset.y / 4 + row;
++    return mip.offset + (y * mip.blocks_x + offset.x / 4) * image.block_bytes;
++}
++
++static void raw_barrier(struct command_buffer* cb, VkBuffer buffer, VkAccessFlags access)
++{
++    VkBufferMemoryBarrier barrier = {};
++    barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++    barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++    barrier.dstAccessMask = access;
++    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    barrier.buffer = buffer;
++    barrier.size = VK_WHOLE_SIZE;
++    cb->device->table.CmdPipelineBarrier(cb->handle, VK_PIPELINE_STAGE_TRANSFER_BIT,
++        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
++}
++
++struct block_copy_layout {
++    uint32_t rows;
++    VkDeviceSize row_bytes;
++    VkDeviceSize row_pitch;
++    VkDeviceSize layer_pitch;
++};
++
++static block_copy_layout copy_layout(const VkBufferImageCopy& region, uint32_t block_bytes)
++{
++    const uint32_t row_length = region.bufferRowLength ? region.bufferRowLength : region.imageExtent.width;
++    const uint32_t image_height = region.bufferImageHeight ? region.bufferImageHeight : region.imageExtent.height;
++    const VkDeviceSize row_pitch = VkDeviceSize((row_length + 3) / 4) * block_bytes;
++    return { (region.imageExtent.height + 3) / 4,
++             VkDeviceSize((region.imageExtent.width + 3) / 4) * block_bytes,
++             row_pitch, row_pitch * ((image_height + 3) / 4) };
++}
++
++static void copy_raw_buffer_image(struct command_buffer* cb, const struct image& image,
++                                  VkBuffer buffer, const VkBufferImageCopy& region, bool upload)
++{
++    const auto layout = copy_layout(region, image.block_bytes);
++    std::vector<VkBufferCopy> copies;
++    for (uint32_t layer = 0; layer < region.imageSubresource.layerCount; ++layer) {
++        for (uint32_t row = 0; row < layout.rows; ++row) {
++            const auto host = region.bufferOffset + layout.layer_pitch * layer + layout.row_pitch * row;
++            const auto raw = block_offset(image, region.imageSubresource, region.imageOffset, layer, row);
++            copies.push_back({upload ? host : raw, upload ? raw : host, layout.row_bytes});
++        }
++    }
++    raw_barrier(cb, image.raw_blocks, upload ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT);
++    cb->device->table.CmdCopyBuffer(cb->handle, upload ? buffer : image.raw_blocks,
++        upload ? image.raw_blocks : buffer, static_cast<uint32_t>(copies.size()), copies.data());
++}
++
++template<typename Copy>
++static void copy_raw_images(struct command_buffer* cb, const struct image& src, const struct image& dst,
++                            uint32_t count, const Copy* regions)
++{
++    if (!src.raw_blocks || !dst.raw_blocks)
++        return;
++    std::vector<VkBufferCopy> copies;
++    for (uint32_t i = 0; i < count; ++i) {
++        const auto& region = regions[i];
++        const VkDeviceSize row_bytes = VkDeviceSize((region.extent.width + 3) / 4) * src.block_bytes;
++        for (uint32_t layer = 0; layer < region.srcSubresource.layerCount; ++layer)
++            for (uint32_t row = 0; row < (region.extent.height + 3) / 4; ++row)
++                copies.push_back({block_offset(src, region.srcSubresource, region.srcOffset, layer, row),
++                                  block_offset(dst, region.dstSubresource, region.dstOffset, layer, row),
++                                  row_bytes});
++    }
++    raw_barrier(cb, src.raw_blocks, VK_ACCESS_TRANSFER_READ_BIT);
++    raw_barrier(cb, dst.raw_blocks, VK_ACCESS_TRANSFER_WRITE_BIT);
++    cb->device->table.CmdCopyBuffer(cb->handle, src.raw_blocks, dst.raw_blocks,
++        static_cast<uint32_t>(copies.size()), copies.data());
++}
++
++static void record_bcn_upload(struct device* dev, struct command_buffer* cb, struct buffer* buffer,
++                              struct image* image, VkImageLayout layout, const VkBufferImageCopy& region,
++                              bool use_image_view)
++{
++    if (!image->raw_blocks) {
++        TranscodeAndCopyBufferToImage(dev, cb, buffer, image, layout, region, use_image_view, dev->add_watermark);
++        return;
++    }
++
++    copy_raw_buffer_image(cb, *image, buffer->handle, region, true);
++    const auto geometry = copy_layout(region, image->block_bytes);
++    const VkDeviceSize alignment = dev->props2.properties.limits.minStorageBufferOffsetAlignment;
++    for (uint32_t layer = 0; layer < region.imageSubresource.layerCount; ++layer) {
++        VkBufferImageCopy slice = region;
++        slice.bufferOffset += geometry.layer_pitch * layer;
++        slice.imageSubresource.baseArrayLayer += layer;
++        slice.imageSubresource.layerCount = 1;
++        if (slice.bufferOffset % alignment == 0 && slice.bufferOffset <= INT32_MAX) {
++            TranscodeAndCopyBufferToImage(dev, cb, buffer, image, layout, slice, use_image_view, dev->add_watermark);
++            continue;
++        }
++
++        // A Vulkan block offset can be smaller than the device's storage buffer alignment.
++        auto staging = create_staging_buffer(dev, geometry.row_bytes * geometry.rows, image->format,
++                                             slice.imageExtent.width, slice.imageExtent.height);
++        if (!staging) {
++            Logger::log("error", "Unable to allocate aligned BCn upload buffer");
++            return;
++        }
++        std::vector<VkBufferCopy> copies;
++        for (uint32_t row = 0; row < geometry.rows; ++row)
++            copies.push_back({slice.bufferOffset + row * geometry.row_pitch, row * geometry.row_bytes,
++                              geometry.row_bytes});
++        dev->table.CmdCopyBuffer(cb->handle, buffer->handle, staging->handle,
++            static_cast<uint32_t>(copies.size()), copies.data());
++        VkBufferMemoryBarrier barrier = {};
++        barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        barrier.buffer = staging->handle;
++        barrier.size = VK_WHOLE_SIZE;
++        dev->table.CmdPipelineBarrier(cb->handle, VK_PIPELINE_STAGE_TRANSFER_BIT,
++            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
++        slice.bufferOffset = 0;
++        slice.bufferRowLength = 0;
++        slice.bufferImageHeight = 0;
++        TranscodeAndCopyBufferToImage(dev, cb, staging.get(), image, layout, slice, use_image_view, dev->add_watermark);
++        cb->currentStagingResources->AddStagingBuffer(std::move(staging));
++    }
++}
++
++template<typename Copy>
++static VkBufferImageCopy buffer_image_region(const Copy& region)
++{
++    return {region.bufferOffset, region.bufferRowLength, region.bufferImageHeight,
++            region.imageSubresource, region.imageOffset, region.imageExtent};
++}
++
++VK_LAYER_EXPORT void VKAPI_CALL
++BCnLayer_CmdCopyImageToBuffer(VkCommandBuffer cmd, VkImage src, VkImageLayout layout,
++                             VkBuffer dst, uint32_t count, const VkBufferImageCopy *regions)
++{
++    auto* cb = get_command_buffer(cmd);
++    const auto* image = find_image(src);
++    if (!image || !image->raw_blocks) {
++        cb->device->table.CmdCopyImageToBuffer(cmd, src, layout, dst, count, regions);
++        return;
++    }
++    for (uint32_t i = 0; i < count; ++i)
++        copy_raw_buffer_image(cb, *image, dst, regions[i], false);
++}
++
++VK_LAYER_EXPORT void VKAPI_CALL
++BCnLayer_CmdCopyImageToBuffer2(VkCommandBuffer cmd, const VkCopyImageToBufferInfo2 *info)
++{
++    auto* cb = get_command_buffer(cmd);
++    const auto* image = find_image(info->srcImage);
++    if (!image || !image->raw_blocks) {
++        cb->device->table.CmdCopyImageToBuffer2(cmd, info);
++        return;
++    }
++    for (uint32_t i = 0; i < info->regionCount; ++i)
++        copy_raw_buffer_image(cb, *image, info->dstBuffer, buffer_image_region(info->pRegions[i]), false);
++}
++
+@@ -425,2 +590 @@ BCnLayer_CmdCopyBufferToImage(VkCommandBuffer commandBuffer,
+-        TranscodeAndCopyBufferToImage(dev, cb, buf, img,
+-            dstImageLayout, pRegions[i], dev->use_image_view, dev->add_watermark);
++        record_bcn_upload(dev, cb, buf, img, dstImageLayout, pRegions[i], dev->use_image_view);
+@@ -452,8 +616 @@ BCnLayer_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
+-        VkBufferImageCopy region {
+-            .bufferOffset = pRegions[i].bufferOffset,
+-            .bufferRowLength = pRegions[i].bufferRowLength,
+-            .bufferImageHeight = pRegions[i].bufferImageHeight,
+-            .imageSubresource = pRegions[i].imageSubresource,
+-            .imageOffset = pRegions[i].imageOffset,
+-            .imageExtent = pRegions[i].imageExtent,
+-        };
++        const auto region = buffer_image_region(pRegions[i]);
+@@ -464,2 +621 @@ BCnLayer_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
+-        TranscodeAndCopyBufferToImage(dev, cb, buf, img, dstImageLayout,
+-            region, dev->use_image_view, dev->add_watermark);
++        record_bcn_upload(dev, cb, buf, img, dstImageLayout, region, dev->use_image_view);
+@@ -558,2 +714 @@ void TranscodeAndCopyBcnImageToImage(struct device* dev,
+-    TranscodeAndCopyBufferToImage(dev, cb, staging_block_buf.get(),
+-                                  dstImg, dstImageLayout, transcode_region, false, dev->add_watermark);
++    record_bcn_upload(dev, cb, staging_block_buf.get(), dstImg, dstImageLayout, transcode_region, false);
+@@ -580,0 +736 @@ BCnLayer_CmdCopyImage2(
++        copy_raw_images(cb, *srcImg, *dstImg, pCopyImageInfo->regionCount, pCopyImageInfo->pRegions);
+@@ -632,0 +789 @@ BCnLayer_CmdCopyImage(
++        copy_raw_images(cb, *srcImg, *dstImg, regionCount, pRegions);
+diff --git a/src/image.cpp b/src/image.cpp
+index 748f686..7d28f13 100755
+--- a/src/image.cpp
++++ b/src/image.cpp
+@@ -1,0 +2,2 @@
++#include <algorithm>
++#include <cstdlib>
+@@ -5,0 +8,60 @@ std::unordered_map<VkImage, std::unique_ptr<struct image>> imagesMap;
++bool raw_bcn_copies_enabled()
++{
++    const char *enable = getenv("BCN_RAW_TRANSFER");
++    return enable && atoi(enable) != 0;
++}
++
++bool raw_bcn_image_supported(VkImageType type, VkImageTiling tiling, VkImageCreateFlags flags)
++{
++    return type == VK_IMAGE_TYPE_2D && tiling == VK_IMAGE_TILING_OPTIMAL &&
++        !(flags & ~(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT));
++}
++
++uint32_t bcn_block_bytes(VkFormat format)
++{
++    return format <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK ||
++        format == VK_FORMAT_BC4_UNORM_BLOCK || format == VK_FORMAT_BC4_SNORM_BLOCK ? 8 : 16;
++}
++
++static VkResult create_raw_image(struct image& img, const VkImageCreateInfo& create)
++{
++    auto& dev = *img.device;
++    auto& table = dev.table;
++    img.block_bytes = bcn_block_bytes(img.format);
++    VkDeviceSize size = 0;
++    for (uint32_t mip = 0; mip < create.mipLevels; ++mip) {
++        const uint32_t width = std::max(1u, create.extent.width >> mip);
++        const uint32_t height = std::max(1u, create.extent.height >> mip);
++        const uint32_t blocks_x = (width + 3) / 4, blocks_y = (height + 3) / 4;
++        img.raw_mips.push_back({size, blocks_x, blocks_y});
++        size += VkDeviceSize(blocks_x) * blocks_y * create.arrayLayers * img.block_bytes;
++    }
++    VkBufferCreateInfo buffer = {};
++    buffer.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++    buffer.size = size;
++    buffer.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++    buffer.sharingMode = create.sharingMode;
++    buffer.queueFamilyIndexCount = create.queueFamilyIndexCount;
++    buffer.pQueueFamilyIndices = create.pQueueFamilyIndices;
++    VkResult result = table.CreateBuffer(dev.handle, &buffer, img.alloc, &img.raw_blocks);
++    if (result != VK_SUCCESS)
++        return result;
++
++    VkMemoryRequirements requirements;
++    table.GetBufferMemoryRequirements(dev.handle, img.raw_blocks, &requirements);
++    VkMemoryAllocateInfo memory = {};
++    memory.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++    memory.allocationSize = requirements.size;
++    const uint32_t local = requirements.memoryTypeBits & dev.device_local_memory_types;
++    memory.memoryTypeIndex = __builtin_ctz(local ? local : requirements.memoryTypeBits);
++    result = table.AllocateMemory(dev.handle, &memory, img.alloc, &img.raw_memory);
++    if (result == VK_SUCCESS)
++        result = table.BindBufferMemory(dev.handle, img.raw_blocks, img.raw_memory, 0);
++    if (result != VK_SUCCESS) {
++        table.DestroyBuffer(dev.handle, img.raw_blocks, img.alloc);
++        if (img.raw_memory)
++            table.FreeMemory(dev.handle, img.raw_memory, img.alloc);
++    }
++    return result;
++}
++
+@@ -85 +147 @@ BCnLayer_CreateImage(VkDevice device,
+-		if (!transcode_to_etc2 && !transcode_to_astc)
++	    if (!transcode_to_etc2 && !transcode_to_astc && (!raw_bcn_copies_enabled() || dev->use_image_view))
+@@ -136,0 +199,10 @@ BCnLayer_CreateImage(VkDevice device,
++    if (decode_from_bcn && raw_bcn_copies_enabled() && (pCreateInfo->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
++        if (raw_bcn_image_supported(pCreateInfo->imageType, pCreateInfo->tiling, pCreateInfo->flags))
++            result = create_raw_image(*image, *pCreateInfo);
++        else
++            result = VK_ERROR_FORMAT_NOT_SUPPORTED;
++        if (result != VK_SUCCESS) {
++            table.DestroyImage(device, *pImage, pAllocator);
++            return result;
++        }
++    }
+@@ -197,0 +270,4 @@ BCnLayer_DestroyImage(VkDevice device,
++    if (img->raw_blocks) {
++        dev->table.DestroyBuffer(device, img->raw_blocks, img->alloc);
++        dev->table.FreeMemory(device, img->raw_memory, img->alloc);
++    }
+diff --git a/src/image.hpp b/src/image.hpp
+index 50cd8e0..4da011c 100755
+--- a/src/image.hpp
++++ b/src/image.hpp
+@@ -9,0 +10,6 @@
++struct raw_mip {
++    VkDeviceSize offset;
++    uint32_t blocks_x;
++    uint32_t blocks_y;
++};
++
+@@ -19,0 +26,4 @@ struct image {
++    VkBuffer raw_blocks = VK_NULL_HANDLE;
++    VkDeviceMemory raw_memory = VK_NULL_HANDLE;
++    uint32_t block_bytes = 0;
++    std::vector<raw_mip> raw_mips;
+@@ -21,0 +32,3 @@ struct image {
++bool raw_bcn_copies_enabled();
++bool raw_bcn_image_supported(VkImageType type, VkImageTiling tiling, VkImageCreateFlags flags);
++uint32_t bcn_block_bytes(VkFormat format);
+diff --git a/src/vk_func.hpp b/src/vk_func.hpp
+index c6032c4..ef28db7 100755
+--- a/src/vk_func.hpp
++++ b/src/vk_func.hpp
+@@ -109,0 +110,7 @@ BCnLayer_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
++void VKAPI_CALL
++BCnLayer_CmdCopyImageToBuffer(VkCommandBuffer cmd, VkImage image, VkImageLayout layout,
++                             VkBuffer buffer, uint32_t count, const VkBufferImageCopy *regions);
++
++void VKAPI_CALL
++BCnLayer_CmdCopyImageToBuffer2(VkCommandBuffer cmd, const VkCopyImageToBufferInfo2 *info);
++
+diff --git a/src/vulkan/vk_layer.h b/src/vulkan/vk_layer.h
+index 9f5911d..c542187 100755
+--- a/src/vulkan/vk_layer.h
++++ b/src/vulkan/vk_layer.h
+@@ -174,0 +175 @@ typedef struct VkLayerDispatchTable_ {
++    PFN_vkCmdCopyImageToBuffer2 CmdCopyImageToBuffer2;

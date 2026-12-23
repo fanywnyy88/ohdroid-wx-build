@@ -1,0 +1,1330 @@
+Adapt Mesa Poly tessellation to Vulkan descriptor buffers.
+
+Upstream: Mesa 60e95b787857afbc9a00b693b91c0d9c8923a430
+Path: src/poly/cl/tessellator.h
+
+--- tessellation-domain.glsl
++++ tessellation-domain.glsl
+@@ -20,55 +20,37 @@
+    SOFTWARE.
+ */
+
+-#ifndef __OPENCL_VERSION__
+-#error "Tessellator should only be imported by OpenCL C code"
+-#endif
+-
+-#include "poly/geometry.h"
+-#include "poly/tessellator.h"
+-#include "util/u_math.h"
+-
+-#pragma once
+-
+ #define POLY_TESS_MIN_ISOLINE_DENSITY_TESSELLATION_FACTOR 1.0f
+ #define POLY_TESS_MAX_ISOLINE_DENSITY_TESSELLATION_FACTOR 64.0f
+
+-typedef unsigned int FXP; // fixed point number
++#define FXP uint // fixed point number
+
+-enum {
+-   U = 0, // points on a tri patch
+-   V = 1,
+-};
++const int U = 0;
++const int V = 1;
+
+-enum {
+-   Ueq0 = 0, // edges on a tri patch
+-   Veq0 = 1,
+-   Weq0 = 2,
+-};
++const int Ueq0 = 0;
++const int Veq0 = 1;
++const int Weq0 = 2;
+
+-enum {
+-   Ueq1 = 2, // edges on a quad patch: Ueq0, Veq0, Ueq1, Veq1
+-   Veq1 = 3,
+-};
++const int Ueq1 = 2;
++const int Veq1 = 3;
+
+ #define QUAD_AXES  2
+ #define QUAD_EDGES 4
+ #define TRI_EDGES  3
+
+ // The interior can just use a simpler stitch.
+-typedef enum DIAGONALS {
+-   DIAGONALS_INSIDE_TO_OUTSIDE,
+-   DIAGONALS_INSIDE_TO_OUTSIDE_EXCEPT_MIDDLE,
+-   DIAGONALS_MIRRORED
+-} DIAGONALS;
++const int DIAGONALS_INSIDE_TO_OUTSIDE = 0;
++const int DIAGONALS_INSIDE_TO_OUTSIDE_EXCEPT_MIDDLE = 1;
++const int DIAGONALS_MIRRORED = 2;
+
+-typedef struct TESS_FACTOR_CONTEXT {
++struct TESS_FACTOR_CONTEXT {
+    FXP fxpInvNumSegmentsOnFloorTessFactor;
+    FXP fxpInvNumSegmentsOnCeilTessFactor;
+    FXP fxpHalfTessFactorFraction;
+    int numHalfTessFactorPoints;
+    int splitPointOnFloorHalfTessFactor;
+-} TESS_FACTOR_CONTEXT;
++};
+
+ struct INDEX_PATCH_CONTEXT {
+    int insidePointIndexDeltaToRealValue;
+@@ -88,14 +70,11 @@
+ };
+
+ struct CHWTessellator {
+-   enum poly_tess_mode mode;
+-   uint index_bias;
++   // Start of this patch in the point buffer.
++   uint Point;
+
+-   // array where we will store u/v's for the points we generate
+-   global struct poly_tess_point *Point;
+-
+-   // array where we will store index topology
+-   global void *Index;
++   // Start of this patch in the index buffer.
++   uint Index;
+
+    // A second index patch we have to do handles the leftover strip of quads in
+    // the middle of an odd quad patch after finishing all the concentric rings.
+@@ -104,8 +83,8 @@
+    // quad) or bottom (U major quad) of the inner ring
+    bool bUsingPatchedIndices;
+    bool bUsingPatchedIndices2;
+-   struct INDEX_PATCH_CONTEXT IndexPatchCtx;
+-   struct INDEX_PATCH_CONTEXT2 IndexPatchCtx2;
++   INDEX_PATCH_CONTEXT IndexPatchCtx;
++   INDEX_PATCH_CONTEXT2 IndexPatchCtx2;
+ };
+
+ #define FXP_INTEGER_BITS  15
+@@ -117,88 +96,63 @@
+ #define FXP_TWO_THIRDS    0x0000aaaa
+ #define FXP_ONE_HALF      0x00008000
+
+-static inline global float *
+-tess_factors(constant struct poly_tess_params *p, uint patch)
+-{
+-   return p->tcs_buffer + (patch * p->tcs_stride_el);
+-}
+-
+-/*
+- * Generate an indexed draw for a patch with the computed number of indices.
+- * This allocates heap memory for the index buffer, returning the allocated
+- * memory.
+- */
+-static inline global void *
+-poly_draw(constant struct poly_tess_params *p, enum poly_tess_mode mode,
+-          bool lines, uint patch, uint count)
+-{
+-   if (mode == POLY_TESS_MODE_COUNT) {
+-      p->counts[patch] = count;
+-   }
+-
+-   if (mode == POLY_TESS_MODE_WITH_COUNTS) {
+-      /* The index buffer is already allocated, get a pointer inside it.
+-       * p->counts has had an inclusive prefix sum hence the subtraction.
+-       */
+-      uint offset_el = p->counts[sub_sat(patch, 1u)];
+-      if (patch == 0)
+-         offset_el = 0;
+-
+-      return &p->index_buffer[offset_el];
+-   }
+-
+-   return NULL;
+-}
+-
+-static inline void
+-poly_draw_points(private struct CHWTessellator *ctx,
+-                 constant struct poly_tess_params *p, uint patch, uint count)
+-{
+-   /* For points mode with a single draw, we need to generate a trivial index
+-    * buffer to stuff in the patch ID in the right place.
+-    */
+-   global uint32_t *indices = poly_draw(p, ctx->mode, false, patch, count);
+-
+-   if (ctx->mode == POLY_TESS_MODE_COUNT)
+-      return;
+-
+-   for (int i = 0; i < count; ++i) {
+-      indices[i] = ctx->index_bias + i;
+-   }
+-}
++struct PatchInput {
++   vec4 outer;
++   vec2 inner;
++   uint domain;
++   uint flags;
++};
+
+-static inline void
+-poly_draw_empty(constant struct poly_tess_params *p, enum poly_tess_mode mode,
+-                uint patch)
+-{
+-   if (mode == POLY_TESS_MODE_COUNT) {
+-      p->counts[patch] = 0;
++layout(set = 0, binding = 0, std430) readonly buffer Factors {
++   PatchInput patches[];
++} input_data;
++layout(set = 0, binding = 1, std430) writeonly buffer Counts {
++   uvec2 patches[];
++} counts;
++layout(set = 0, binding = 2, std430) writeonly buffer Points {
++   uvec2 data[];
++} points;
++layout(set = 0, binding = 3, std430) writeonly buffer Indices {
++   uint data[];
++} indices;
++layout(push_constant) uniform Dispatch {
++   uint patch_count;
++   uint points_per_patch;
++   uint indices_per_patch;
++} params;
++
++const uint PARTITION_FRACTIONAL_ODD = 0;
++const uint PARTITION_FRACTIONAL_EVEN = 1;
++const uint PARTITION_INTEGER = 2;
++const uint OUTPUT_POINTS = 4;
++const uint FLIP_WINDING = 8;
++
++// Private to the invocation that owns this patch.
++uint patch_index;
++uint partitioning;
++bool points_mode;
++bool flip_winding;
++uvec2 count;
++
++uint reserve_indices(uint index_count)
++{
++   count.y = index_count;
++   return patch_index * params.indices_per_patch;
++}
++
++void emit_points_as_indices(uint point_count)
++{
++   uint first = reserve_indices(point_count);
++   if (point_count <= params.indices_per_patch) {
++      for (uint i = 0; i < point_count; i++)
++         indices.data[first + i] = i;
+    }
+ }
+
+-/*
+- * Allocate heap memory for domain points for a patch. The allocation
+- * is recorded in the coord_allocs[] array, which is in elements.
+- */
+-static inline global struct poly_tess_point *
+-poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
+-                       uint count)
++uint reserve_points(uint point_count)
+ {
+-   /* If we're recording statistics, increment now. The statistic is for
+-    * tessellation evaluation shader invocations, which is equal to the number
+-    * of domain points generated.
+-    */
+-   if (p->statistic) {
+-      atomic_fetch_add((volatile atomic_uint *)(p->statistic), count);
+-   }
+-
+-   uint32_t elsize_B = sizeof(struct poly_tess_point);
+-   uint32_t alloc_B = poly_heap_alloc_offs(p->heap, elsize_B * count);
+-   uint32_t alloc_el = alloc_B / elsize_B;
+-
+-   p->coord_allocs[patch] = alloc_el;
+-   return (global struct poly_tess_point *)(((uintptr_t)p->heap->base) +
+-                                            alloc_B);
++   count.x = point_count;
++   return patch_index * params.points_per_patch;
+ }
+
+ // Microsoft D3D11 Fixed Function Tessellator Reference - May 7, 2012
+@@ -214,134 +168,130 @@
+ #define MIN_ODD_TESSFACTOR_PLUS_HALF_EPSILON                                   \
+    (POLY_TESS_MIN_ODD_TESSELLATION_FACTOR + EPSILON / 2)
+
+-static inline float
+-clamp_factor(float factor, enum poly_tess_partitioning partitioning, float maxf)
++float
++clamp_factor(float factor, uint partitioning, float maxf)
+ {
+-   float lower = (partitioning == POLY_TESS_PARTITIONING_FRACTIONAL_EVEN)
++   float lower = (partitioning == PARTITION_FRACTIONAL_EVEN)
+                     ? POLY_TESS_MIN_EVEN_TESSELLATION_FACTOR
+                     : POLY_TESS_MIN_ODD_TESSELLATION_FACTOR;
+
+-   float upper = (partitioning == POLY_TESS_PARTITIONING_FRACTIONAL_ODD)
++   float upper = (partitioning == PARTITION_FRACTIONAL_ODD)
+                     ? POLY_TESS_MAX_ODD_TESSELLATION_FACTOR
+                     : POLY_TESS_MAX_EVEN_TESSELLATION_FACTOR;
+
+    // If any TessFactor will end up > 1 after floatToFixed conversion later,
+    // then force the inside TessFactors to be > 1 so there is a picture frame.
+-   if (partitioning == POLY_TESS_PARTITIONING_FRACTIONAL_ODD &&
++   if (partitioning == PARTITION_FRACTIONAL_ODD &&
+        maxf > MIN_ODD_TESSFACTOR_PLUS_HALF_EPSILON) {
+
+       lower = POLY_TESS_MIN_ODD_TESSELLATION_FACTOR + EPSILON;
+    }
+
+-   factor = clamp(factor, lower, upper);
++   factor = isnan(factor) ? lower : clamp(factor, lower, upper);
+
+-   if (partitioning == POLY_TESS_PARTITIONING_INTEGER) {
++   if (partitioning == PARTITION_INTEGER) {
+       factor = ceil(factor);
+    }
+
+    return factor;
+ }
+
+-static inline FXP
+-floatToFixed(const float input)
++FXP
++floatToFixed(const float value)
+ {
+-   return mad(input, FXP_ONE, 0.5f);
++   return uint(fma(value, float(FXP_ONE), 0.5));
+ }
+
+-static inline bool
+-isOdd(const float input)
++bool
++isOdd(const float value)
+ {
+-   return ((int)input) & 1;
++   return (int(value) & 1) != 0;
+ }
+
+-static inline FXP
+-fxpCeil(const FXP input)
++FXP
++fxpCeil(const FXP value)
+ {
+-   if (input & FXP_FRACTION_MASK) {
+-      return (input & FXP_INTEGER_MASK) + FXP_ONE;
++   if ((value & FXP_FRACTION_MASK) != 0) {
++      return (value & FXP_INTEGER_MASK) + FXP_ONE;
+    }
+-   return input;
++   return value;
+ }
+
+-static inline FXP
+-fxpFloor(const FXP input)
++FXP
++fxpFloor(const FXP value)
+ {
+-   return (input & FXP_INTEGER_MASK);
++   return (value & FXP_INTEGER_MASK);
+ }
+
+-static inline int
+-PatchIndexValue(private struct CHWTessellator *ctx, int index)
++int
++PatchIndexValue(CHWTessellator ctx, int index)
+ {
+-   if (ctx->bUsingPatchedIndices) {
++   if (ctx.bUsingPatchedIndices) {
+       // assumed remapped outide indices are > remapped inside vertices
+-      if (index >= ctx->IndexPatchCtx.outsidePointIndexPatchBase) {
+-         if (index == ctx->IndexPatchCtx.outsidePointIndexBadValue)
+-            return ctx->IndexPatchCtx.outsidePointIndexReplacementValue;
++      if (index >= ctx.IndexPatchCtx.outsidePointIndexPatchBase) {
++         if (index == ctx.IndexPatchCtx.outsidePointIndexBadValue)
++            return ctx.IndexPatchCtx.outsidePointIndexReplacementValue;
+          else
+-            return index + ctx->IndexPatchCtx.outsidePointIndexDeltaToRealValue;
++            return index + ctx.IndexPatchCtx.outsidePointIndexDeltaToRealValue;
+       } else {
+-         if (index == ctx->IndexPatchCtx.insidePointIndexBadValue)
+-            return ctx->IndexPatchCtx.insidePointIndexReplacementValue;
++         if (index == ctx.IndexPatchCtx.insidePointIndexBadValue)
++            return ctx.IndexPatchCtx.insidePointIndexReplacementValue;
+          else
+-            return index + ctx->IndexPatchCtx.insidePointIndexDeltaToRealValue;
++            return index + ctx.IndexPatchCtx.insidePointIndexDeltaToRealValue;
+       }
+-   } else if (ctx->bUsingPatchedIndices2) {
+-      if (index == ctx->IndexPatchCtx2.cornerCaseBadValue) {
+-         return ctx->IndexPatchCtx2.cornerCaseReplacementValue;
+-      } else if (index >= ctx->IndexPatchCtx2.baseIndexToInvert) {
+-         return ctx->IndexPatchCtx2.indexInversionEndPoint - index;
++   } else if (ctx.bUsingPatchedIndices2) {
++      if (index == ctx.IndexPatchCtx2.cornerCaseBadValue) {
++         return ctx.IndexPatchCtx2.cornerCaseReplacementValue;
++      } else if (index >= ctx.IndexPatchCtx2.baseIndexToInvert) {
++         return ctx.IndexPatchCtx2.indexInversionEndPoint - index;
+       }
+    }
+
+    return index;
+ }
+
+-static inline void
+-DefinePoint(global struct poly_tess_point *out, FXP fxpU, FXP fxpV)
++void
++DefinePoint(uint offset, FXP fxpU, FXP fxpV)
+ {
+-   out->u = fxpU;
+-   out->v = fxpV;
++   if (count.x <= params.points_per_patch)
++      points.data[offset] = uvec2(fxpU, fxpV);
+ }
+
+-static inline void
+-DefineIndex(private struct CHWTessellator *ctx, int index,
+-            int indexStorageOffset)
++void
++DefineIndex(CHWTessellator ctx, int index, int indexStorageOffset)
+ {
+-   global uint32_t *indices = (global uint32_t *)ctx->Index;
+-   indices[indexStorageOffset] = ctx->index_bias + PatchIndexValue(ctx, index);
++   if (count.y <= params.indices_per_patch)
++      indices.data[ctx.Index + indexStorageOffset] = PatchIndexValue(ctx, index);
+ }
+
+-static inline void
+-DefineTriangle(private struct CHWTessellator *ctx, int index0, int index1,
++void
++DefineTriangle(CHWTessellator ctx, int index0, int index1,
+                int index2, int indexStorageBaseOffset)
+ {
+-   index0 = PatchIndexValue(ctx, index0);
+-   index1 = PatchIndexValue(ctx, index1);
+-   index2 = PatchIndexValue(ctx, index2);
+-
+-   vstore3(ctx->index_bias + (uint3)(index0, index1, index2), 0,
+-           (global uint *)ctx->Index + indexStorageBaseOffset);
++   DefineIndex(ctx, index0, indexStorageBaseOffset);
++   DefineIndex(ctx, index1, indexStorageBaseOffset + (flip_winding ? 2 : 1));
++   DefineIndex(ctx, index2, indexStorageBaseOffset + (flip_winding ? 1 : 2));
+ }
+
+-static inline uint32_t
+-RemoveMSB(uint32_t val)
++uint
++RemoveMSB(uint val)
+ {
+-   uint32_t bit = val ? (1 << (31 - clz(val))) : 0;
++   uint bit = val != 0 ? (1u << findMSB(val)) : 0u;
+    return val & ~bit;
+ }
+
+-static inline int
++int
+ NumPointsForTessFactor(bool odd, FXP fxpTessFactor)
+ {
+    // Add epsilon for rounding and add 1 for odd
+    FXP f = fxpTessFactor + (odd ? (FXP_ONE + 1) : 1);
+-   int r = fxpCeil(f / 2) >> (FXP_FRACTION_BITS - 1);
++   int r = int(fxpCeil(f / 2) >> (FXP_FRACTION_BITS - 1));
+    return odd ? r : r + 1;
+ }
+
+-static inline void
++void
+ ComputeTessFactorCtx(bool odd, FXP fxpTessFactor,
+-                     private TESS_FACTOR_CONTEXT *TessFactorCtx)
++                     out TESS_FACTOR_CONTEXT TessFactorCtx)
+ {
+    // fxpHalfTessFactor == 1/2 if TessFactor is 1,
+    // but we're pretending we are even.
+@@ -351,53 +301,53 @@
+    }
+    FXP fxpFloorHalfTessFactor = fxpFloor(fxpHalfTessFactor);
+    FXP fxpCeilHalfTessFactor = fxpCeil(fxpHalfTessFactor);
+-   TessFactorCtx->fxpHalfTessFactorFraction = fxpHalfTessFactor - fxpFloorHalfTessFactor;
+-   TessFactorCtx->numHalfTessFactorPoints =
+-      (fxpCeilHalfTessFactor >> FXP_FRACTION_BITS); // for EVEN, we don't include the point always
++   TessFactorCtx.fxpHalfTessFactorFraction = fxpHalfTessFactor - fxpFloorHalfTessFactor;
++   TessFactorCtx.numHalfTessFactorPoints =
++      int(fxpCeilHalfTessFactor >> FXP_FRACTION_BITS); // for EVEN, we don't include the point always
+                                                     // fixed at the midpoint of the TessFactor
+    if (fxpCeilHalfTessFactor == fxpFloorHalfTessFactor) {
+-      TessFactorCtx->splitPointOnFloorHalfTessFactor =
+-         /*pick value to cause this to be ignored*/ TessFactorCtx->numHalfTessFactorPoints + 1;
++      TessFactorCtx.splitPointOnFloorHalfTessFactor =
++         /*pick value to cause this to be ignored*/ TessFactorCtx.numHalfTessFactorPoints + 1;
+    } else if (odd) {
+       if (fxpFloorHalfTessFactor == FXP_ONE) {
+-         TessFactorCtx->splitPointOnFloorHalfTessFactor = 0;
++         TessFactorCtx.splitPointOnFloorHalfTessFactor = 0;
+       } else {
+-         TessFactorCtx->splitPointOnFloorHalfTessFactor =
+-            (RemoveMSB((fxpFloorHalfTessFactor >> FXP_FRACTION_BITS) - 1) << 1) + 1;
++         TessFactorCtx.splitPointOnFloorHalfTessFactor =
++            int((RemoveMSB((fxpFloorHalfTessFactor >> FXP_FRACTION_BITS) - 1) << 1) + 1);
+       }
+    } else {
+-      TessFactorCtx->splitPointOnFloorHalfTessFactor =
+-         (RemoveMSB(fxpFloorHalfTessFactor >> FXP_FRACTION_BITS) << 1) + 1;
++      TessFactorCtx.splitPointOnFloorHalfTessFactor =
++         int((RemoveMSB(fxpFloorHalfTessFactor >> FXP_FRACTION_BITS) << 1) + 1);
+    }
+-   int numFloorSegments = (fxpFloorHalfTessFactor * 2) >> FXP_FRACTION_BITS;
+-   int numCeilSegments = (fxpCeilHalfTessFactor * 2) >> FXP_FRACTION_BITS;
++   int numFloorSegments = int((fxpFloorHalfTessFactor * 2) >> FXP_FRACTION_BITS);
++   int numCeilSegments = int((fxpCeilHalfTessFactor * 2) >> FXP_FRACTION_BITS);
+    if (odd) {
+       numFloorSegments -= 1;
+       numCeilSegments -= 1;
+    }
+-   TessFactorCtx->fxpInvNumSegmentsOnFloorTessFactor =
+-      floatToFixed(1.0f / (float)numFloorSegments);
+-   TessFactorCtx->fxpInvNumSegmentsOnCeilTessFactor =
+-      floatToFixed(1.0f / (float)numCeilSegments);
++   TessFactorCtx.fxpInvNumSegmentsOnFloorTessFactor =
++      floatToFixed(1.0f / float(numFloorSegments));
++   TessFactorCtx.fxpInvNumSegmentsOnCeilTessFactor =
++      floatToFixed(1.0f / float(numCeilSegments));
+ }
+
+-static inline FXP
+-PlacePointIn1D(private const TESS_FACTOR_CONTEXT *TessFactorCtx, bool odd,
++FXP
++PlacePointIn1D(TESS_FACTOR_CONTEXT TessFactorCtx, bool odd,
+                int point)
+ {
+-   bool bFlip = point >= TessFactorCtx->numHalfTessFactorPoints;
++   bool bFlip = point >= TessFactorCtx.numHalfTessFactorPoints;
+
+    if (bFlip) {
+-      point = (TessFactorCtx->numHalfTessFactorPoints << 1) - point - odd;
++      point = (TessFactorCtx.numHalfTessFactorPoints << 1) - point - int(odd);
+    }
+
+    // special casing middle since 16 bit fixed math below can't reproduce 0.5 exactly
+-   if (point == TessFactorCtx->numHalfTessFactorPoints)
++   if (point == TessFactorCtx.numHalfTessFactorPoints)
+       return FXP_ONE_HALF;
+
+-   unsigned int indexOnCeilHalfTessFactor = point;
+-   unsigned int indexOnFloorHalfTessFactor = indexOnCeilHalfTessFactor;
+-   if (point > TessFactorCtx->splitPointOnFloorHalfTessFactor) {
++   uint indexOnCeilHalfTessFactor = point;
++   uint indexOnFloorHalfTessFactor = indexOnCeilHalfTessFactor;
++   if (point > TessFactorCtx.splitPointOnFloorHalfTessFactor) {
+       indexOnFloorHalfTessFactor -= 1;
+    }
+    // For the fixed point multiplies below, we know the results are <= 16 bits
+@@ -406,9 +356,9 @@
+    // is at least twice as big will give a result no bigger than 0.5 (which in
+    // fixed point is 16 bits in our case)
+    FXP fxpLocationOnFloorHalfTessFactor =
+-      indexOnFloorHalfTessFactor * TessFactorCtx->fxpInvNumSegmentsOnFloorTessFactor;
++      indexOnFloorHalfTessFactor * TessFactorCtx.fxpInvNumSegmentsOnFloorTessFactor;
+    FXP fxpLocationOnCeilHalfTessFactor =
+-      indexOnCeilHalfTessFactor * TessFactorCtx->fxpInvNumSegmentsOnCeilTessFactor;
++      indexOnCeilHalfTessFactor * TessFactorCtx.fxpInvNumSegmentsOnCeilTessFactor;
+
+    // Since we know the numbers calculated above are <= fixed point 0.5, and the
+    // equation below is just lerping between two values <= fixed point 0.5
+@@ -417,8 +367,8 @@
+    // result of lerping 2 numbers <= 0.5, which is obviously at most 0.5
+    // (0x00008000)
+    FXP fxpLocation =
+-      fxpLocationOnFloorHalfTessFactor * (FXP_ONE - TessFactorCtx->fxpHalfTessFactorFraction) +
+-      fxpLocationOnCeilHalfTessFactor * (TessFactorCtx->fxpHalfTessFactorFraction);
++      fxpLocationOnFloorHalfTessFactor * (FXP_ONE - TessFactorCtx.fxpHalfTessFactorFraction) +
++      fxpLocationOnCeilHalfTessFactor * (TessFactorCtx.fxpHalfTessFactorFraction);
+    fxpLocation = (fxpLocation + FXP_ONE_HALF /*round*/) >> FXP_FRACTION_BITS; // get back to n.16
+    if (bFlip) {
+       fxpLocation = FXP_ONE - fxpLocation;
+@@ -426,9 +376,9 @@
+    return fxpLocation;
+ }
+
+-static inline void
+-StitchRegular(private struct CHWTessellator *ctx, bool bTrapezoid,
+-              DIAGONALS diagonals, int baseIndexOffset, int numInsideEdgePoints,
++void
++StitchRegular(CHWTessellator ctx, bool bTrapezoid,
++              int diagonals, int baseIndexOffset, int numInsideEdgePoints,
+               int insideEdgePointBaseOffset, int outsideEdgePointBaseOffset)
+ {
+    int insidePoint = insideEdgePointBaseOffset;
+@@ -533,7 +483,7 @@
+ //
+ // Return the FIRST entry in finalPointPositionTable awhich is less than
+ // halfTessFactor, except entry 0 and 1 which are set up to skip the loop.
+-static inline int
++int
+ loop_start(int N)
+ {
+    if (N < 2)
+@@ -552,7 +502,7 @@
+
+ // Return the LAST entry in finalPointPositionTable[] which is less than
+ // halfTessFactor, except entry 0 and 1 which are set up to skip the loop.
+-static int
++int
+ loop_end(int N)
+ {
+    if (N < 2)
+@@ -581,15 +531,15 @@
+ // up to 65 and even TessFactor up to 64.
+
+ /* TODO: Is this actually faster than a LUT? */
+-static inline uint32_t
+-finalPointPositionTable(uint32_t x)
++uint
++finalPointPositionTable(uint x)
+ {
+    if (x == 0)
+       return 0;
+    if (x == 1)
+       return 0x20;
+
+-   uint32_t shift;
++   uint shift;
+    if ((x & 1) == 0) {
+       shift = 1;
+    } else if ((x & 3) == 3) {
+@@ -604,15 +554,15 @@
+
+    // SWAR vectorized right-shift of (0x20, x)
+    // We're calculating `min(0xf, 0x20 >> shift) + (x >> shift)`.
+-   uint32_t items_to_shift = x | (0x20 << 16);
+-   uint32_t shifted = items_to_shift >> shift;
++   uint items_to_shift = x | (0x20 << 16);
++   uint shifted = items_to_shift >> shift;
+
+-   uint32_t bias = min(0xfu, shifted >> 16);
++   uint bias = min(0xfu, shifted >> 16);
+    return bias + (shifted & 0xffff);
+ }
+
+-static inline void
+-StitchTransition(private struct CHWTessellator *ctx, int baseIndexOffset,
++void
++StitchTransition(CHWTessellator ctx, int baseIndexOffset,
+                  int insideEdgePointBaseOffset,
+                  int insideNumHalfTessFactorPoints,
+                  bool insideEdgeTessFactorOdd, int outsideEdgePointBaseOffset,
+@@ -645,7 +595,7 @@
+    }
+
+    for (int i = iStart; i <= iEnd; i++) {
+-      int bound = finalPointPositionTable(i);
++      int bound = int(finalPointPositionTable(i));
+
+       if (bound < insideNumHalfTessFactorPoints) {
+          // Advance inside
+@@ -692,7 +642,7 @@
+
+    // Walk second half.
+    for (int i = iEnd; i >= iStart; i--) {
+-      int bound = finalPointPositionTable(i);
++      int bound = int(finalPointPositionTable(i));
+
+       if (bound < outsideNumHalfTessFactorPoints) {
+          // Advance outside
+@@ -719,24 +669,20 @@
+    }
+ }
+
+-static inline void
+-poly_tess_isoline_process(constant struct poly_tess_params *p, uint32_t patch,
+-                          enum poly_tess_mode mode)
++void
++poly_tess_isoline_process(PatchInput factors)
+ {
+-   enum poly_tess_partitioning partitioning = p->partitioning;
+
+    bool lineDensityOdd;
+    bool lineDetailOdd;
+    TESS_FACTOR_CONTEXT lineDensityTessFactorCtx;
+    TESS_FACTOR_CONTEXT lineDetailTessFactorCtx;
+
+-   global float *factors = tess_factors(p, patch);
+-   float TessFactor_V_LineDensity = factors[0];
+-   float TessFactor_U_LineDetail = factors[1];
++   float TessFactor_V_LineDensity = factors.outer[0];
++   float TessFactor_U_LineDetail = factors.outer[1];
+
+-   // Is the patch culled? NaN will pass.
++   // Non-positive and NaN outer factors cull the patch.
+    if (!(TessFactor_V_LineDensity > 0) || !(TessFactor_U_LineDetail > 0)) {
+-      poly_draw_empty(p, mode, patch);
+       return;
+    }
+
+@@ -749,16 +695,16 @@
+       clamp_factor(TessFactor_U_LineDetail, partitioning, 0);
+
+    // Process tessFactors
+-   if (partitioning == POLY_TESS_PARTITIONING_INTEGER) {
++   if (partitioning == PARTITION_INTEGER) {
+       lineDetailOdd = isOdd(TessFactor_U_LineDetail);
+    } else {
+-      lineDetailOdd = (partitioning == POLY_TESS_PARTITIONING_FRACTIONAL_ODD);
++      lineDetailOdd = (partitioning == PARTITION_FRACTIONAL_ODD);
+    }
+
+    FXP fxpTessFactor_U_LineDetail = floatToFixed(TessFactor_U_LineDetail);
+
+    ComputeTessFactorCtx(lineDetailOdd, fxpTessFactor_U_LineDetail,
+-                        &lineDetailTessFactorCtx);
++                        lineDetailTessFactorCtx);
+    int numPointsPerLine =
+       NumPointsForTessFactor(lineDetailOdd, fxpTessFactor_U_LineDetail);
+
+@@ -766,7 +712,7 @@
+    lineDensityOdd = isOdd(TessFactor_V_LineDensity);
+    FXP fxpTessFactor_V_LineDensity = floatToFixed(TessFactor_V_LineDensity);
+    ComputeTessFactorCtx(lineDensityOdd, fxpTessFactor_V_LineDensity,
+-                        &lineDensityTessFactorCtx);
++                        lineDensityTessFactorCtx);
+
+    // don't draw last line at V == 1.
+    int numLines =
+@@ -774,74 +720,61 @@
+
+    /* Points */
+    uint num_points = numPointsPerLine * numLines;
+-   if (mode != POLY_TESS_MODE_COUNT) {
+-      global struct poly_tess_point *points =
+-         poly_heap_alloc_points(p, patch, num_points);
++   {
++      uint point_base = reserve_points(num_points);
+
+       for (int line = 0, pointOffset = 0; line < numLines; line++) {
+          FXP fxpV =
+-            PlacePointIn1D(&lineDensityTessFactorCtx, lineDensityOdd, line);
++            PlacePointIn1D(lineDensityTessFactorCtx, lineDensityOdd, line);
+
+          for (int point = 0; point < numPointsPerLine; point++) {
+             FXP fxpU =
+-               PlacePointIn1D(&lineDetailTessFactorCtx, lineDetailOdd, point);
++               PlacePointIn1D(lineDetailTessFactorCtx, lineDetailOdd, point);
+
+-            DefinePoint(&points[pointOffset++], fxpU, fxpV);
++            DefinePoint(point_base + pointOffset++, fxpU, fxpV);
+          }
+       }
+    }
+
+-   struct CHWTessellator ctx = {
+-      .mode = mode,
+-      .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
+-   };
++   CHWTessellator ctx = CHWTessellator(0, 0, false, false,
++      INDEX_PATCH_CONTEXT(0, 0, 0, 0, 0, 0, 0), INDEX_PATCH_CONTEXT2(0, 0, 0, 0));
+
+    /* Connectivity */
+-   if (!p->points_mode) {
++   if (!points_mode) {
+       uint num_indices = numLines * (numPointsPerLine - 1) * 2;
+-      ctx.Index = poly_draw(p, mode, true, patch, num_indices);
+-
+-      if (mode == POLY_TESS_MODE_COUNT)
+-         return;
++      ctx.Index = reserve_indices(num_indices);
+
+       for (int line = 0, pointOffset = 0, indexOffset = 0; line < numLines;
+            line++) {
+          pointOffset++;
+
+          for (int point = 1; point < numPointsPerLine; point++) {
+-            DefineIndex(&ctx, pointOffset - 1, indexOffset++);
+-            DefineIndex(&ctx, pointOffset, indexOffset++);
++            DefineIndex(ctx, pointOffset - 1, indexOffset++);
++            DefineIndex(ctx, pointOffset, indexOffset++);
+             pointOffset++;
+          }
+       }
+    } else {
+-      poly_draw_points(&ctx, p, patch, num_points);
++      emit_points_as_indices(num_points);
+    }
+ }
+
+-static inline void
+-poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
+-                      enum poly_tess_mode mode)
++void
++poly_tess_tri_process(PatchInput factors)
+ {
+-   enum poly_tess_partitioning partitioning = p->partitioning;
+
+-   global float *factors = tess_factors(p, patch);
+-   float tessFactor_Ueq0 = factors[0];
+-   float tessFactor_Veq0 = factors[1];
+-   float tessFactor_Weq0 = factors[2];
+-   float insideTessFactor_f = factors[4];
++   float tessFactor_Ueq0 = factors.outer[0];
++   float tessFactor_Veq0 = factors.outer[1];
++   float tessFactor_Weq0 = factors.outer[2];
++   float insideTessFactor_f = factors.inner[0];
+
+-   struct CHWTessellator ctx = {
+-      .mode = mode,
+-      .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
+-   };
++   CHWTessellator ctx = CHWTessellator(0, 0, false, false,
++      INDEX_PATCH_CONTEXT(0, 0, 0, 0, 0, 0, 0), INDEX_PATCH_CONTEXT2(0, 0, 0, 0));
+
+-   // Is the patch culled? NaN will pass.
++   // Non-positive and NaN outer factors cull the patch.
+    if (!(tessFactor_Ueq0 > 0) || !(tessFactor_Veq0 > 0) ||
+        !(tessFactor_Weq0 > 0)) {
+
+-      poly_draw_empty(p, mode, patch);
+-
+       return;
+    }
+
+@@ -867,16 +800,16 @@
+    // Note the above clamps map NaN to the lower bound
+
+    // Process tessFactors
+-   float outsideTessFactor_f[TRI_EDGES] = {tessFactor_Ueq0, tessFactor_Veq0,
+-                                           tessFactor_Weq0};
+-   if (partitioning == POLY_TESS_PARTITIONING_INTEGER) {
++   float outsideTessFactor_f[TRI_EDGES] = float[TRI_EDGES](tessFactor_Ueq0, tessFactor_Veq0,
++                                           tessFactor_Weq0);
++   if (partitioning == PARTITION_INTEGER) {
+       for (int edge = 0; edge < TRI_EDGES; edge++) {
+          outsideTessFactorOdd[edge] = isOdd(outsideTessFactor_f[edge]);
+       }
+       insideTessFactorOdd =
+          isOdd(insideTessFactor_f) && (1.0f != insideTessFactor_f);
+    } else {
+-      bool odd = (partitioning == POLY_TESS_PARTITIONING_FRACTIONAL_ODD);
++      bool odd = (partitioning == PARTITION_FRACTIONAL_ODD);
+
+       for (int edge = 0; edge < TRI_EDGES; edge++) {
+          outsideTessFactorOdd[edge] = odd;
+@@ -890,7 +823,7 @@
+    }
+    insideTessFactor = floatToFixed(insideTessFactor_f);
+
+-   if (partitioning != POLY_TESS_PARTITIONING_FRACTIONAL_EVEN) {
++   if (partitioning != PARTITION_FRACTIONAL_EVEN) {
+       // Special case if all TessFactors are 1
+       if ((FXP_ONE == insideTessFactor) &&
+           (FXP_ONE == outsideTessFactor[Ueq0]) &&
+@@ -898,27 +831,22 @@
+           (FXP_ONE == outsideTessFactor[Weq0])) {
+
+          /* Just do minimum tess factor */
+-         if (mode == POLY_TESS_MODE_COUNT) {
+-            p->counts[patch] = 3;
+-            return;
+-         }
+
+-         global struct poly_tess_point *points =
+-            poly_heap_alloc_points(p, patch, 3);
++         uint point_base = reserve_points(3);
+
+-         DefinePoint(&points[0], 0,
++         DefinePoint(point_base + 0, 0,
+                      FXP_ONE);          // V=1 (beginning of Ueq0 edge VW)
+-         DefinePoint(&points[1], 0, 0); // W=1 (beginning of Veq0 edge WU)
+-         DefinePoint(&points[2], FXP_ONE,
++         DefinePoint(point_base + 1, 0, 0); // W=1 (beginning of Veq0 edge WU)
++         DefinePoint(point_base + 2, FXP_ONE,
+                      0); // U=1 (beginning of Weq0 edge UV)
+
+-         if (!p->points_mode) {
+-            ctx.Index = poly_draw(p, mode, false, patch, 3);
++         if (!points_mode) {
++            ctx.Index = reserve_indices(3);
+
+-            DefineTriangle(&ctx, 0, 1, 2,
++            DefineTriangle(ctx, 0, 1, 2,
+                            /*indexStorageBaseOffset*/ 0);
+          } else {
+-            poly_draw_points(&ctx, p, patch, 3);
++            emit_points_as_indices(3);
+          }
+
+          return;
+@@ -928,10 +856,10 @@
+    // Compute per-TessFactor metadata
+    for (int edge = 0; edge < TRI_EDGES; edge++) {
+       ComputeTessFactorCtx(outsideTessFactorOdd[edge], outsideTessFactor[edge],
+-                           &outsideTessFactorCtx[edge]);
++                           outsideTessFactorCtx[edge]);
+    }
+    ComputeTessFactorCtx(insideTessFactorOdd, insideTessFactor,
+-                        &insideTessFactorCtx);
++                        insideTessFactorCtx);
+
+    // Compute some initial data.
+    int NumPoints = 0;
+@@ -964,14 +892,14 @@
+    }
+
+    /* GENERATE POINTS */
+-   if (mode != POLY_TESS_MODE_COUNT) {
+-      ctx.Point = poly_heap_alloc_points(p, patch, NumPoints);
++   {
++      ctx.Point = reserve_points(NumPoints);
+
+       // Generate exterior ring edge points, clockwise starting from point V
+       // (VW, the U==0 edge)
+       int pointOffset = 0;
+       for (int edge = 0; edge < TRI_EDGES; edge++) {
+-         int odd = edge & 0x1;
++         bool odd = (edge & 1) != 0;
+          int endPoint = numPointsForOutsideEdge[edge] - 1;
+          // don't include end, since next edge starts with it.
+          for (int p = 0; p < endPoint; p++, pointOffset++) {
+@@ -981,9 +909,9 @@
+             // below edge2, UV, has U decreasing, so reverse 1D points below
+             int q = odd ? p : endPoint - p;
+
+-            FXP fxpParam = PlacePointIn1D(&outsideTessFactorCtx[edge],
++            FXP fxpParam = PlacePointIn1D(outsideTessFactorCtx[edge],
+                                           outsideTessFactorOdd[edge], q);
+-            DefinePoint(&ctx.Point[pointOffset], (edge == 0) ? 0 : fxpParam,
++            DefinePoint(ctx.Point + pointOffset, (edge == 0) ? 0 : fxpParam,
+                         (edge == 0)   ? fxpParam
+                         : (edge == 2) ? FXP_ONE - fxpParam
+                                       : 0);
+@@ -998,7 +926,7 @@
+
+          int perpendicularAxisPoint = startPoint;
+          FXP fxpPerpParam = PlacePointIn1D(
+-            &insideTessFactorCtx, insideTessFactorOdd, perpendicularAxisPoint);
++            insideTessFactorCtx, insideTessFactorOdd, perpendicularAxisPoint);
+
+          // Map location to the right size in
+          // barycentric space. We know this fixed
+@@ -1008,7 +936,7 @@
+                         FXP_FRACTION_BITS; // get back to n.16
+
+          for (int edge = 0; edge < TRI_EDGES; edge++) {
+-            int odd = edge & 0x1;
++            bool odd = (edge & 1) != 0;
+
+             // don't include end: next edge starts with it.
+             for (int p = startPoint; p < endPoint; p++, pointOffset++) {
+@@ -1019,18 +947,18 @@
+                int q = odd ? p : endPoint - (p - startPoint);
+
+                FXP fxpParam =
+-                  PlacePointIn1D(&insideTessFactorCtx, insideTessFactorOdd, q);
++                  PlacePointIn1D(insideTessFactorCtx, insideTessFactorOdd, q);
+                // edge0 VW, has perpendicular parameter U constant
+                // edge1 WU, has perpendicular parameter V constant
+                // edge2 UV, has perpendicular parameter W constant
+                // reciprocal is the rate of change of edge-parallel parameters
+                // as they are pushed into the triangle
+-               const unsigned int deriv = 2;
++               const uint deriv = 2;
+
+                // we know this fixed point math won't over/underflow
+                FXP tmp = fxpParam - (fxpPerpParam + 1 /*round*/) / deriv;
+
+-               DefinePoint(&ctx.Point[pointOffset],
++               DefinePoint(ctx.Point + pointOffset,
+                            edge > 0 ? tmp : fxpPerpParam,
+                            edge == 0   ? tmp
+                            : edge == 1 ? fxpPerpParam
+@@ -1040,12 +968,12 @@
+       }
+       if (!insideTessFactorOdd) {
+          // Last point is the point at the center.
+-         DefinePoint(&ctx.Point[pointOffset], FXP_ONE_THIRD, FXP_ONE_THIRD);
++         DefinePoint(ctx.Point + pointOffset, FXP_ONE_THIRD, FXP_ONE_THIRD);
+       }
+    }
+
+-   if (p->points_mode) {
+-      poly_draw_points(&ctx, p, patch, NumPoints);
++   if (points_mode) {
++      emit_points_as_indices(NumPoints);
+       return;
+    }
+
+@@ -1068,10 +996,7 @@
+       }
+
+       // Generate the draw and allocate the index buffer now that we know the size
+-      ctx.Index = poly_draw(p, mode, false, patch, NumIndices);
+-
+-      if (mode == POLY_TESS_MODE_COUNT)
+-         return;
++      ctx.Index = reserve_indices(NumIndices);
+
+       int insideOffset = insideEdgePointBaseOffset;
+       int outsideEdgePointBaseOffset = 0;
+@@ -1116,13 +1041,13 @@
+             }
+             if (ring == 1) {
+                StitchTransition(
+-                  &ctx, /*baseIndexOffset: */ NumIndices, insideBaseOffset,
++                  ctx, /*baseIndexOffset: */ NumIndices, insideBaseOffset,
+                   insideTessFactorCtx.numHalfTessFactorPoints,
+                   insideTessFactorOdd, outsideBaseOffset,
+                   outsideTessFactorCtx[edge].numHalfTessFactorPoints,
+                   outsideTessFactorOdd[edge]);
+             } else {
+-               StitchRegular(&ctx, /*bTrapezoid*/ true, DIAGONALS_MIRRORED,
++               StitchRegular(ctx, /*bTrapezoid*/ true, DIAGONALS_MIRRORED,
+                              /*baseIndexOffset: */ NumIndices,
+                              numPointsForInsideEdge, insideBaseOffset,
+                              outsideBaseOffset);
+@@ -1137,7 +1062,7 @@
+       }
+       if (insideTessFactorOdd) {
+          // Triangulate center (a single triangle)
+-         DefineTriangle(&ctx, outsideEdgePointBaseOffset,
++         DefineTriangle(ctx, outsideEdgePointBaseOffset,
+                         outsideEdgePointBaseOffset + 1,
+                         outsideEdgePointBaseOffset + 2, NumIndices);
+          NumIndices += 3;
+@@ -1145,31 +1070,25 @@
+    }
+ }
+
+-static inline void
+-poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
+-                       enum poly_tess_mode mode)
+-{
+-   enum poly_tess_partitioning partitioning = p->partitioning;
+-   global float *factors = tess_factors(p, patch);
+-
+-   float tessFactor_Ueq0 = factors[0];
+-   float tessFactor_Veq0 = factors[1];
+-   float tessFactor_Ueq1 = factors[2];
+-   float tessFactor_Veq1 = factors[3];
+-
+-   float insideTessFactor_U = factors[4];
+-   float insideTessFactor_V = factors[5];
+-
+-   struct CHWTessellator ctx = {
+-      .mode = mode,
+-      .index_bias = patch * POLY_TES_PATCH_ID_STRIDE,
+-   };
++void
++poly_tess_quad_process(PatchInput factors)
++{
++
++   float tessFactor_Ueq0 = factors.outer[0];
++   float tessFactor_Veq0 = factors.outer[1];
++   float tessFactor_Ueq1 = factors.outer[2];
++   float tessFactor_Veq1 = factors.outer[3];
++
++   float insideTessFactor_U = factors.inner[0];
++   float insideTessFactor_V = factors.inner[1];
++
++   CHWTessellator ctx = CHWTessellator(0, 0, false, false,
++      INDEX_PATCH_CONTEXT(0, 0, 0, 0, 0, 0, 0), INDEX_PATCH_CONTEXT2(0, 0, 0, 0));
+
+    // Is the patch culled?
+-   if (!(tessFactor_Ueq0 > 0) || // NaN will pass
++   if (!(tessFactor_Ueq0 > 0) ||
+        !(tessFactor_Veq0 > 0) || !(tessFactor_Ueq1 > 0) ||
+        !(tessFactor_Veq1 > 0)) {
+-      poly_draw_empty(p, mode, patch);
+       return;
+    }
+
+@@ -1200,11 +1119,11 @@
+    // Note the above clamps map NaN to lowerBound
+
+    // Process tessFactors
+-   float outsideTessFactor_f[QUAD_EDGES] = {tessFactor_Ueq0, tessFactor_Veq0,
+-                                            tessFactor_Ueq1, tessFactor_Veq1};
+-   float insideTessFactor_f[QUAD_AXES] = {insideTessFactor_U,
+-                                          insideTessFactor_V};
+-   if (partitioning == POLY_TESS_PARTITIONING_INTEGER) {
++   float outsideTessFactor_f[QUAD_EDGES] = float[QUAD_EDGES](tessFactor_Ueq0, tessFactor_Veq0,
++                                            tessFactor_Ueq1, tessFactor_Veq1);
++   float insideTessFactor_f[QUAD_AXES] = float[QUAD_AXES](insideTessFactor_U,
++                                          insideTessFactor_V);
++   if (partitioning == PARTITION_INTEGER) {
+       for (int edge = 0; edge < QUAD_EDGES; edge++) {
+          outsideTessFactorOdd[edge] = isOdd(outsideTessFactor_f[edge]);
+       }
+@@ -1213,7 +1132,7 @@
+                                      (1.0f != insideTessFactor_f[axis]);
+       }
+    } else {
+-      bool odd = (partitioning == POLY_TESS_PARTITIONING_FRACTIONAL_ODD);
++      bool odd = (partitioning == PARTITION_FRACTIONAL_ODD);
+
+       for (int edge = 0; edge < QUAD_EDGES; edge++) {
+          outsideTessFactorOdd[edge] = odd;
+@@ -1229,7 +1148,7 @@
+       insideTessFactor[axis] = floatToFixed(insideTessFactor_f[axis]);
+    }
+
+-   if (partitioning != POLY_TESS_PARTITIONING_FRACTIONAL_EVEN) {
++   if (partitioning != PARTITION_FRACTIONAL_EVEN) {
+       // Special case if all TessFactors are 1
+       if ((FXP_ONE == insideTessFactor[U]) &&
+           (FXP_ONE == insideTessFactor[V]) &&
+@@ -1239,26 +1158,21 @@
+           (FXP_ONE == outsideTessFactor[Veq1])) {
+
+          /* Just do minimum tess factor */
+-         if (!p->points_mode) {
+-            ctx.Index = poly_draw(p, mode, false, patch, 6);
+-            if (mode == POLY_TESS_MODE_COUNT)
+-               return;
++         if (!points_mode) {
++            ctx.Index = reserve_indices(6);
+
+-            DefineTriangle(&ctx, 0, 1, 3, /*indexStorageOffset*/ 0);
+-            DefineTriangle(&ctx, 1, 2, 3, /*indexStorageOffset*/ 3);
++            DefineTriangle(ctx, 0, 1, 3, /*indexStorageOffset*/ 0);
++            DefineTriangle(ctx, 1, 2, 3, /*indexStorageOffset*/ 3);
+          } else {
+-            poly_draw_points(&ctx, p, patch, 4);
+-            if (mode == POLY_TESS_MODE_COUNT)
+-               return;
++            emit_points_as_indices(4);
+          }
+
+-         global struct poly_tess_point *points =
+-            poly_heap_alloc_points(p, patch, 4);
++         uint point_base = reserve_points(4);
+
+-         DefinePoint(&points[0], 0, 0);
+-         DefinePoint(&points[1], FXP_ONE, 0);
+-         DefinePoint(&points[2], FXP_ONE, FXP_ONE);
+-         DefinePoint(&points[3], 0, FXP_ONE);
++         DefinePoint(point_base + 0, 0, 0);
++         DefinePoint(point_base + 1, FXP_ONE, 0);
++         DefinePoint(point_base + 2, FXP_ONE, FXP_ONE);
++         DefinePoint(point_base + 3, 0, FXP_ONE);
+          return;
+       }
+    }
+@@ -1266,12 +1180,12 @@
+    // Compute TessFactor-specific metadata
+    for (int edge = 0; edge < QUAD_EDGES; edge++) {
+       ComputeTessFactorCtx(outsideTessFactorOdd[edge], outsideTessFactor[edge],
+-                           &outsideTessFactorCtx[edge]);
++                           outsideTessFactorCtx[edge]);
+    }
+
+    for (int axis = 0; axis < QUAD_AXES; axis++) {
+       ComputeTessFactorCtx(insideTessFactorOdd[axis], insideTessFactor[axis],
+-                           &insideTessFactorCtx[axis]);
++                           insideTessFactorCtx[axis]);
+    }
+
+    int NumPoints = 0;
+@@ -1301,24 +1215,24 @@
+                            (numPointsForInsideTessFactor[V] - 2);
+    NumPoints += numInteriorPoints;
+
+-   if (mode != POLY_TESS_MODE_COUNT) {
+-      ctx.Point = poly_heap_alloc_points(p, patch, NumPoints);
++   {
++      ctx.Point = reserve_points(NumPoints);
+
+       // Generate exterior ring edge points, clockwise from top-left
+       int pointOffset = 0;
+       for (int edge = 0; edge < QUAD_EDGES; edge++) {
+-         int odd = edge & 0x1;
++         bool odd = (edge & 1) != 0;
+          // don't include end, since next edge starts with it.
+          int endPoint = numPointsForOutsideEdge[edge] - 1;
+          for (int p = 0; p < endPoint; p++, pointOffset++) {
+             int q =
+                ((edge == 1) || (edge == 2)) ? p : endPoint - p; // reverse order
+-            FXP fxpParam = PlacePointIn1D(&outsideTessFactorCtx[edge],
++            FXP fxpParam = PlacePointIn1D(outsideTessFactorCtx[edge],
+                                           outsideTessFactorOdd[edge], q);
+
+             FXP u = odd ? fxpParam : ((edge == 2) ? FXP_ONE : 0);
+             FXP v = odd ? ((edge == 3) ? FXP_ONE : 0) : fxpParam;
+-            DefinePoint(&ctx.Point[pointOffset], u, v);
++            DefinePoint(ctx.Point + pointOffset, u, v);
+          }
+       }
+
+@@ -1331,16 +1245,15 @@
+
+       for (int ring = 1; ring < numRings; ring++) {
+          int startPoint = ring;
+-         int endPoint[QUAD_AXES] = {
++         int endPoint[QUAD_AXES] = int[QUAD_AXES](
+             numPointsForInsideTessFactor[U] - 1 - startPoint,
+-            numPointsForInsideTessFactor[V] - 1 - startPoint,
+-         };
++            numPointsForInsideTessFactor[V] - 1 - startPoint);
+
+          for (int edge = 0; edge < QUAD_EDGES; edge++) {
+-            int odd[QUAD_AXES] = {edge & 0x1, ((edge + 1) & 0x1)};
++            int odd[QUAD_AXES] = int[QUAD_AXES](edge & 0x1, ((edge + 1) & 0x1));
+             int perpendicularAxisPoint =
+                (edge < 2) ? startPoint : endPoint[odd[0]];
+-            FXP fxpPerpParam = PlacePointIn1D(&insideTessFactorCtx[odd[0]],
++            FXP fxpPerpParam = PlacePointIn1D(insideTessFactorCtx[odd[0]],
+                                               insideTessFactorOdd[odd[0]],
+                                               perpendicularAxisPoint);
+
+@@ -1348,15 +1261,15 @@
+                      pointOffset++) // don't include end: next edge starts with
+                                     // it.
+             {
+-               bool odd_ = odd[1];
++               int odd_ = odd[1];
+                int q = ((edge == 1) || (edge == 2))
+                           ? p
+                           : endPoint[odd_] - (p - startPoint);
+-               FXP fxpParam = PlacePointIn1D(&insideTessFactorCtx[odd_],
++               FXP fxpParam = PlacePointIn1D(insideTessFactorCtx[odd_],
+                                              insideTessFactorOdd[odd_], q);
+-               DefinePoint(&ctx.Point[pointOffset],
+-                           odd_ ? fxpPerpParam : fxpParam,
+-                           odd_ ? fxpParam : fxpPerpParam);
++               DefinePoint(ctx.Point + pointOffset,
++                           odd_ != 0 ? fxpPerpParam : fxpParam,
++                           odd_ != 0 ? fxpParam : fxpPerpParam);
+             }
+          }
+       }
+@@ -1366,9 +1279,9 @@
+          int startPoint = numRings;
+          int endPoint = numPointsForInsideTessFactor[U] - 1 - startPoint;
+          for (int p = startPoint; p <= endPoint; p++, pointOffset++) {
+-            FXP fxpParam = PlacePointIn1D(&insideTessFactorCtx[U],
++            FXP fxpParam = PlacePointIn1D(insideTessFactorCtx[U],
+                                           insideTessFactorOdd[U], p);
+-            DefinePoint(&ctx.Point[pointOffset], fxpParam, FXP_ONE_HALF);
++            DefinePoint(ctx.Point + pointOffset, fxpParam, FXP_ONE_HALF);
+          }
+       } else if ((numPointsForInsideTessFactor[V] >=
+                   numPointsForInsideTessFactor[U]) &&
+@@ -1376,15 +1289,15 @@
+          int startPoint = numRings;
+          int endPoint = numPointsForInsideTessFactor[V] - 1 - startPoint;
+          for (int p = endPoint; p >= startPoint; p--, pointOffset++) {
+-            FXP fxpParam = PlacePointIn1D(&insideTessFactorCtx[V],
++            FXP fxpParam = PlacePointIn1D(insideTessFactorCtx[V],
+                                           insideTessFactorOdd[V], p);
+-            DefinePoint(&ctx.Point[pointOffset], FXP_ONE_HALF, fxpParam);
++            DefinePoint(ctx.Point + pointOffset, FXP_ONE_HALF, fxpParam);
+          }
+       }
+    }
+
+-   if (p->points_mode) {
+-      poly_draw_points(&ctx, p, patch, NumPoints);
++   if (points_mode) {
++      emit_points_as_indices(NumPoints);
+       return;
+    }
+
+@@ -1392,10 +1305,9 @@
+    {
+       // Generate primitives for all the concentric rings, one side at a time
+       // for each ring. +1 is so even tess includes the center point
+-      int numPointRowsToCenter[QUAD_AXES] = {
++      int numPointRowsToCenter[QUAD_AXES] = int[QUAD_AXES](
+          (numPointsForInsideTessFactor[U] + 1) >> 1,
+-         (numPointsForInsideTessFactor[V] + 1) >> 1,
+-      };
++         (numPointsForInsideTessFactor[V] + 1) >> 1);
+
+       int numRings = min(numPointRowsToCenter[U], numPointRowsToCenter[V]);
+
+@@ -1415,8 +1327,8 @@
+          /* Determine major/minor axes */
+          bool U_major =
+             (numPointsForInsideTessFactor[U] > numPointsForInsideTessFactor[V]);
+-         unsigned M = U_major ? U : V;
+-         unsigned m = U_major ? V : U;
++         uint M = U_major ? U : V;
++         uint m = U_major ? V : U;
+
+          /* Handle degenerate ring */
+          if (insideTessFactorOdd[m]) {
+@@ -1426,26 +1338,21 @@
+          }
+
+          // Generate the draw and allocate the index buffer with the size
+-         ctx.Index = poly_draw(p, mode, false, patch, NumIndices);
++         ctx.Index = reserve_indices(NumIndices);
+       }
+
+-      if (mode == POLY_TESS_MODE_COUNT)
+-         return;
+-
+-      int degeneratePointRing[QUAD_AXES] = {
++      int degeneratePointRing[QUAD_AXES] = int[QUAD_AXES](
+          // Even partitioning causes degenerate row of points,
+          // which results in exceptions to the point ordering conventions
+          // when travelling around the rings counterclockwise.
+          !insideTessFactorOdd[V] ? numPointRowsToCenter[V] - 1 : -1,
+-         !insideTessFactorOdd[U] ? numPointRowsToCenter[U] - 1 : -1,
+-      };
++         !insideTessFactorOdd[U] ? numPointRowsToCenter[U] - 1 : -1);
+
+-      int numPointsForOutsideEdge_[QUAD_EDGES] = {
++      int numPointsForOutsideEdge_[QUAD_EDGES] = int[QUAD_EDGES](
+          numPointsForOutsideEdge[Ueq0],
+          numPointsForOutsideEdge[Veq0],
+          numPointsForOutsideEdge[Ueq1],
+-         numPointsForOutsideEdge[Veq1],
+-      };
++         numPointsForOutsideEdge[Veq1]);
+
+       int insideEdgePointBaseOffset_ = insideEdgePointBaseOffset;
+       int outsideEdgePointBaseOffset = 0;
+@@ -1453,9 +1360,9 @@
+       int NumIndices = 0;
+
+       for (int ring = 1; ring < numRings; ring++) {
+-         int numPointsForInsideEdge[QUAD_AXES] = {
++         int numPointsForInsideEdge[QUAD_AXES] = int[QUAD_AXES](
+             numPointsForInsideTessFactor[U] - 2 * ring,
+-            numPointsForInsideTessFactor[V] - 2 * ring};
++            numPointsForInsideTessFactor[V] - 2 * ring);
+
+          int edge0InsidePointBaseOffset = insideEdgePointBaseOffset_;
+          int edge0OutsidePointBaseOffset = outsideEdgePointBaseOffset;
+@@ -1528,13 +1435,13 @@
+             }
+             if (ring == 1) {
+                StitchTransition(
+-                  &ctx, /*baseIndexOffset: */ NumIndices, insideBaseOffset,
++                  ctx, /*baseIndexOffset: */ NumIndices, insideBaseOffset,
+                   insideTessFactorCtx[odd].numHalfTessFactorPoints,
+                   insideTessFactorOdd[odd], outsideBaseOffset,
+                   outsideTessFactorCtx[edge].numHalfTessFactorPoints,
+                   outsideTessFactorOdd[edge]);
+             } else {
+-               StitchRegular(&ctx, /*bTrapezoid*/ true, DIAGONALS_MIRRORED,
++               StitchRegular(ctx, /*bTrapezoid*/ true, DIAGONALS_MIRRORED,
+                              /*baseIndexOffset: */ NumIndices,
+                              numPointsForInsideEdge[odd], insideBaseOffset,
+                              outsideBaseOffset);
+@@ -1572,7 +1479,7 @@
+             ctx.IndexPatchCtx2.baseIndexToInvert +
+             ctx.IndexPatchCtx2.baseIndexToInvert + stripNumQuads;
+          StitchRegular(
+-            &ctx, /*bTrapezoid*/ false, DIAGONALS_INSIDE_TO_OUTSIDE,
++            ctx, /*bTrapezoid*/ false, DIAGONALS_INSIDE_TO_OUTSIDE,
+             /*baseIndexOffset: */ NumIndices,
+             /*numInsideEdgePoints:*/ stripNumQuads + 1,
+             /*insideEdgePointBaseOffset*/ ctx.IndexPatchCtx2.baseIndexToInvert,
+@@ -1593,11 +1500,11 @@
+          ctx.IndexPatchCtx2.indexInversionEndPoint =
+             ctx.IndexPatchCtx2.baseIndexToInvert +
+             ctx.IndexPatchCtx2.baseIndexToInvert + stripNumQuads;
+-         DIAGONALS diag = insideTessFactorOdd[V]
++         int diag = insideTessFactorOdd[V]
+                              ? DIAGONALS_INSIDE_TO_OUTSIDE_EXCEPT_MIDDLE
+                              : DIAGONALS_INSIDE_TO_OUTSIDE;
+          StitchRegular(
+-            &ctx, /*bTrapezoid*/ false, diag,
++            ctx, /*bTrapezoid*/ false, diag,
+             /*baseIndexOffset: */ NumIndices,
+             /*numInsideEdgePoints:*/ stripNumQuads + 1,
+             /*insideEdgePointBaseOffset*/ ctx.IndexPatchCtx2.baseIndexToInvert,

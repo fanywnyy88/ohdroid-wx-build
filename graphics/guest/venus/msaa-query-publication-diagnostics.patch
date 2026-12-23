@@ -1,0 +1,91 @@
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -951,4 +951,9 @@
+    default:
+       /* An unfamiliar command must retain its position in a native secondary. */
++      if (VN_DEBUG(RESULT)) {
++         const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.base.device);
++         vn_log(dev->instance, "WINETONG_VENUS_MSAA_STATS phase=secondary-route cmd=%" PRIu64
++                " route=native opcode=%s", cmd->base.id, vk_cmd_queue_type_names[type]);
++      }
+       vn_cmd_materialize_secondary(cmd);
+       return false;
+@@ -1113,4 +1118,9 @@
+    }
+    if (needs_replay) {
++      if (VN_DEBUG(RESULT)) {
++         const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.base.device);
++         vn_log(dev->instance, "WINETONG_VENUS_MSAA_STATS phase=secondary-route cmd=%" PRIu64
++                " route=replay", cmd->base.id);
++      }
+       cmd->builder.defer_secondary = false;
+       cmd->builder.replay_secondary = true;
+@@ -2845,5 +2855,21 @@
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+-   if (!vn_cmd_defer_secondary_rendering(cmd, pRenderingInfo))
++   const bool deferred = vn_cmd_defer_secondary_rendering(cmd, pRenderingInfo);
++   if (VN_DEBUG(MSAA_SECONDARY_REPLAY) && VN_DEBUG(RESULT) &&
++       (pRenderingInfo->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) {
++      const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.base.device);
++      const VkRenderingAttachmentInfo *depth = pRenderingInfo->pDepthAttachment;
++      const VkRenderingAttachmentInfo *stencil = pRenderingInfo->pStencilAttachment;
++      vn_log(dev->instance, "WINETONG_VENUS_MSAA_STATS phase=primary-begin cmd=%" PRIu64
++             " deferred=%d colors=%u flags=%#x pnext=%d view_mask=%#x"
++             " depth_load_store_layout=%d/%d/%d stencil_load_store_layout=%d/%d/%d",
++             cmd->base.id, deferred, pRenderingInfo->colorAttachmentCount,
++             pRenderingInfo->flags, !!pRenderingInfo->pNext, pRenderingInfo->viewMask,
++             depth ? (int)depth->loadOp : -1, depth ? (int)depth->storeOp : -1,
++             depth ? (int)depth->imageLayout : -1,
++             stencil ? (int)stencil->loadOp : -1, stencil ? (int)stencil->storeOp : -1,
++             stencil ? (int)stencil->imageLayout : -1);
++   }
++   if (!deferred)
+       vn_cmd_begin_rendering_native(commandBuffer, pRenderingInfo);
+ }
+@@ -4188,9 +4214,16 @@
+       VN_QUERY_STATISTICS_GS | VN_QUERY_STATISTICS_TCS |
+       VN_QUERY_STATISTICS_FRAGMENT | VN_QUERY_STATISTICS_COMPUTE;
+-   if (cmd->builder.statistics_pool || flags || index || cmd->builder.view_mask ||
++   const bool unsupported = cmd->builder.statistics_pool || flags || index || cmd->builder.view_mask ||
+        (cmd->base.vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
+         (!cmd->builder.secondary_statistics || (state->emulated_statistics & ~secondary_mask))) ||
+        ((state->emulated_statistics & VN_QUERY_STATISTICS_FRAGMENT) &&
+-        (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT))) {
++        (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT));
++   if (VN_DEBUG(MSAA_SECONDARY_REPLAY) && VN_DEBUG(RESULT)) {
++      const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.base.device);
++      vn_log(dev->instance, "WINETONG_VENUS_MSAA_STATS phase=query-begin cmd=%" PRIu64
++             " pool=%" PRIu64 " slot=%u mask=%#x level=%u supported=%d",
++             cmd->base.id, state->base.id, query, state->emulated_statistics, cmd->base.vk.level, !unsupported);
++   }
++   if (unsupported) {
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return true;
+@@ -4483,4 +4516,13 @@
+    const uint64_t available = !result->unavailable;
+    const VkDeviceSize availability = offset - sizeof(uint64_t);
++   if (VN_DEBUG(MSAA_SECONDARY_REPLAY) && VN_DEBUG(RESULT)) {
++      const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.base.device);
++      uint32_t batches = 0;
++      for (const struct vn_compute_statistics_batch *batch = result->batch; batch; batch = batch->previous_batch)
++         batches |= 1u << batch->type;
++      vn_log(dev->instance, "WINETONG_VENUS_MSAA_STATS phase=publish cmd=%" PRIu64
++             " pool=%" PRIu64 " slot=%u available=%d batches=%#x",
++             cmd->base.id, pool->base.id, result->query, !result->unavailable, batches);
++   }
+    vn_cmd_xfb_before_transfer(handle);
+    VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, buffer, offset, size, result->counts);
+@@ -4857,4 +4899,12 @@
+    struct vn_command_buffer *primary_cmd =
+       vn_command_buffer_from_handle(commandBuffer);
++   if (VN_DEBUG(MSAA_SECONDARY_REPLAY) && VN_DEBUG(RESULT) && commandBufferCount) {
++      const struct vn_device *dev = vn_device_from_vk(primary_cmd->base.vk.base.device);
++      const struct vn_command_buffer *secondary_cmd = vn_command_buffer_from_handle(pCommandBuffers[0]);
++      vn_log(dev->instance, "WINETONG_VENUS_MSAA_STATS phase=execute cmd=%" PRIu64
++             " secondary=%" PRIu64 " count=%u deferred=%d replay=%d",
++             primary_cmd->base.id, secondary_cmd->base.id, commandBufferCount,
++             primary_cmd->builder.defer_rendering, secondary_cmd->builder.replay_secondary);
++   }
+    if (primary_cmd->builder.defer_rendering) {
+       if (commandBufferCount == 1 && !primary_cmd->builder.deferred_secondary &&

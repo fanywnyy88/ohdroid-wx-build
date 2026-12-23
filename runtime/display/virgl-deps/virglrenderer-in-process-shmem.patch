@@ -1,0 +1,140 @@
+--- a/src/mesa/util/anon_file.h
++++ b/src/mesa/util/anon_file.h
+@@ -26,8 +26,11 @@
+ #ifndef _ANON_FILE_H_
+ #define _ANON_FILE_H_
+
++#include <stdbool.h>
+ #include <sys/types.h>
+
+ int os_create_anonymous_file(off_t size, const char *debug_name);
++void os_set_anonymous_file_allocator(int (*allocate)(void *), void *data);
++bool os_has_anonymous_file_allocator(void);
+
+ #endif
+--- a/src/mesa/util/anon_file.c
++++ b/src/mesa/util/anon_file.c
+@@ -96,6 +96,22 @@
+ }
+ #endif
+
++static int (*anonymous_file_allocator)(void *);
++static void *anonymous_file_allocator_data;
++
++void
++os_set_anonymous_file_allocator(int (*allocate)(void *), void *data)
++{
++   anonymous_file_allocator = allocate;
++   anonymous_file_allocator_data = data;
++}
++
++bool
++os_has_anonymous_file_allocator(void)
++{
++   return anonymous_file_allocator != NULL;
++}
++
+ /*
+  * Create a new, unique, anonymous file of the given size, and
+  * return the file descriptor for it. The file descriptor is set
+@@ -118,6 +134,10 @@
+ os_create_anonymous_file(off_t size, const char *debug_name)
+ {
+    int fd, ret;
++   if (anonymous_file_allocator) {
++      fd = anonymous_file_allocator(anonymous_file_allocator_data);
++      goto set_size;
++   }
+ #if defined(HAVE_MEMFD_CREATE)
+    if (!debug_name)
+       debug_name = "mesa-shared";
+@@ -172,6 +192,7 @@
+    free(name);
+ #endif
+
++set_size:
+    if (fd < 0)
+       return -1;
+
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -172,6 +172,12 @@
+ VIRGL_EXPORT int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks *cb);
+ VIRGL_EXPORT void virgl_renderer_poll(void); /* force fences */
+
++/* For the same-process render server. Set before init and clear after cleanup.
++ * The allocator returns an unlinked private regular file with O_RDWR and
++ * FD_CLOEXEC. The renderer sets its size and takes ownership. */
++VIRGL_EXPORT void
++virgl_renderer_set_in_process_shmem_allocator(int (*allocate)(void *), void *data);
++
+ /* we need to give qemu the cursor resource contents */
+ VIRGL_EXPORT void *virgl_renderer_get_cursor_data(uint32_t resource_id, uint32_t *width, uint32_t *height);
+
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -55,6 +55,7 @@
+ #endif
+
+ #include "virglrenderer.h"
++#include "util/anon_file.h"
+ #include "virtgpu_drm.h"
+
+ #include "virgl_context.h"
+@@ -812,6 +813,17 @@
+       ctx->retire_fences(ctx);
+    }
+    return true;
++}
++
++void
++virgl_renderer_set_in_process_shmem_allocator(int (*allocate)(void *), void *data)
++{
++#ifdef ENABLE_SAME_PROCESS_RENDER_SERVER
++   os_set_anonymous_file_allocator(allocate, data);
++#else
++   (void)allocate;
++   (void)data;
++#endif
+ }
+
+ void virgl_renderer_poll(void)
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -304,19 +304,21 @@
+ #if defined(HAVE_MEMFD_CREATE)
+    static const int blocked_seals = F_SEAL_WRITE;
+
+-   const int seals = fcntl(fd, F_GET_SEALS);
+-   if (seals & blocked_seals) {
+-      proxy_log("failed to validate shm seals(%d): blocked(%d)", seals, blocked_seals);
+-      return false;
++   if (!os_has_anonymous_file_allocator()) {
++      const int seals = fcntl(fd, F_GET_SEALS);
++      if (seals < 0 || (seals & blocked_seals)) {
++         proxy_log("failed to validate shm seals(%d): blocked(%d)", seals, blocked_seals);
++         return false;
++      }
+    }
+ #endif
+
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+-      proxy_log("failed to fstat shm fd");
++      proxy_log("failed to stat shm fd %d: %s", fd, strerror(errno));
+       return false;
+    }
+-   if ((uint64_t)st.st_size < expected_size) {
++   if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size < expected_size) {
+       proxy_log("shm size(%" PRIu64 ") smaller than expected(%" PRIu64 ")",
+                 (uint64_t)st.st_size, expected_size);
+       return false;
+@@ -329,6 +331,8 @@
+ add_required_seals_to_fd(int fd)
+ {
+ #if defined(HAVE_MEMFD_CREATE)
++   if (os_has_anonymous_file_allocator())
++      return 0;
+    return fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW);
+ #else
+    // if memfd_create is not available pretend file sealing worked

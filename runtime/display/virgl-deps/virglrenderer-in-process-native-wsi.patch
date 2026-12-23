@@ -1,0 +1,138 @@
+Subject: venus: support standard WSI flags and usage for native linear images
+
+Based on virglrenderer e0a1caf3b147bb26dfe524dbb85ded1177e7e49e after the OHOS native PRIME patch.
+Keep WSI image query and creation restrictions in one place.
+Native image blobs are exported as handles and do not require host aperture alignment.
+
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -628,6 +628,9 @@
+ 
+    uint32_t map_info = VIRGL_RENDERER_MAP_CACHE_NONE;
+    if (blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE) {
++      if (mem->native_image)
++         return false;
++
+       const bool visible = mem->property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+       const bool coherent = mem->property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+       const bool cached = mem->property_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -12,16 +12,13 @@
+ static bool
+ vkr_image_supports_native_blob(struct vkr_device *dev, const VkImageCreateInfo *info)
+ {
+-   const VkImageUsageFlags allowed = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+-      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    return virgl_native_memory && virgl_native_memory->allocate_image &&
+       dev->physical_device->native_memory_export &&
+-      !info->pNext && !info->flags && info->imageType == VK_IMAGE_TYPE_2D &&
+-      (info->format == VK_FORMAT_B8G8R8A8_UNORM || info->format == VK_FORMAT_R8G8B8A8_UNORM) &&
++      !info->pNext && info->imageType == VK_IMAGE_TYPE_2D &&
+       info->tiling == VK_IMAGE_TILING_LINEAR && info->sharingMode == VK_SHARING_MODE_EXCLUSIVE &&
+       info->mipLevels == 1 && info->arrayLayers == 1 && info->extent.depth == 1 &&
+       info->samples == VK_SAMPLE_COUNT_1_BIT && info->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+-      (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(info->usage & ~allowed);
++      vkr_native_linear_image_supported(info->format, info->usage, info->flags);
+ }
+ 
+ static bool
+@@ -34,10 +31,10 @@
+                                              create->extent.height, &allocation))
+       return false;
+    virgl_native_memory->release_image(allocation.allocation);
+-   if (!allocation.size || allocation.size % virgl_native_memory->map_alignment)
+-      return false;
+-
+-   if (!allocation.memory_type_bits)
++   /* Native image blobs are shared as handles and never mapped through the
++    * host-visible aperture. The platform decides their allocation size.
++    */
++   if (!allocation.size || !allocation.memory_type_bits)
+       return false;
+ 
+    image->native_blob_size = allocation.size;
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -8,6 +8,22 @@
+ 
+ #include "vkr_common.h"
+ 
++static inline bool
++vkr_native_linear_image_supported(VkFormat format, VkImageUsageFlags usage,
++                                  VkImageCreateFlags flags)
++{
++   const VkImageUsageFlags allowed = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++      VK_IMAGE_USAGE_SAMPLED_BIT |
++      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++
++   /* A nonzero external handle type already implies ALIAS_BIT. Mesa
++    * additionally passes it explicitly when creating or querying WSI images.
++    */
++   return (format == VK_FORMAT_B8G8R8A8_UNORM ||
++           format == VK_FORMAT_R8G8B8A8_UNORM) &&
++          usage && !(usage & ~allowed) && !(flags & ~VK_IMAGE_CREATE_ALIAS_BIT);
++}
++
+ struct vkr_image {
+    struct vkr_object base;
+    VkDeviceSize native_blob_size;
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -10,6 +10,7 @@
+ 
+ #include "vkr_context.h"
+ #include "vkr_device.h"
++#include "vkr_image.h"
+ #include "vkr_instance.h"
+ 
+ #ifdef HAVE_LINUX_UDMABUF_H
+@@ -298,14 +299,10 @@
+    { VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_SPEC_VERSION },
+ };
+ 
+-static bool
+-vkr_native_image_format(VkFormat format)
+-{
+-   return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_R8G8B8A8_UNORM;
+-}
+-
+ static const VkFormatFeatureFlags native_image_features =
+-   VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
++   VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
++   VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
++   VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+    VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+ 
+ /* The guest PRIME fd represents one linear plane. Host allocation and
+@@ -316,8 +313,6 @@
+                                     const VkPhysicalDeviceImageFormatInfo2 *info,
+                                     VkImageFormatProperties2 *props)
+ {
+-   const VkImageUsageFlags allowed = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+-      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *modifier = NULL;
+    const VkPhysicalDeviceExternalImageFormatInfo *external = NULL;
+    for (const VkBaseInStructure *next = info->pNext; next; next = next->pNext) {
+@@ -333,9 +328,8 @@
+       }
+    }
+ 
+-   if (!vkr_native_image_format(info->format) || info->type != VK_IMAGE_TYPE_2D ||
+-       !(info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || (info->usage & ~allowed) ||
+-       info->flags ||
++   if (!vkr_native_linear_image_supported(info->format, info->usage, info->flags) ||
++       info->type != VK_IMAGE_TYPE_2D ||
+        (info->tiling != VK_IMAGE_TILING_LINEAR && info->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) ||
+        (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) != (modifier != NULL) ||
+        (modifier && (modifier->drmFormatModifier != 0 || modifier->sharingMode != VK_SHARING_MODE_EXCLUSIVE)) ||
+@@ -889,7 +883,8 @@
+    vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
+                                           args->pFormatProperties);
+    if (physical_dev->native_image_dma_buf) {
+-      const VkFormatFeatureFlags flags = vkr_native_image_format(args->format) ?
++      const VkFormatFeatureFlags flags =
++         vkr_native_linear_image_supported(args->format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0) ?
+          args->pFormatProperties->formatProperties.linearTilingFeatures & native_image_features : 0;
+       const uint32_t count = (flags & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) ? 1 : 0;
+       VkDrmFormatModifierPropertiesListEXT *list = vkr_find_struct(args->pFormatProperties->pNext,

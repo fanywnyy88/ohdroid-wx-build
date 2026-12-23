@@ -1,0 +1,300 @@
+diff --git a/darwin/cpu/x86_64/code_page_registry.cpp b/darwin/cpu/x86_64/code_page_registry.cpp
+index 80cab161bc618bfd40cade830808e517e8d6ea75..6911f2a8d7cccbd9ee1a128616ea5d895635c383 100644
+--- a/darwin/cpu/x86_64/code_page_registry.cpp
++++ b/darwin/cpu/x86_64/code_page_registry.cpp
+@@ -150,9 +150,8 @@ void CodePageRegistry::retire_write_translations(std::uint64_t page) noexcept
+ 	for (const auto &member : participants_) {
+ 		if (member.participant->write_translations == nullptr)
+ 			continue;
+-		std::atomic_ref<std::uint64_t>{
+-			member.participant->write_translations[index].write_page}
+-			.store(1, std::memory_order_relaxed);
++		__atomic_store_n(&member.participant->write_translations[index].write_page,
++			1, __ATOMIC_RELAXED);
+ 	}
+ 	for (const auto &retirer : retirers_)
+ 		retirer.retire(retirer.context, page);
+@@ -266,9 +265,8 @@ CodePageRegistry::Settlement CodePageRegistry::retire_all_and_wait(
+ 			if (member.participant->write_translations == nullptr)
+ 				continue;
+ 			for (std::size_t index = 0; index < native_tlb_entry_count; ++index)
+-				std::atomic_ref<std::uint64_t>{
+-					member.participant->write_translations[index].write_page}
+-					.store(1, std::memory_order_relaxed);
++				__atomic_store_n(&member.participant->write_translations[index].write_page,
++					1, __ATOMIC_RELAXED);
+ 		}
+ 		for (const auto &retirer : retirers_)
+ 			retirer.retire(retirer.context, all_pages);
+diff --git a/darwin/cpu/x86_64/gadgets/executor.cpp b/darwin/cpu/x86_64/gadgets/executor.cpp
+index 95ee62bb116e27af60d3bbd7ba56385d2f8dd4f3..6044bac5493c7dad0099e5695fc3e538e3a097d9 100644
+--- a/darwin/cpu/x86_64/gadgets/executor.cpp
++++ b/darwin/cpu/x86_64/gadgets/executor.cpp
+@@ -28,7 +28,6 @@
+ #endif
+ #include <cstring>
+ #include <memory>
+-#include <memory_resource>
+ #include <new>
+ #include <optional>
+ #include <span>
+@@ -38,8 +37,6 @@
+ #include <utility>
+ #include <vector>
+ 
+-#include <malloc/malloc.h>
+-
+ namespace uml::cpu::x86_64::gadgets {
+ #if UML_GADGET_CACHE_CENSUS
+ namespace census = ::uml::cpu::gadget_cache::census;
+@@ -1224,7 +1221,7 @@ public:
+ 		for (const auto &slab : slabs_) {
+ 			if (!slab)
+ 				continue;
+-			slabs += malloc_size(slab.get());
++			slabs += sizeof(*slab);
+ 			for (const auto &slot : slab->slots) {
+ 				if (!slot.resident())
+ 					continue;
+@@ -1488,8 +1485,7 @@ private:
+ 		const Slot &slot) noexcept
+ 	{
+ 		const auto &program = slot.body->program;
+-		const auto replay = program.replay_bytes();
+-		const auto decoded = replay != 0 ? malloc_good_size(replay) : 0;
++		const auto decoded = program.replay_bytes();
+ 		return {
+ 			.allocated = gadget_cache::BodyArena::block_bytes(
+ 					slot.body->allocation_bytes()) +
+@@ -2427,7 +2423,7 @@ void Executor::prepare(::uml::memory::GuestAddressSpace &memory,
+ 			}
+ 		}
+ 		if (!replayed) {
+-			std::ranges::fill(storage_->entries, NativeTlbEntry{});
++			std::fill(storage_->entries.begin(), storage_->entries.end(), NativeTlbEntry{});
+ 			storage_->tlb_mapping_sequence = mapping_changes;
+ 		}
+ 	}
+diff --git a/darwin/cpu/x86_64/gadgets/native_memory.cpp b/darwin/cpu/x86_64/gadgets/native_memory.cpp
+index 27cad5d0cd73ffd0079116ae534f30b65ad014fc..812a7e7dacde09ae8e0af69dd5da5c18265b8459 100644
+--- a/darwin/cpu/x86_64/gadgets/native_memory.cpp
++++ b/darwin/cpu/x86_64/gadgets/native_memory.cpp
+@@ -234,12 +234,11 @@ extern "C" std::byte *uml_x86_64_gadget_tlb_miss(
+ 			(executable && registry->holds(address)) || other_holder;
+ 		const bool caches_code = writes_code && executor != nullptr &&
+ 			executor->page_holds_cached_code(address);
+-		std::atomic_ref<std::uintptr_t>{entry.write_data_minus_address}
+-			.store(delta, std::memory_order_relaxed);
+-		std::atomic_ref<std::uint64_t>{entry.write_page}.store(
++		__atomic_store_n(&entry.write_data_minus_address, delta, __ATOMIC_RELAXED);
++		__atomic_store_n(&entry.write_page,
+ 			page | (writes_code ? write_code_tag : 0) |
+ 				(caches_code ? write_cached_code_tag : 0),
+-			std::memory_order_relaxed);
++			__ATOMIC_RELAXED);
+ 		std::atomic_thread_fence(std::memory_order_seq_cst);
+ 		bool settled = registry == nullptr || registry->changes() == changes;
+ #if DARWIN_UML_X86_64_GUEST
+diff --git a/darwin/cpu/x86_64/gadgets/program.cpp b/darwin/cpu/x86_64/gadgets/program.cpp
+index cc71f710a27d749a53da91b2934a3cfa74e5d86b..c9af6b5505be7d36df925b870408b67cba609a82 100644
+--- a/darwin/cpu/x86_64/gadgets/program.cpp
++++ b/darwin/cpu/x86_64/gadgets/program.cpp
+@@ -146,7 +146,7 @@ std::span<const Gadget> Program::replay_instructions() const noexcept
+ 		return {};
+ 	const auto bytes = gadgets.size() * sizeof(Gadget);
+ 	try {
+-		auto storage = std::make_unique_for_overwrite<std::byte[]>(bytes);
++		std::unique_ptr<std::byte[]> storage{new std::byte[bytes]};
+ 		std::memcpy(storage.get(), gadgets.data(), bytes);
+ 		std::byte *expected = nullptr;
+ 		if (decoded_.compare_exchange_strong(expected, storage.get(),
+@@ -167,9 +167,8 @@ Program::Program(ExecutionMode mode, std::uint64_t address,
+ 	: address_{normalize_instruction_pointer(mode, address)},
+ 	  mode_{mode}, check_head_{check_head}, owns_{true}
+ {
+-	auto stream = std::make_unique_for_overwrite<std::uintptr_t[]>(
+-		stream_header_words + words.size());
+-	auto bytes = std::make_unique_for_overwrite<std::byte[]>(source.size());
++	std::unique_ptr<std::uintptr_t[]> stream{new std::uintptr_t[stream_header_words + words.size()]};
++	std::unique_ptr<std::byte[]> bytes{new std::byte[source.size()]};
+ 	stream[0] = address_;
+ 	stream[1] = address_ + source.size();
+ 	if (!words.empty())
+diff --git a/darwin/cpu/x86_64/gadgets/translation_body.hpp b/darwin/cpu/x86_64/gadgets/translation_body.hpp
+index 3536e20799c0dc082e406be0b396ad1686b45def..a7e95e335ba978a8563e86dae2ed3d8775c8216c 100644
+--- a/darwin/cpu/x86_64/gadgets/translation_body.hpp
++++ b/darwin/cpu/x86_64/gadgets/translation_body.hpp
+@@ -86,14 +86,10 @@ struct alignas(16) Body final {
+ 			::uml::cpu::gadget_cache::load_pair(&code_pages[index],
+ 				result.pages[index].identity,
+ 				result.pages[index].version);
+-		const auto state = std::atomic_ref<std::uint8_t>{
+-			const_cast<std::uint8_t &>(stamp_state)}.load(
+-				std::memory_order_relaxed);
++		const auto state = __atomic_load_n(&stamp_state, __ATOMIC_RELAXED);
+ 		result.count = state & (stamps_complete_bit - 1U);
+ 		result.complete = (state & stamps_complete_bit) != 0U;
+-		result.flush_serial = std::atomic_ref<std::uint64_t>{
+-			const_cast<std::uint64_t &>(flush_serial)}.load(
+-				std::memory_order_relaxed);
++		result.flush_serial = __atomic_load_n(&flush_serial, __ATOMIC_RELAXED);
+ 		return result;
+ 	}
+ 	void set_stamps(const ProgramCodeStamps &stamps) noexcept
+@@ -102,12 +98,10 @@ struct alignas(16) Body final {
+ 			::uml::cpu::gadget_cache::store_pair(&code_pages[index],
+ 				stamps.pages[index].identity,
+ 				stamps.pages[index].version);
+-		std::atomic_ref<std::uint8_t>{stamp_state}.store(
++		__atomic_store_n(&stamp_state,
+ 			static_cast<std::uint8_t>(stamps.count |
+-				(stamps.complete ? stamps_complete_bit : 0U)),
+-			std::memory_order_relaxed);
+-		std::atomic_ref<std::uint64_t>{flush_serial}.store(
+-			stamps.flush_serial, std::memory_order_relaxed);
++				(stamps.complete ? stamps_complete_bit : 0U)), __ATOMIC_RELAXED);
++		__atomic_store_n(&flush_serial, stamps.flush_serial, __ATOMIC_RELAXED);
+ 	}
+ 
+ 	Program program;
+diff --git a/darwin/cpu/x86_64/gadgets/translation_space.cpp b/darwin/cpu/x86_64/gadgets/translation_space.cpp
+index 5edc0fa8c8f81285c29f36998ab529d41e197618..521b554876d81a9f8a333318fcce3fee473acda9 100644
+--- a/darwin/cpu/x86_64/gadgets/translation_space.cpp
++++ b/darwin/cpu/x86_64/gadgets/translation_space.cpp
+@@ -6,8 +6,6 @@
+ #include <cstring>
+ #include <new>
+ 
+-#include <malloc/malloc.h>
+-
+ namespace uml::cpu::x86_64::gadgets {
+ namespace {
+ 
+@@ -536,8 +534,7 @@ const LinkRecord *Space::find_link(
+ 
+ std::uint64_t Space::cell_rip(IndirectLinkEntry &entry) noexcept
+ {
+-	return std::atomic_ref<std::uint64_t>{entry.guest_rip}.load(
+-		std::memory_order_relaxed);
++	return __atomic_load_n(&entry.guest_rip, __ATOMIC_RELAXED);
+ }
+ 
+ bool Space::untrained(IndirectLink &site, std::uint64_t empty) noexcept
+@@ -590,18 +587,16 @@ void Space::learn_indirect(
+ 	for (auto &entry : site.entries) {
+ 		if (cell_rip(entry) != target)
+ 			continue;
+-		if (std::atomic_ref<const BlockLink *>{entry.link}.load(
+-			    std::memory_order_relaxed) != target_link)
++		if (__atomic_load_n(&entry.link, __ATOMIC_RELAXED) != target_link)
+ 			gadget_cache::store_pair(&entry, target,
+ 				gadget_cache::word_of(target_link));
+ 		return;
+ 	}
+-	std::atomic_ref<std::uint8_t> replacement{site.next_replacement};
+-	const auto next = replacement.load(std::memory_order_relaxed);
++	const auto next = __atomic_load_n(&site.next_replacement, __ATOMIC_RELAXED);
+ 	gadget_cache::store_pair(&site.entries[next & 1U], target,
+ 		gadget_cache::word_of(target_link));
+-	replacement.store(static_cast<std::uint8_t>((next + 1U) & 1U),
+-		std::memory_order_relaxed);
++	__atomic_store_n(&site.next_replacement, static_cast<std::uint8_t>((next + 1U) & 1U),
++		__ATOMIC_RELAXED);
+ }
+ 
+ TargetLinkTable *Space::target_table(ExecutionMode mode) noexcept
+@@ -616,7 +611,7 @@ TargetLinkTable *Space::target_table(ExecutionMode mode) noexcept
+ 		auto &owned = targets_storage_[mode_index(mode)];
+ 		owned = std::make_unique<TargetLinkTable>(vacant_target_links());
+ 		account_.charge(static_cast<std::ptrdiff_t>(
+-			malloc_good_size(sizeof(TargetLinkTable))));
++			sizeof(TargetLinkTable)));
+ 		published.store(owned.get(), std::memory_order_release);
+ 		return owned.get();
+ 	} catch (...) {
+@@ -756,8 +751,7 @@ void Space::reset_all() noexcept
+ 					gadget_cache::store_pair(&entry, empty,
+ 						gadget_cache::word_of(
+ 							empty_link_[mode]));
+-				std::atomic_ref<std::uint8_t>{site->next_replacement}
+-					.store(0, std::memory_order_relaxed);
++				__atomic_store_n(&site->next_replacement, 0, __ATOMIC_RELAXED);
+ 			}
+ 			shard.live_indirect[mode].clear();
+ 		}
+diff --git a/darwin/cpu/x86_64/gadgets/translation_space.hpp b/darwin/cpu/x86_64/gadgets/translation_space.hpp
+index 2abfac34f2bf805fc115eff8ee77242341f60f8b..800df5f50a9f33bf3c53406efaa0b8a0da094639 100644
+--- a/darwin/cpu/x86_64/gadgets/translation_space.hpp
++++ b/darwin/cpu/x86_64/gadgets/translation_space.hpp
+@@ -18,9 +18,10 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
+-#include <memory_resource>
+ #include <mutex>
++#ifdef __APPLE__
+ #include <os/lock.h>
++#endif
+ #include <span>
+ #include <unordered_map>
+ #include <utility>
+@@ -446,6 +447,7 @@ private:
+ 
+ 	/* A last release drops this lock before taking page locks. Let the
+ 	 * releasing carrier reacquire it without a forced handoff per body. */
++#ifdef __APPLE__
+ 	class ShardLock final {
+ 	public:
+ 		void lock() noexcept { os_unfair_lock_lock(&lock_); }
+@@ -454,6 +456,9 @@ private:
+ 	private:
+ 		os_unfair_lock lock_ = OS_UNFAIR_LOCK_INIT;
+ 	};
++#else
++	using ShardLock = std::mutex;
++#endif
+ 
+ 	struct Shard final {
+ 		mutable ShardLock mutex;
+@@ -579,8 +584,8 @@ private:
+ 	 * charged to the account as they grow and shrink. The arenas are not
+ 	 * safe to share, so every use of them is behind arena_mutex_. */
+ 	mutable std::mutex arena_mutex_;
+-	gadget_cache::BodyArena streams_{std::pmr::new_delete_resource()};
+-	gadget_cache::BodyArena sources_{std::pmr::new_delete_resource()};
++	gadget_cache::BodyArena streams_{gadget_pmr::new_delete_resource()};
++	gadget_cache::BodyArena sources_{gadget_pmr::new_delete_resource()};
+ 	gadget_cache::AttachedExecutors attached_;
+ 	/* What decides a shared space is renewed, and that it was. */
+ 	gadget_cache::RenewalLedger ledger_;
+diff --git a/darwin/runtime/x86_gadget_runtime.cpp b/darwin/runtime/x86_gadget_runtime.cpp
+index 7d82cca4f4c4fa7e6103d220d9aa164c9a48288f..fdbf101f5789088e8d408f41324ee7879b7da8a5 100644
+--- a/darwin/runtime/x86_gadget_runtime.cpp
++++ b/darwin/runtime/x86_gadget_runtime.cpp
+@@ -6,7 +6,12 @@
+ #include "cpu/x86_64/gadgets/exception_checks.hpp"
+ #include "cpu/x86_64/gadgets/program.hpp"
+ #include "runtime/x86_runtime_support.hpp"
++#ifdef __OHOS__
++#include <asm/hwcap.h>
++#include <sys/auxv.h>
++#else
+ #include "platform/apple/host_features.hpp"
++#endif
+ #include "uml_darwin_static_mmu.h"
+ 
+ #include <algorithm>
+@@ -113,9 +118,13 @@ void trace_fatal(const char *stage, const x86_64::CpuState &cpu,
+ [[nodiscard]] bool host_runs_x86_engine() noexcept
+ {
+ 	static const bool supported = [] {
++#ifdef __OHOS__
++		const bool lse2 = (getauxval(AT_HWCAP) & HWCAP_USCAT) != 0;
++#else
+ 		const bool lse2 =
+ 			::uml::platform::apple::probed_host_capabilities().has(
+ 				::uml::platform::ArmFeature::lse2);
++#endif
+ 		if (!lse2)
+ 			std::fputs("Darwin x86 runtime: the host lacks FEAT_LSE2, "
+ 				"which the x86-64 engine requires\n", stderr);

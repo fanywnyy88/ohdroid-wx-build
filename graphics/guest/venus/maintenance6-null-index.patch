@@ -1,0 +1,94 @@
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -43,6 +43,7 @@
+    { "xfb_order", VN_DEBUG_XFB_ORDER },
+    { "xfb_streams", VN_DEBUG_XFB_STREAMS },
+    { "xfb_indirect", VN_DEBUG_XFB_INDIRECT },
++   { "null_index", VN_DEBUG_NULL_INDEX },
+    { "int64_lower", VN_DEBUG_INT64_LOWER },
+    { "viewport_zero", VN_DEBUG_VIEWPORT_ZERO },
+    { "viewport_remap", VN_DEBUG_VIEWPORT_REMAP },
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -140,6 +140,7 @@
+    VN_DEBUG_LOGIC_OP_TILE = 1ull << 22,
+    VN_DEBUG_VERTEX_REPLAY = 1ull << 23,
+    VN_DEBUG_XFB_INDIRECT = 1ull << 24,
++   VN_DEBUG_NULL_INDEX = 1ull << 25,
+ };
+
+ enum vn_perf {
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -713,6 +713,17 @@
+       result = vn_viewport_device_init(dev);
+    if (result == VK_SUCCESS)
+       result = vn_vertex_replay_device_init(dev);
++   if (result == VK_SUCCESS && VN_DEBUG(NULL_INDEX) &&
++       vn_physical_device_is_maleoon_920(physical_dev) &&
++       dev->base.vk.enabled_features.maintenance5 &&
++       dev->base.vk.enabled_features.robustBufferAccess2 &&
++       dev->base.vk.enabled_features.nullDescriptor &&
++       !dev->base.vk.enabled_features.protectedMemory &&
++       dev->queue_family_count == 1 && !dev->vertex_replay) {
++      result = vn_buffer_create_device_local(dev, alloc, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
++                                             sizeof(uint32_t), &dev->null_index_buffer,
++                                             &dev->null_index_memory);
++   }
+    if (result != VK_SUCCESS) {
+       vn_DestroyDevice(vn_device_to_handle(dev), alloc);
+       return vn_error(instance, result);
+@@ -741,6 +752,8 @@
+    if (!dev)
+       return;
+
++   vn_DestroyBuffer(device, dev->null_index_buffer, alloc);
++   vn_FreeMemory(device, dev->null_index_memory, alloc);
+    vn_vertex_replay_device_fini(dev);
+    vn_viewport_device_fini(dev);
+    vn_xfb_device_fini(dev);
+diff --git a/src/virtio/vulkan/vn_device.h b/src/virtio/vulkan/vn_device.h
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -47,6 +47,8 @@
+    struct vn_bcn_pipeline *bcn;
+    struct vn_blend_render *blend;
+    struct vn_xfb_device *xfb;
++   VkBuffer null_index_buffer;
++   VkDeviceMemory null_index_memory;
+
+    bool has_sync2;
+    bool viewport_zero;
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1547,6 +1547,10 @@
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   if (!buffer && dev->null_index_buffer) {
++      vn_CmdBindIndexBuffer2(commandBuffer, buffer, offset, VK_WHOLE_SIZE, indexType);
++      return;
++   }
+    if (dev->vertex_replay)
+       cmd->vertex_replay.index = (struct vn_vertex_replay_index) {
+          .buffer = buffer, .offset = offset, .type = indexType, .bound = true,
+@@ -1564,6 +1568,15 @@
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   if (!buffer && dev->null_index_buffer) {
++      /* Every fetch is out of range and robustBufferAccess2 supplies zero.
++       * Keep the draw arguments and index type intact.
++       */
++      buffer = dev->null_index_buffer;
++      size = 0;
++      if (VN_DEBUG(RESULT))
++         vn_log(dev->instance, "WINETONG_VENUS_NULL_INDEX type=%d", indexType);
++   }
+    if (dev->vertex_replay)
+       cmd->vertex_replay.index = (struct vn_vertex_replay_index) {
+          .buffer = buffer, .offset = offset, .size = size, .type = indexType, .bound = true, .sized = true,

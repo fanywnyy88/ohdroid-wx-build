@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Report the desktop on screen. xfce4-session runs this as an autostart
+# entry after it has launched the session clients, so the panel and desktop
+# windows may not exist yet: poll the X tree until both are there, then print
+# the marker on the console. The host keeps its boot animation until the
+# marker arrives; a session that never shows both windows still reports
+# after the timeout so the host does not wait forever.
+set -u
+
+tries=0
+panel=0
+desktop=0
+while [ "$tries" -lt 120 ]; do
+    tree=$(xwininfo -root -tree 2>/dev/null) || tree=
+    case $tree in
+        *'"xfce4-panel"'*|*'"Xfce4-panel"'*) panel=1 ;;
+    esac
+    case $tree in
+        *'"xfdesktop"'*) desktop=1 ;;
+    esac
+    if [ "$panel" = 1 ] && [ "$desktop" = 1 ]; then
+        break
+    fi
+    tries=$((tries + 1))
+    sleep 0.5
+done
+if [ ! "$panel" = 1 ] || [ ! "$desktop" = 1 ]; then
+    printf 'ulix-desktop-ready: panel=%s desktop=%s after %s tries\n' "$panel" "$desktop" "$tries" >&2
+fi
+# The service owns /dev/hvc0 as its stdout and the whole session chain
+# inherits it, so the marker reaches the host on standard output.
+printf '%s\n' ULIX_XFCE_READY

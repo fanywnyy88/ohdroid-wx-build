@@ -1,0 +1,35 @@
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index f7a0172..3820711 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -978,7 +978,7 @@ void CodeCache::FinalizeCodePages(MappedCodeCacheFile& Code, std::span<std::byte
+   // buffer onto the requested CodeBuffer window. MREMAP_DONTUNMAP is used to
+   // leave the old VA range reserved so that we can cleanly deallocate it
+   // through Allocator.
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__OHOS__)
+   void* RemapResult = MAP_FAILED;
+   errno = ENOTSUP;
+ #else
+diff --git a/FEXCore/Source/Utils/FileUtils.cpp b/FEXCore/Source/Utils/FileUtils.cpp
+index c77e15f..ecf487b 100644
+--- a/FEXCore/Source/Utils/FileUtils.cpp
++++ b/FEXCore/Source/Utils/FileUtils.cpp
+@@ -133,7 +133,7 @@ static bool RecursiveRemoveDirectory(int parent_fd, const char* Directory) {
+   }
+
+   while (true) {
+-    ssize_t read = getdents64(dir_fd, dirent_buffer, dirent_size);
++    ssize_t read = getdents64(dir_fd, reinterpret_cast<struct dirent *>(dirent_buffer), dirent_size);
+
+     if (read == -1) {
+       if (errno == EINVAL) {
+@@ -226,7 +226,7 @@ FEX_DEFAULT_VISIBILITY void WalkDirectory(std::string_view Directory,
+   }
+
+   while (true) {
+-    ssize_t read = getdents64(dir_fd, dirent_buffer, dirent_size);
++    ssize_t read = getdents64(dir_fd, reinterpret_cast<struct dirent *>(dirent_buffer), dirent_size);
+
+     if (read == -1) {
+       if (errno == EINVAL) {

@@ -1,0 +1,221 @@
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+index 88a6763..232dbea 100644
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -14,4 +14,5 @@
+ #include "vn_blend_render.h"
+ #include "vn_int64.h"
++#include "vn_tess_isoline.h"
+ #include "vn_xfb_position.h"
+ #include "vn_xfb_capture.h"
+@@ -258,4 +259,48 @@ vn_xfb_position_enabled(const struct vn_device *dev)
+ /* shader module commands */
+
++static VkResult
++vn_create_shader_module(struct vn_device *dev,
++                        const VkShaderModuleCreateInfo *info,
++                        const VkAllocationCallbacks *alloc,
++                        VkShaderModule *handle)
++{
++   const bool save_code = dev->xfb || VN_DEBUG(BLEND_PIPELINE) || vn_xfb_position_enabled(dev);
++   const size_t code_size = save_code ? info->codeSize : 0;
++   if (code_size > SIZE_MAX - sizeof(struct vn_shader_module))
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   struct vn_shader_module *mod =
++      vk_zalloc(alloc, sizeof(*mod) + code_size, VN_DEFAULT_ALIGN,
++                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!mod)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   vn_object_base_init(&mod->base, VK_OBJECT_TYPE_SHADER_MODULE, &dev->base);
++   mod->code_size = code_size;
++   mod->xfb_deferred = dev->xfb && vn_xfb_shader_has_multistream(info);
++   if (code_size)
++      memcpy(mod->code, info->pCode, code_size);
++
++   *handle = vn_shader_module_to_handle(mod);
++   if (!mod->xfb_deferred)
++      vn_async_vkCreateShaderModule(dev->primary_ring, vn_device_to_handle(dev), info, NULL, handle);
++   return VK_SUCCESS;
++}
++
++static void
++vn_destroy_shader_module(struct vn_device *dev, VkShaderModule handle,
++                         const VkAllocationCallbacks *alloc)
++{
++   struct vn_shader_module *mod = vn_shader_module_from_handle(handle);
++   if (!mod)
++      return;
++
++   if (!mod->xfb_deferred)
++      vn_async_vkDestroyShaderModule(dev->primary_ring, vn_device_to_handle(dev), handle, NULL);
++   vn_object_base_fini(&mod->base);
++   free(mod->int64_spec_map);
++   vk_free(alloc, mod);
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_CreateShaderModule(VkDevice device,
+@@ -267,7 +312,4 @@ vn_CreateShaderModule(VkDevice device,
+    const VkAllocationCallbacks *alloc =
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+-
+-   VkShaderModuleCreateInfo lowered = { 0 };
+-   struct vn_int64_spec_map *spec_map = NULL;
+    const struct vn_shader_rewrite_options options = {
+       .int64 = VN_DEBUG(INT64_LOWER),
+@@ -275,4 +317,6 @@ vn_CreateShaderModule(VkDevice device,
+       .scalar_block_layout = dev->base.vk.enabled_features.scalarBlockLayout,
+    };
++   VkShaderModuleCreateInfo lowered = { 0 };
++   struct vn_int64_spec_map *spec_map = NULL;
+    VkResult result = vn_shader_rewrite_module(pCreateInfo, options, &lowered, &spec_map);
+    if (result == VK_SUCCESS)
+@@ -281,38 +325,31 @@ vn_CreateShaderModule(VkDevice device,
+       return vn_error(dev->instance, result);
+
+-   const bool deferred = dev->xfb && vn_xfb_shader_has_multistream(pCreateInfo);
+-   const bool save_code = dev->xfb || VN_DEBUG(BLEND_PIPELINE) || vn_xfb_position_enabled(dev);
+-   const size_t code_size = save_code ? pCreateInfo->codeSize : 0;
+-   if (code_size > SIZE_MAX - sizeof(struct vn_shader_module)) {
+-      free(spec_map);
+-      free((void *)lowered.pCode);
+-      return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+-   }
+-
+-   struct vn_shader_module *mod =
+-      vk_zalloc(alloc, sizeof(*mod) + code_size, VN_DEFAULT_ALIGN,
+-                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+-   if (!mod) {
+-      free(spec_map);
+-      free((void *)lowered.pCode);
+-      return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++   VkShaderModule isoline = VK_NULL_HANDLE;
++   if (options.tess_isoline) {
++      VkShaderModuleCreateInfo variant;
++      result = vn_tess_isoline_lower(pCreateInfo, VN_TESS_ISOLINE_UNSPECIFIED, &variant);
++      if (result == VK_SUCCESS) {
++         result = vn_create_shader_module(dev, &variant, alloc, &isoline);
++         free((void *)variant.pCode);
++      }
++      if (result != VK_SUCCESS && result != VK_NOT_READY)
++         goto fail;
+    }
+
+-   vn_object_base_init(&mod->base, VK_OBJECT_TYPE_SHADER_MODULE, &dev->base);
+-   mod->code_size = code_size;
++   result = vn_create_shader_module(dev, pCreateInfo, alloc, pShaderModule);
++   if (result != VK_SUCCESS)
++      goto fail;
++   struct vn_shader_module *mod = vn_shader_module_from_handle(*pShaderModule);
+    mod->int64_spec_map = spec_map;
+-   mod->xfb_deferred = deferred;
+-   if (code_size)
+-      memcpy(mod->code, pCreateInfo->pCode, code_size);
+-
+-   VkShaderModule mod_handle = vn_shader_module_to_handle(mod);
+-   if (!mod->xfb_deferred)
+-      vn_async_vkCreateShaderModule(dev->primary_ring, device, pCreateInfo, NULL,
+-                                   &mod_handle);
+-
+-   *pShaderModule = mod_handle;
++   mod->isoline_variant = isoline;
++   mod->tess_eval_isolines = options.tess_isoline && vn_tess_isoline_evaluation(pCreateInfo);
+    free((void *)lowered.pCode);
+-
+    return VK_SUCCESS;
++
++fail:
++   vn_destroy_shader_module(dev, isoline, alloc);
++   free(spec_map);
++   free((void *)lowered.pCode);
++   return vn_error(dev->instance, result);
+ }
+
+@@ -323,17 +360,11 @@ vn_DestroyShaderModule(VkDevice device,
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+-   struct vn_shader_module *mod = vn_shader_module_from_handle(shaderModule);
++   const struct vn_shader_module *mod = vn_shader_module_from_handle(shaderModule);
+    const VkAllocationCallbacks *alloc =
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+-
+-   if (!mod)
+-      return;
+-
+-   if (!mod->xfb_deferred)
+-      vn_async_vkDestroyShaderModule(dev->primary_ring, device, shaderModule, NULL);
+-
+-   vn_object_base_fini(&mod->base);
+-   free(mod->int64_spec_map);
+-   vk_free(alloc, mod);
++   if (mod) {
++      vn_destroy_shader_module(dev, mod->isoline_variant, alloc);
++      vn_destroy_shader_module(dev, shaderModule, alloc);
++   }
+ }
+
+@@ -2274,4 +2305,21 @@ vn_int64_stage_spec_map(const VkPipelineShaderStageCreateInfo *stage)
+ }
+
++static bool
++vn_shader_evaluation_declares_isolines(const VkPipelineShaderStageCreateInfo *stages,
++                                       uint32_t count)
++{
++   for (uint32_t i = 0; i < count; i++) {
++      if (stages[i].stage != VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
++         continue;
++
++      const struct vn_shader_module *mod = vn_shader_module_from_handle(stages[i].module);
++      if (mod)
++         return mod->tess_eval_isolines;
++      const VkShaderModuleCreateInfo *code = vn_int64_inline_module(&stages[i]);
++      return code && vn_tess_isoline_evaluation(code);
++   }
++   return false;
++}
++
+ static VkResult
+ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+@@ -2308,5 +2356,7 @@ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+          const bool can_inline = options.int64 ||
+             (options.tess_isoline && stages[j].stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT);
++         const struct vn_shader_module *mod = vn_shader_module_from_handle(stages[j].module);
+          needs_rewrite = (can_inline && vn_int64_inline_module(&stages[j])) ||
++                         (options.tess_isoline && mod && mod->isoline_variant) ||
+                          (options.int64 && spec && spec->mapEntryCount && vn_int64_stage_spec_map(&stages[j]));
+       }
+@@ -2334,10 +2384,20 @@ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+          continue;
+
++      struct vn_shader_rewrite_options pipeline_options = options;
++      pipeline_options.tess_isoline_from_evaluation = options.tess_isoline &&
++         vn_shader_evaluation_declares_isolines(stages, stages_count);
++
+       memcpy(next, stages, stages_count * sizeof(*next));
+       for (uint32_t j = 0; j < stages_count; j++) {
+          const struct vn_int64_spec_map *spec_map = vn_int64_stage_spec_map(&next[j]);
+-         VkResult result = vn_shader_rewrite_stage(&next[j], options, spec_map, &fix->shaders);
++         VkResult result = vn_shader_rewrite_stage(&next[j], pipeline_options, spec_map, &fix->shaders);
+          if (result != VK_SUCCESS && result != VK_NOT_READY)
+             return result;
++         if (pipeline_options.tess_isoline_from_evaluation &&
++             next[j].stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) {
++            const struct vn_shader_module *mod = vn_shader_module_from_handle(next[j].module);
++            if (mod && mod->isoline_variant)
++               next[j].module = mod->isoline_variant;
++         }
+       }
+       vn_shader_set_pipeline_stages(type, fix->infos, i, next);
+diff --git a/src/virtio/vulkan/vn_pipeline.h b/src/virtio/vulkan/vn_pipeline.h
+index 0dbf468..f9d4141 100644
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -20,4 +20,6 @@ struct vn_shader_module {
+    size_t code_size;
+    struct vn_int64_spec_map *int64_spec_map;
++   VkShaderModule isoline_variant;
++   bool tess_eval_isolines;
+    bool xfb_deferred;
+    uint32_t code[];

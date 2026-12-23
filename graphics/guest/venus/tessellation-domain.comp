@@ -1,0 +1,22 @@
+/* SPDX-License-Identifier: MIT */
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tessellation-domain.glsl"
+layout(local_size_x = 32) in;
+void main()
+{
+    patch_index = gl_GlobalInvocationID.x;
+    if (patch_index >= params.patch_count)
+        return;
+    PatchInput factors = input_data.patches[patch_index];
+    partitioning = factors.flags & 3;
+    points_mode = (factors.flags & OUTPUT_POINTS) != 0;
+    flip_winding = (factors.flags & FLIP_WINDING) != 0;
+    count = uvec2(0);
+    switch (factors.domain) {
+    case 0: poly_tess_tri_process(factors); break;
+    case 1: poly_tess_quad_process(factors); break;
+    case 2: poly_tess_isoline_process(factors); break;
+    }
+    counts.patches[patch_index] = count;
+}

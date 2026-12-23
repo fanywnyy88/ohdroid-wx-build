@@ -1,0 +1,23 @@
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 3100bfb..1c29a9f 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -14697,7 +14697,17 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
+    caps->v2.capability_bits |= VIRGL_CAP_COPY_TRANSFER;
+
+
+-   if (has_feature(feat_arb_buffer_storage) && !vrend_state.use_external_blob) {
++   /* A guest that maps a buffer coherently creates it as a blob and maps what
++    * the host exports. Only the shared host pages behind GL_AMD_pinned_memory
++    * export; a glBufferStorage buffer keeps its pages in the GL driver, the
++    * export fails and the guest's kernel refuses RESOURCE_MAP_BLOB, which
++    * ends in the guest's GL_OUT_OF_MEMORY (Xwayland's glamor aborts on it).
++    * Offer the capability only where the pages can be pinned: a Zink host
++    * whose Vulkan driver has no VK_EXT_external_memory_host names Mesa as its
++    * vendor and cannot pin.
++    */
++   if (has_feature(feat_arb_buffer_storage) && has_feature(feat_amd_pinned_memory) &&
++       !vrend_state.use_external_blob) {
+       const char *vendor = (const char *)glGetString(GL_VENDOR);
+       /* A Mesa driver always names Mesa as the GL vendor; only some of them
+        * repeat it in the renderer string. */

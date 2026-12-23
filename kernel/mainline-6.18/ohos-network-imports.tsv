@@ -1,0 +1,5 @@
+# Additional imports for the OHOS host network backend.
+darwin_uml_net_irq_fd	GLOBAL	yes	runtime-network	uml_darwin_network.h
+darwin_uml_net_open	GLOBAL	yes	runtime-network	uml_darwin_network.h
+darwin_uml_net_read	GLOBAL	yes	runtime-network	uml_darwin_network.h
+darwin_uml_net_write	GLOBAL	yes	runtime-network	uml_darwin_network.h

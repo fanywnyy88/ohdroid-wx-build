@@ -1,0 +1,14 @@
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -88,5 +88,10 @@ vn_env_init_once(void)
+    vn_env.debug =
+       parse_debug_string(os_get_option("VN_DEBUG"), vn_debug_options);
++   if (debug_get_bool_option("UML_VENUS_GRAPHICS_COMPAT", false)) {
++      vn_env.debug |= VN_DEBUG_D3D9_TRIAL | VN_DEBUG_BCN_DECODE | VN_DEBUG_BLEND_PIPELINE |
++                     VN_DEBUG_NO_GPL | VN_DEBUG_XFB_POSITION | VN_DEBUG_XFB_ORDER |
++                     VN_DEBUG_XFB_STREAMS | VN_DEBUG_XFB_INDIRECT | VN_DEBUG_VIEWPORT_REMAP;
++   }
+    vn_env.perf =
+       parse_debug_string(os_get_option("VN_PERF"), vn_perf_options);
+ }

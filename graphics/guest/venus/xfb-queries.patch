@@ -1,0 +1,541 @@
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -26,6 +26,13 @@
+
+ static void
+ vn_cmd_submit(struct vn_command_buffer *cmd);
++
++static void
++vn_cmd_xfb_flush_native_queries(VkCommandBuffer handle);
++static void
++vn_cmd_xfb_before_transfer(VkCommandBuffer handle);
++static void
++vn_cmd_xfb_publish_transfer(VkCommandBuffer handle);
+
+ #define VN_CMD_EMIT_RAW(cmd_name, commandBuffer, track_state, ...)               \
+    do {                                                                      \
+@@ -621,13 +628,13 @@
+ }
+
+ static inline void
+-vn_cmd_merge_query_records(struct vn_command_buffer *primary_cmd,
+-                           struct vn_command_buffer *secondary_cmd)
++vn_cmd_merge_query_list(struct vn_command_buffer *primary_cmd,
++                        struct list_head *dst, struct list_head *src)
+ {
+    struct vn_command_pool *cmd_pool = vn_cmd_pool(primary_cmd);
+
+    list_for_each_entry_safe(struct vn_cmd_query_record, secondary_record,
+-                            &secondary_cmd->builder.query_records, head) {
++                            src, head) {
+       struct vn_cmd_query_record *record = vn_cmd_pool_alloc_query_record(
+          cmd_pool, secondary_record->query_pool, secondary_record->query,
+          secondary_record->query_count, secondary_record->copy);
+@@ -636,7 +643,7 @@
+          return;
+       }
+
+-      list_addtail(&record->head, &primary_cmd->builder.query_records);
++      list_addtail(&record->head, dst);
+    }
+ }
+
+@@ -793,8 +800,10 @@
+    /* reset cmd builder */
+    vk_free(&cmd->base.vk.pool->alloc, cmd->builder.present_src_images);
+    vn_cmd_pool_free_query_records(cmd_pool, &cmd->builder.query_records);
++   vn_cmd_pool_free_query_records(cmd_pool, &cmd->builder.xfb_native_results);
+    memset(&cmd->builder, 0, sizeof(cmd->builder));
+    list_inithead(&cmd->builder.query_records);
++   list_inithead(&cmd->builder.xfb_native_results);
+
+    if (cmd->linked_qfb_cmd) {
+       vn_query_feedback_cmd_free(cmd->linked_qfb_cmd);
+@@ -922,6 +931,7 @@
+                          VN_CS_ENCODER_STORAGE_SHMEM_POOL, 16 * 1024);
+
+       list_inithead(&cmd->builder.query_records);
++      list_inithead(&cmd->builder.xfb_native_results);
+
+       VkCommandBuffer cmd_handle = vn_command_buffer_to_handle(cmd);
+       pCommandBuffers[i] = cmd_handle;
+@@ -1180,6 +1190,10 @@
+    if (cmd->base.vk.state != MESA_VK_COMMAND_BUFFER_STATE_RECORDING)
+       return vn_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+
++   if (cmd->base.vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++       !list_is_empty(&cmd->builder.xfb_native_results))
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++
+    const VkResult record_result = vk_command_buffer_get_record_result(&cmd->base.vk);
+    if (record_result != VK_SUCCESS) {
+       cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INVALID;
+@@ -1412,6 +1426,7 @@
+    if (VN_DEBUG(BLEND_PIPELINE))
+       pRenderingInfo = vn_blend_begin_rendering(cmd, pRenderingInfo);
+    vn_cmd_begin_rendering(cmd, pRenderingInfo);
++   cmd->builder.xfb_suspending = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
+
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+    if (dev->xfb && !pRenderingInfo->flags && !pRenderingInfo->pNext &&
+@@ -1431,6 +1446,8 @@
+
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    vn_cmd_end_rendering(cmd);
++   if (!cmd->builder.xfb_suspending)
++      vn_cmd_xfb_flush_native_queries(commandBuffer);
+    cmd->xfb.in_empty_rendering = false;
+    if (!cmd->blend.internal)
+       cmd->blend.eligible = false;
+@@ -1939,6 +1956,41 @@
+    VN_CMD_ENQUEUE(vkCmdPipelineBarrier2, commandBuffer, pDependencyInfo);
+ }
+
++static bool
++vn_cmd_xfb_try_begin_query(VkCommandBuffer handle, struct vn_command_buffer *cmd,
++                           VkQueryPool pool, uint32_t query, uint32_t stream)
++{
++   if (!cmd->xfb.layout || !vn_query_pool_from_handle(pool)->xfb_inline)
++      return false;
++
++   struct vn_xfb_capture *capture = &cmd->xfb;
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   const uint32_t family = cmd->base.vk.pool->queue_family_index;
++   const VkQueueFlags flags = dev->physical_device->queue_family_properties[family].queueFamilyProperties.queueFlags;
++   if (stream >= VN_XFB_STREAM_BUFFER_COUNT || !capture->in_empty_rendering ||
++       (capture->query_mask & (1u << stream)) || cmd->blend.active_queries ||
++       cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++       cmd->builder.is_simultaneous || !(flags & VK_QUEUE_COMPUTE_BIT) ||
++       (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) || capture->conditional) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return true;
++   }
++   VkResult result = vn_xfb_prepare_state(cmd);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->base.vk, result);
++      return true;
++   }
++   capture->queries[stream] = (struct vn_xfb_query) { .pool = pool, .slot = query };
++   capture->query_mask |= 1u << stream;
++   const VkDeviceSize size = sizeof(struct vn_xfb_query_value);
++   const VkDeviceSize offset = offsetof(struct vn_xfb_execution_state, queries) + stream * size;
++   VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
++   vn_cmd_xfb_before_transfer(handle);
++   VN_CMD_ENQUEUE(vkCmdFillBuffer, handle, capture->state, offset, size, 0);
++   VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
++   return true;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdBeginQuery(VkCommandBuffer commandBuffer,
+                  VkQueryPool queryPool,
+@@ -1946,7 +1998,9 @@
+                  VkQueryControlFlags flags)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+-   if (cmd->xfb.active) {
++   if (vn_cmd_xfb_try_begin_query(commandBuffer, cmd, queryPool, query, 0))
++      return;
++   if (cmd->xfb.active || cmd->xfb.query_mask) {
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return;
+    }
+@@ -2001,12 +2055,93 @@
+    list_addtail(&record->head, &cmd->builder.query_records);
+ }
+
++/* All XFB slots on an opted-in device publish to one timeline-ordered
++ * feedback buffer, including host-native queries sharing the same pool.
++ */
++static VkDeviceSize
++vn_xfb_query_slot_size(const struct vn_query_pool *pool)
++{
++   return (pool->result_array_size + 1) * sizeof(uint64_t);
++}
++
++static void
++vn_cmd_xfb_flush_native_queries(VkCommandBuffer handle)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   struct list_head *records = &cmd->builder.xfb_native_results;
++   if (list_is_empty(records))
++      return;
++   vn_cmd_xfb_before_transfer(handle);
++   list_for_each_entry(struct vn_cmd_query_record, record, records, head) {
++      const struct vn_query_pool *pool = record->query_pool;
++      const VkDeviceSize stride = vn_xfb_query_slot_size(pool);
++      VN_CMD_ENQUEUE(vkCmdCopyQueryPoolResults, handle, vn_query_pool_to_handle((struct vn_query_pool *)pool),
++                     record->query, record->query_count, pool->fb_buf->buf_handle,
++                     record->query * stride, stride, VK_QUERY_RESULT_64_BIT |
++                        VK_QUERY_RESULT_WITH_AVAILABILITY_BIT | VK_QUERY_RESULT_WAIT_BIT);
++   }
++   vn_cmd_xfb_publish_transfer(handle);
++   vn_cmd_pool_free_query_records(vn_cmd_pool(cmd), records);
++   list_inithead(records);
++}
++
++static void
++vn_cmd_xfb_record_native_query(VkCommandBuffer handle, struct vn_command_buffer *cmd,
++                               struct vn_query_pool *pool, uint32_t query)
++{
++   struct vn_cmd_query_record *record = vn_cmd_pool_alloc_query_record(
++      vn_cmd_pool(cmd), pool, query, vn_cmd_get_query_count(handle), true);
++   if (!record) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return;
++   }
++   list_addtail(&record->head, &cmd->builder.xfb_native_results);
++   if (!cmd->builder.in_render_pass && !cmd->builder.xfb_suspending)
++      vn_cmd_xfb_flush_native_queries(handle);
++}
++
++static bool
++vn_cmd_xfb_try_end_query(VkCommandBuffer handle, struct vn_command_buffer *cmd,
++                         VkQueryPool pool, uint32_t query, uint32_t stream)
++{
++   struct vn_xfb_capture *capture = &cmd->xfb;
++   if (stream >= VN_XFB_STREAM_BUFFER_COUNT || !(capture->query_mask & (1u << stream)))
++      return false;
++   const struct vn_xfb_query *active = &capture->queries[stream];
++   if (active->pool != pool || active->slot != query || !capture->in_empty_rendering ||
++       capture->conditional) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return true;
++   }
++   capture->query_mask &= ~(1u << stream);
++   const struct vn_query_pool *state = vn_query_pool_from_handle(pool);
++   const VkBuffer feedback = state->fb_buf->buf_handle;
++   const VkDeviceSize size = sizeof(struct vn_xfb_query_value);
++   const VkDeviceSize offset = query * vn_xfb_query_slot_size(state);
++   const VkBufferCopy copy = {
++      .srcOffset = offsetof(struct vn_xfb_execution_state, queries) + stream * size,
++      .dstOffset = offset, .size = size,
++   };
++   const uint64_t available = 1;
++   VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
++   vn_cmd_xfb_before_transfer(handle);
++   VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, capture->state, feedback, 1, &copy);
++   vn_cmd_xfb_publish_transfer(handle);
++   VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, feedback, offset + size, sizeof(available), &available);
++   vn_cmd_xfb_publish_transfer(handle);
++   VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
++   return true;
++}
++
+ static void
+ vn_cmd_end_query(VkCommandBuffer handle, VkQueryPool pool, uint32_t query,
+                  bool indexed, uint32_t stream)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
+    struct vn_xfb_order *xfb = &cmd->builder.xfb_order;
++   if (vn_cmd_xfb_try_end_query(handle, cmd, pool, query, stream))
++      return;
++
+    if (cmd->blend.active_queries)
+       --cmd->blend.active_queries;
+
+@@ -2025,7 +2160,11 @@
+       VN_CMD_EMIT_RAW(vkCmdEndQuery, handle, false, pool, query);
+    }
+
+-   vn_cmd_record_query(handle, pool, query, vn_cmd_get_query_count(handle), true);
++   struct vn_query_pool *state = vn_query_pool_from_handle(pool);
++   if (state->xfb_inline)
++      vn_cmd_xfb_record_native_query(handle, cmd, state, query);
++   else
++      vn_cmd_record_query(handle, pool, query, vn_cmd_get_query_count(handle), true);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2045,8 +2184,16 @@
+    VN_CMD_ENQUEUE(vkCmdResetQueryPool, commandBuffer, queryPool, firstQuery,
+                   queryCount);
+
+-   vn_cmd_record_query(commandBuffer, queryPool, firstQuery, queryCount,
+-                       false);
++   const struct vn_query_pool *state = vn_query_pool_from_handle(queryPool);
++   if (state->xfb_inline) {
++      const VkDeviceSize stride = vn_xfb_query_slot_size(state);
++      vn_cmd_xfb_before_transfer(commandBuffer);
++      VN_CMD_ENQUEUE(vkCmdFillBuffer, commandBuffer, state->fb_buf->buf_handle,
++                     firstQuery * stride, queryCount * stride, 0);
++      vn_cmd_xfb_publish_transfer(commandBuffer);
++   } else {
++      vn_cmd_record_query(commandBuffer, queryPool, firstQuery, queryCount, false);
++   }
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2085,9 +2232,41 @@
+                            VkDeviceSize stride,
+                            VkQueryResultFlags flags)
+ {
+-   VN_CMD_ENQUEUE(vkCmdCopyQueryPoolResults, commandBuffer, queryPool,
+-                  firstQuery, queryCount, dstBuffer, dstOffset, stride,
+-                  flags);
++   const struct vn_query_pool *state = vn_query_pool_from_handle(queryPool);
++   if (state->xfb_inline) {
++      if (!(flags & VK_QUERY_RESULT_WAIT_BIT)) {
++         struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++         vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++         return;
++      }
++      const VkDeviceSize src_stride = vn_xfb_query_slot_size(state);
++      const VkDeviceSize bytes = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ?
++                                 src_stride : src_stride - sizeof(uint64_t);
++      vn_cmd_xfb_before_transfer(commandBuffer);
++      for (uint32_t i = 0; i < queryCount; ++i) {
++         const VkDeviceSize src = (firstQuery + i) * src_stride;
++         const VkDeviceSize dst = dstOffset + i * stride;
++         VkBufferCopy copies[3] = { { .srcOffset = src, .dstOffset = dst, .size = bytes } };
++         uint32_t copy_count = 1;
++         if (!(flags & VK_QUERY_RESULT_64_BIT)) {
++            /* An XFB slot has two 64-bit counters and an optional availability
++             * value. Copy their low words into the tightly packed 32-bit result.
++             */
++            copy_count = bytes / sizeof(uint64_t);
++            assert(copy_count <= ARRAY_SIZE(copies));
++            for (uint32_t j = 0; j < copy_count; ++j) {
++               copies[j] = (VkBufferCopy) { .srcOffset = src + j * sizeof(uint64_t),
++                  .dstOffset = dst + j * sizeof(uint32_t), .size = sizeof(uint32_t) };
++            }
++         }
++         VN_CMD_ENQUEUE(vkCmdCopyBuffer, commandBuffer, state->fb_buf->buf_handle,
++                        dstBuffer, copy_count, copies);
++      }
++      vn_cmd_xfb_publish_transfer(commandBuffer);
++   } else {
++      VN_CMD_ENQUEUE(vkCmdCopyQueryPoolResults, commandBuffer, queryPool,
++                     firstQuery, queryCount, dstBuffer, dstOffset, stride, flags);
++   }
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2140,6 +2319,7 @@
+    VN_CMD_ENQUEUE(vkCmdEndRenderPass, commandBuffer);
+
+    vn_cmd_end_render_pass(vn_command_buffer_from_handle(commandBuffer));
++   vn_cmd_xfb_flush_native_queries(commandBuffer);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2177,6 +2357,7 @@
+    VN_CMD_ENQUEUE(vkCmdEndRenderPass2, commandBuffer, pSubpassEndInfo);
+
+    vn_cmd_end_render_pass(vn_command_buffer_from_handle(commandBuffer));
++   vn_cmd_xfb_flush_native_queries(commandBuffer);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2190,13 +2371,19 @@
+    struct vn_command_buffer *primary_cmd =
+       vn_command_buffer_from_handle(commandBuffer);
+    primary_cmd->blend.pipeline = false;
++   primary_cmd->xfb.layout = NULL;
+    primary_cmd->bcn.state_size = 0;
+    primary_cmd->bcn.dirty = false;
+    for (uint32_t i = 0; i < commandBufferCount; i++) {
+       struct vn_command_buffer *secondary_cmd =
+          vn_command_buffer_from_handle(pCommandBuffers[i]);
+-      vn_cmd_merge_query_records(primary_cmd, secondary_cmd);
+-   }
++      vn_cmd_merge_query_list(primary_cmd, &primary_cmd->builder.query_records,
++                              &secondary_cmd->builder.query_records);
++      vn_cmd_merge_query_list(primary_cmd, &primary_cmd->builder.xfb_native_results,
++                              &secondary_cmd->builder.xfb_native_results);
++   }
++   if (!primary_cmd->builder.in_render_pass && !primary_cmd->builder.xfb_suspending)
++      vn_cmd_xfb_flush_native_queries(commandBuffer);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2236,7 +2423,9 @@
+                            uint32_t index)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+-   if (cmd->xfb.active) {
++   if (vn_cmd_xfb_try_begin_query(commandBuffer, cmd, queryPool, query, index))
++      return;
++   if (cmd->xfb.active || cmd->xfb.query_mask) {
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return;
+    }
+@@ -2287,6 +2476,19 @@
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+ }
+
++static void
++vn_cmd_xfb_publish_transfer(VkCommandBuffer handle)
++{
++   const VkMemoryBarrier barrier = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++      .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT,
++   };
++   VN_CMD_ENQUEUE(vkCmdPipelineBarrier, handle, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
++                  0, 1, &barrier, 0, NULL, 0, NULL);
++}
++
+ static bool
+ vn_cmd_xfb_check_counters(uint32_t first, uint32_t count, const VkBuffer *buffers,
+                           const VkDeviceSize *offsets, VkBufferUsageFlagBits usage)
+@@ -2313,9 +2515,9 @@
+          const uint32_t i = slot - first;
+          const VkBufferCopy copy = { .srcOffset = offsets ? offsets[i] : 0,
+             .dstOffset = dst, .size = sizeof(uint32_t) };
+-         VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, buffers[i], capture->positions, 1, &copy);
++         VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, buffers[i], capture->state, 1, &copy);
+       } else {
+-         VN_CMD_ENQUEUE(vkCmdFillBuffer, handle, capture->positions, dst, sizeof(uint32_t), 0);
++         VN_CMD_ENQUEUE(vkCmdFillBuffer, handle, capture->state, dst, sizeof(uint32_t), 0);
+       }
+    }
+    VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
+@@ -2343,13 +2545,17 @@
+          vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+          return;
+       }
+-      VkResult result = vn_xfb_prepare_positions(cmd);
++      VkResult result = vn_xfb_prepare_state(cmd);
+       if (result != VK_SUCCESS) {
+          vk_command_buffer_set_error(&cmd->base.vk, result);
+          return;
+       }
+       vn_cmd_xfb_read_counters(commandBuffer, &cmd->xfb, firstCounterBuffer, counterBufferCount,
+                                pCounterBuffers, pCounterBufferOffsets);
++      return;
++   }
++   if (cmd->xfb.query_mask) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return;
+    }
+    if (VN_DEBUG(BLEND_PIPELINE))
+@@ -2375,7 +2581,22 @@
+    const VkBufferCopy read = { .dstOffset = offsetof(struct vn_xfb_scatter_control, start_bytes),
+       .size = sizeof(job->control.start_bytes) };
+    vn_cmd_xfb_before_transfer(handle);
+-   VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, cmd->xfb.positions, job->buffers[3], 1, &read);
++   VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, cmd->xfb.state, job->buffers[3], 1, &read);
++
++   VkBufferCopy queries[VN_XFB_STREAM_BUFFER_COUNT];
++   uint32_t query_copies = 0;
++   for (uint32_t stream = 0; stream < VN_XFB_STREAM_BUFFER_COUNT; ++stream) {
++      if (!(job->control.query_mask & (1u << stream)))
++         continue;
++      const VkDeviceSize size = sizeof(struct vn_xfb_query_value);
++      queries[query_copies++] = (VkBufferCopy) {
++         .srcOffset = offsetof(struct vn_xfb_execution_state, queries) + stream * size,
++         .dstOffset = offsetof(struct vn_xfb_scatter_control, queries) + stream * size,
++         .size = size,
++      };
++   }
++   if (query_copies)
++      VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, cmd->xfb.state, job->buffers[3], query_copies, queries);
+    VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, job->buffers[3], control_begin,
+                   control_end - control_begin, &job->control.record_words);
+    VkMemoryBarrier barrier = {
+@@ -2403,7 +2624,14 @@
+                   0, 1, &barrier, 0, NULL, 0, NULL);
+    const VkBufferCopy write = { .srcOffset = offsetof(struct vn_xfb_scatter_control, next_bytes),
+       .size = sizeof(job->control.next_bytes) };
+-   VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, job->buffers[3], cmd->xfb.positions, 1, &write);
++   VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, job->buffers[3], cmd->xfb.state, 1, &write);
++   for (uint32_t i = 0; i < query_copies; ++i) {
++      const VkDeviceSize start = queries[i].srcOffset;
++      queries[i].srcOffset = queries[i].dstOffset;
++      queries[i].dstOffset = start;
++   }
++   if (query_copies)
++      VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, job->buffers[3], cmd->xfb.state, query_copies, queries);
+    cmd->bcn.dirty = true;
+ }
+
+@@ -2446,16 +2674,9 @@
+          continue;
+       const VkBufferCopy copy = { .srcOffset = (first + i) * sizeof(uint32_t),
+          .dstOffset = offsets ? offsets[i] : 0, .size = sizeof(uint32_t) };
+-      VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, capture->positions, buffers[i], 1, &copy);
+-   }
+-   const VkMemoryBarrier barrier = {
+-      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+-      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+-      .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT,
+-   };
+-   VN_CMD_ENQUEUE(vkCmdPipelineBarrier, handle, VK_PIPELINE_STAGE_TRANSFER_BIT,
+-                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+-                  0, 1, &barrier, 0, NULL, 0, NULL);
++      VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, capture->state, buffers[i], 1, &copy);
++   }
++   vn_cmd_xfb_publish_transfer(handle);
+    VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
+ }
+
+diff --git a/src/virtio/vulkan/vn_command_buffer.h b/src/virtio/vulkan/vn_command_buffer.h
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -75,6 +75,8 @@
+    bool is_simultaneous;
+    /* track the recorded queries and resets */
+    struct list_head query_records;
++   struct list_head xfb_native_results;
++   bool xfb_suspending;
+    struct vn_xfb_order xfb_order;
+ };
+
+diff --git a/src/virtio/vulkan/vn_query_pool.c b/src/virtio/vulkan/vn_query_pool.c
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -144,6 +144,16 @@
+       };
+    }
+
++   pool->xfb_inline = dev->xfb && pool->type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
++   if (pool->xfb_inline) {
++      const VkResult result = vn_query_feedback_buffer_init_once(dev, pool);
++      if (result != VK_SUCCESS) {
++         simple_mtx_destroy(&pool->mutex);
++         vn_object_base_fini(&pool->base);
++         vk_free(alloc, pool);
++         return vn_error(dev->instance, result);
++      }
++   }
+    VkQueryPool pool_handle = vn_query_pool_to_handle(pool);
+    vn_async_vkCreateQueryPool(dev->primary_ring, device, pCreateInfo, NULL,
+                               &pool_handle);
+@@ -410,13 +420,20 @@
+    if (pool->fb_buf)
+       goto out_unlock;
+
+-   const uint32_t fb_buf_size =
+-      (pool->result_array_size + 1) * sizeof(uint64_t) * pool->query_count;
++   const uint32_t slot_size = (pool->result_array_size + 1) * sizeof(uint64_t);
++   if (pool->query_count > UINT32_MAX / slot_size) {
++      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      goto out_unlock;
++   }
++   const uint32_t fb_buf_size = slot_size * pool->query_count;
+    struct vn_feedback_buffer *fb_buf;
+    result =
+       vn_feedback_buffer_create(dev, fb_buf_size, &pool->allocator, &fb_buf);
+-   if (result == VK_SUCCESS)
++   if (result == VK_SUCCESS) {
++      if (pool->xfb_inline)
++         memset(fb_buf->data, 0, fb_buf_size);
+       pool->fb_buf = fb_buf;
++   }
+
+ out_unlock:
+    simple_mtx_unlock(&pool->mutex);
+diff --git a/src/virtio/vulkan/vn_query_pool.h b/src/virtio/vulkan/vn_query_pool.h
+--- a/src/virtio/vulkan/vn_query_pool.h
++++ b/src/virtio/vulkan/vn_query_pool.h
+@@ -28,6 +28,7 @@
+    struct vn_feedback_buffer *fb_buf;
+    uint32_t result_array_size;
+    bool saturate_on_overflow;
++   bool xfb_inline;
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vn_query_pool,
+                                base.vk,

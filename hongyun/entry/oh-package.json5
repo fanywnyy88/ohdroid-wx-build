@@ -1,0 +1,8 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "鸿运",
+  "dependencies": {
+    "libhongyun_terminal.so": "file:./src/main/cpp/types/libhongyun_terminal"
+  }
+}

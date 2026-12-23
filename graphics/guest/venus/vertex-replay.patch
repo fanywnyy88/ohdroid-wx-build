@@ -1,0 +1,11 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -104,6 +104,7 @@ libvn_files = files(
+   'vn_bcn.c',
+   'vn_blend.c',
+   'vn_logic_op.c',
++  'vn_vertex_replay.c',
+   'vn_blend_render.c',
+   'vn_xfb_position.c',
+   'vn_xfb_streams.c',

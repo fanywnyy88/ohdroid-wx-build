@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler3D source;
+layout(set = 0, binding = 1, std430) buffer Output { uvec2 pixels[]; } result;
+
+void main()
+{
+    int level = int(gl_GlobalInvocationID.x);
+    vec3 extent = vec3(textureSize(source, level));
+    vec3 between_texels = vec3(1.0, 0.5, 0.5) / extent;
+    result.pixels[level] = uvec2(packUnorm4x8(texelFetch(source, ivec3(0), level)),
+                                packUnorm4x8(textureLod(source, between_texels, float(level))));
+}

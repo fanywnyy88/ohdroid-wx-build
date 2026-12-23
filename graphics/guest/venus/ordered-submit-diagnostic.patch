@@ -1,0 +1,163 @@
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -43,6 +43,7 @@
+    { "xfb_order", VN_DEBUG_XFB_ORDER },
+    { "xfb_streams", VN_DEBUG_XFB_STREAMS },
+    { "xfb_indirect", VN_DEBUG_XFB_INDIRECT },
++   { "ordered_submit", VN_DEBUG_ORDERED_SUBMIT },
+    { "null_index", VN_DEBUG_NULL_INDEX },
+    { "load_none", VN_DEBUG_LOAD_NONE },
+    { "compute_statistics", VN_DEBUG_COMPUTE_STATISTICS },
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -147,6 +147,7 @@
+    VN_DEBUG_GEOMETRY_OUTPUT = 1ull << 29,
+    VN_DEBUG_CLIPPING_INPUT = 1ull << 30,
+    VN_DEBUG_CLIPPING_OUTPUT = 1ull << 31,
++   VN_DEBUG_ORDERED_SUBMIT = 1ull << 32,
+ };
+
+ enum vn_perf {
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -755,6 +755,9 @@
+    if (!dev)
+       return;
+
++   for (uint32_t i = 0; i < dev->queue_count; i++)
++      vn_ordered_submit_fini(&dev->queues[i]);
++
+    vn_DestroyBuffer(device, dev->null_index_buffer, alloc);
+    vn_FreeMemory(device, dev->null_index_memory, alloc);
+    vn_vertex_replay_device_fini(dev);
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -1075,6 +1075,8 @@
+    return VK_SUCCESS;
+ }
+
++#include "vn_ordered_submit.inc"
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_QueueSubmit(VkQueue queue,
+                uint32_t submitCount,
+@@ -1084,7 +1086,11 @@
+    VN_TRACE_FUNC();
+
+    vn_tls_set_async_pipeline_create();
+-   vn_wsi_flush(vn_queue_from_handle(queue));
++   struct vn_queue *vn_queue = vn_queue_from_handle(queue);
++   vn_wsi_flush(vn_queue);
++   VkResult result = vn_ordered_submit_drain(vn_queue);
++   if (result != VK_SUCCESS)
++      return result;
+
+    struct vn_queue_submission submit = {
+       .batch_type = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+@@ -1244,6 +1250,23 @@
+    vn_tls_set_async_pipeline_create();
+    vn_wsi_flush(queue);
+
++   if (VN_DEBUG(ORDERED_SUBMIT) && dev->has_sync2) {
++      if (vn_ordered_submit_supported(queue, submitCount, pSubmits, fence)) {
++         /* The controlled probe provides the command buffer boundary and a
++          * timeline wait in front of it. Other submissions on this queue
++          * must be published only after the deferred suffix.
++          */
++         const bool split = pSubmits->commandBufferInfoCount >= 2 &&
++                            pSubmits->waitSemaphoreInfoCount &&
++                            pSubmits->signalSemaphoreInfoCount;
++         if (split || queue->ordered_submit)
++            return vn_ordered_submit_enqueue(queue, pSubmits, fence, split);
++      }
++      result = vn_ordered_submit_drain(queue);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
+    if (dev->has_sync2) {
+       struct vn_queue_submission submit = {
+          .batch_type = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+@@ -1453,7 +1476,11 @@
+    VN_TRACE_FUNC();
+    VkResult result;
+
+-   vn_wsi_flush(vn_queue_from_handle(queue));
++   struct vn_queue *vn_queue = vn_queue_from_handle(queue);
++   vn_wsi_flush(vn_queue);
++   result = vn_ordered_submit_drain(vn_queue);
++   if (result != VK_SUCCESS)
++      return result;
+
+    struct vn_queue_submission submit = {
+       .batch_type = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+@@ -1506,6 +1533,10 @@
+
+    vn_wsi_flush(queue);
+
++   result = vn_ordered_submit_drain(queue);
++   if (result != VK_SUCCESS)
++      return result;
++
+    /* lazily create queue wait fence for queue idle waiting */
+    if (queue->wait_fence == VK_NULL_HANDLE) {
+       const VkFenceCreateInfo create_info = {
+@@ -1739,6 +1770,8 @@
+    struct vn_device *dev = vn_device_from_handle(device);
+    struct vn_fence *fence = vn_fence_from_handle(_fence);
+    struct vn_sync_payload *payload = fence->payload;
++   if (VN_DEBUG(ORDERED_SUBMIT) && vk_device_is_lost_no_report(&dev->base.vk))
++      return VK_ERROR_DEVICE_LOST;
+
+    VkResult result;
+    switch (payload->type) {
+@@ -1813,6 +1846,9 @@
+                       int64_t abs_timeout,
+                       struct vn_relax_state *relax_state)
+ {
++   if (VN_DEBUG(ORDERED_SUBMIT) && vk_device_is_lost_no_report(&dev->base.vk))
++      return VK_ERROR_DEVICE_LOST;
++
+    switch (result) {
+    case VK_NOT_READY:
+       if (abs_timeout != OS_TIMEOUT_INFINITE &&
+--- a/src/virtio/vulkan/vn_queue.h
++++ b/src/virtio/vulkan/vn_queue.h
+@@ -37,6 +37,8 @@
+    /* for vn_queue_submission storage */
+    struct vn_cached_storage storage;
+
++   struct vn_ordered_submit *ordered_submit;
++
+    /* for async queue present */
+    struct {
+       /* Protects VkQueue host access except async present states. */
+@@ -65,6 +67,12 @@
+ };
+ VK_DEFINE_HANDLE_CASTS(vn_queue, base.vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
+
++VkResult
++vn_ordered_submit_drain(struct vn_queue *queue);
++
++void
++vn_ordered_submit_fini(struct vn_queue *queue);
++
+ enum vn_sync_type {
+    /* no payload */
+    VN_SYNC_TYPE_INVALID,
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -979,8 +979,12 @@
+    VK_FROM_HANDLE(vk_queue, queue_vk, _queue);
+    struct vn_device *dev = vn_device_from_vk(queue_vk->base.device);
+
++   struct vn_queue *queue = vn_queue_from_handle(_queue);
++   VkResult result = vn_ordered_submit_drain(queue);
++   if (result != VK_SUCCESS)
++      return result;
++
+    if (!dev->renderer->info.has_implicit_fencing &&
+        !VN_PERF(NO_ASYNC_PRESENT)) {
+-      struct vn_queue *queue = vn_queue_from_handle(_queue);
+       return vn_wsi_present_async(dev, queue, pPresentInfo);
+    }

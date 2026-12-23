@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -eu
+
+probe_dir=/usr/local/libexec/winetong-gpu-smoke
+printf 'WINETONG_GPU_SMOKE_USER %s\n' "$(id)"
+if [ -c /dev/dri/renderD128 ]; then
+    stat -c 'WINETONG_GPU_SMOKE_RENDER_NODE %A %U %G' /dev/dri/renderD128
+fi
+
+run_probe() {
+    name=$1
+    shift
+    printf 'WINETONG_GPU_SMOKE_START %s\n' "$name"
+    status=0
+    timeout -k 5 75 "$@" || status=$?
+    printf 'WINETONG_GPU_SMOKE_RESULT %s status=%s\n' "$name" "$status"
+}
+
+run_probe gl "$probe_dir/virgl-guest" --offscreen --gl
+run_probe gles "$probe_dir/virgl-guest" --offscreen
+run_probe vulkan env VK_DRIVER_FILES="$probe_dir/virtio_icd.json" \
+    LD_LIBRARY_PATH="$probe_dir" "$probe_dir/venus-guest" --offscreen

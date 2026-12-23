@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "app.hackeris.hongyun",
+    "vendor": "hackeris",
+    "versionCode": 1000000,
+    "versionName": "1.0.0",
+    "icon": "$media:hongyun_icon",
+    "label": "$string:app_name"
+  }
+}

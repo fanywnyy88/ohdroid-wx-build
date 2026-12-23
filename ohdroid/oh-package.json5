@@ -1,0 +1,6 @@
+{
+  "modelVersion": "6.0.2",
+  "description": "Android on HarmonyOS through User Mode Linux",
+  "dependencies": {},
+  "devDependencies": {}
+}

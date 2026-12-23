@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Fri, 20 Nov 2026 22:24:30 +0800
+Subject: [PATCH] um: scope the OHOS console and host signals to the UML
+ session
+
+---
+ arch/um/os-OHOS/file.c     |  2 +-
+ arch/um/os-OHOS/hvc.c      |  5 +++--
+ arch/um/os-OHOS/internal.h |  1 +
+ arch/um/os-OHOS/main.c     | 20 +++++++++++++-------
+ arch/um/os-OHOS/signal.c   | 28 +++++++++-------------------
+ arch/um/os-OHOS/util.c     | 14 +++++++++-----
+ 6 files changed, 36 insertions(+), 34 deletions(-)
+
+diff --git a/arch/um/os-OHOS/file.c b/arch/um/os-OHOS/file.c
+index 066ad9ac11906eaa4517aa7b0fe787ca8985f909..96790885db4df0ca5fc74abe1b9d30e9e43d238b 100644
+--- a/arch/um/os-OHOS/file.c
++++ b/arch/um/os-OHOS/file.c
+@@ -467,7 +467,7 @@ int os_lock_file(int fd, int exclusive)
+ 
+ void os_flush_stdout(void)
+ {
+-	fflush(stdout);
++	/* Kernel console writes go directly to the session socket. */
+ }
+ 
+ unsigned int os_major(unsigned long long device)
+diff --git a/arch/um/os-OHOS/hvc.c b/arch/um/os-OHOS/hvc.c
+index 9e8c05eb5402756ff185c4748d2e0546266d4128..4c8c8b69c28b57c63dffac40e24f8cc676d50134 100644
+--- a/arch/um/os-OHOS/hvc.c
++++ b/arch/um/os-OHOS/hvc.c
+@@ -4,12 +4,13 @@
+ #include <sys/socket.h>
+ #include <unistd.h>
+ #include <os.h>
++#include "internal.h"
+ 
+ int os_ohos_hvc_read(void *buffer, int length)
+ {
+ 	ssize_t result;
+ 
+-	CATCH_EINTR(result = recv(STDIN_FILENO, buffer, length, MSG_DONTWAIT));
++	CATCH_EINTR(result = recv(uml_ohos_console_fd(), buffer, length, MSG_DONTWAIT));
+ 	if (result < 0)
+ 		return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -errno;
+ 	return result == 0 ? -EPIPE : result;
+@@ -19,7 +20,7 @@ int os_ohos_hvc_write(const void *buffer, int length)
+ {
+ 	ssize_t result;
+ 
+-	CATCH_EINTR(result = send(STDOUT_FILENO, buffer, length,
++	CATCH_EINTR(result = send(uml_ohos_console_fd(), buffer, length,
+ 				  MSG_DONTWAIT | MSG_NOSIGNAL));
+ 	return result < 0 ? -errno : result;
+ }
+diff --git a/arch/um/os-OHOS/internal.h b/arch/um/os-OHOS/internal.h
+index 277fddb0ba73a6b7d48471e0e8b7cdbfec1d649e..9c06252732a1d829821da752aa4d620f81626bc2 100644
+--- a/arch/um/os-OHOS/internal.h
++++ b/arch/um/os-OHOS/internal.h
+@@ -10,6 +10,7 @@ struct uml_pt_regs;
+  */
+ int uml_ohos_join_carrier(void);
+ int uml_ohos_on_carrier(void);
++int uml_ohos_console_fd(void);
+ void uml_ohos_stop_checkpoint(void);
+ int uml_ohos_install_signals(void);
+ int uml_ohos_restore_signals(void);
+diff --git a/arch/um/os-OHOS/main.c b/arch/um/os-OHOS/main.c
+index 9440da2d525649086ce085d690382fb105b25f1b..8b01a69aa25c8ac512944e6e68e9277f11d8cb66 100644
+--- a/arch/um/os-OHOS/main.c
++++ b/arch/um/os-OHOS/main.c
+@@ -5,7 +5,9 @@
+  */
+ 
+ #include <errno.h>
++#include <pthread.h>
+ #include <signal.h>
++#include <time.h>
+ #include <unistd.h>
+ #include <as-layout.h>
+ #include <irq_user.h>
+@@ -16,13 +18,15 @@
+ /* Calls __init linux_main once and remains mapped for shutdown. */
+ int __attribute__((section(".ref.text"))) main(int argc, char **argv, char **envp)
+ {
+-	struct sigaction ignore = { .sa_handler = SIG_IGN };
+-	struct sigaction previous;
++	sigset_t pipe_signal, previous;
++	const struct timespec immediate = { };
+ 	int result, error;
+ 
+-	sigemptyset(&ignore.sa_mask);
+-	if (sigaction(SIGPIPE, &ignore, &previous) < 0) {
+-		os_warn("OHOS UML: could not mask SIGPIPE: %d\n", errno);
++	sigemptyset(&pipe_signal);
++	sigaddset(&pipe_signal, SIGPIPE);
++	error = pthread_sigmask(SIG_BLOCK, &pipe_signal, &previous);
++	if (error) {
++		os_warn("OHOS UML: could not mask SIGPIPE: %d\n", error);
+ 		return 2;
+ 	}
+ 
+@@ -37,8 +41,10 @@ int __attribute__((section(".ref.text"))) main(int argc, char **argv, char **env
+ 		uml_rtc_stop_alarm_thread();
+ 	os_timer_disable(0);
+ 	error = deactivate_all_fds();
+-	if (sigaction(SIGPIPE, &previous, NULL) < 0 && !error)
+-		error = -errno;
++	/* A failed host pipe write must not deliver SIGPIPE after this run. */
++	while (sigtimedwait(&pipe_signal, NULL, &immediate) < 0 && errno == EINTR)
++		;
++	result |= pthread_sigmask(SIG_SETMASK, &previous, NULL) != 0;
+ 	if (error)
+ 		os_warn("OHOS UML: cleanup failed: %d\n", error);
+ 	return result || error ? 2 : uml_exitcode;
+diff --git a/arch/um/os-OHOS/signal.c b/arch/um/os-OHOS/signal.c
+index 380e77ba4a033f0c684cddaab5b34d53d1cf02bf..a11123b8e1b4055c04a8b8a161fe76f06d2ad7e0 100644
+--- a/arch/um/os-OHOS/signal.c
++++ b/arch/um/os-OHOS/signal.c
+@@ -26,7 +26,7 @@ struct context_header {
+ static const int handled_signals[] = {
+ 	SIGSEGV, SIGBUS, SIGTRAP, SIGILL, SIGFPE, SIGALRM,
+ };
+-static struct sigaction previous_actions[ARRAY_SIZE(handled_signals)];
++extern int uml_ohos_carrier_signal(int signal, const struct sigaction *action);
+ static unsigned int installed;
+ static stack_t previous_stack;
+ static void *signal_stack;
+@@ -78,20 +78,6 @@ static void host_signal(int signal, siginfo_t *info, void *context)
+ 	int saved_errno = errno;
+ 	int previous;
+ 
+-	if (signal == SIGALRM && (!uml_ohos_on_carrier() || info->si_code != SI_TIMER)) {
+-		errno = saved_errno;
+-		return;
+-	}
+-	if (signal != SIGALRM && (!uml_ohos_on_carrier() || info->si_code <= 0)) {
+-		struct sigaction action = { .sa_handler = SIG_DFL };
+-
+-		sigemptyset(&action.sa_mask);
+-		if (sigaction(signal, &action, NULL) < 0 || raise(signal) != 0)
+-			_exit(128 + signal);
+-		errno = saved_errno;
+-		return;
+-	}
+-
+ 	++signal_depth;
+ 	registers_from_context(&regs, &frame->uc_mcontext);
+ 	if (signal == SIGALRM) {
+@@ -146,8 +132,9 @@ int uml_ohos_install_signals(void)
+ 		sigaddset(&action.sa_mask, SIGALRM);
+ 		if (signal == SIGSEGV)
+ 			action.sa_flags |= SA_NODEFER;
+-		if (sigaction(signal, &action, &previous_actions[i]) < 0)
+-			return -errno;
++		error = uml_ohos_carrier_signal(signal, &action);
++		if (error)
++			return error;
+ 		++installed;
+ 		sigaddset(&signals, signal);
+ 	}
+@@ -161,9 +148,12 @@ int uml_ohos_restore_signals(void)
+ 	int result = 0;
+ 
+ 	while (installed) {
++		int error;
++
+ 		--installed;
+-		if (sigaction(handled_signals[installed], &previous_actions[installed], NULL) < 0)
+-			result = -errno;
++		error = uml_ohos_carrier_signal(handled_signals[installed], NULL);
++		if (error)
++			result = error;
+ 	}
+ 	if (mask_saved) {
+ 		int error = pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
+diff --git a/arch/um/os-OHOS/util.c b/arch/um/os-OHOS/util.c
+index 0a3e20361b7acf9a903eae570b039a06802098e2..aa3e7e2e0fd770a2312831208a26830158483818 100644
+--- a/arch/um/os-OHOS/util.c
++++ b/arch/um/os-OHOS/util.c
+@@ -13,11 +13,13 @@
+ #include <string.h>
+ #include <sys/mman.h>
+ #include <sys/random.h>
++#include <sys/socket.h>
+ #include <sys/utsname.h>
+ #include <termios.h>
+ #include <unistd.h>
+ #include <init.h>
+ #include <os.h>
++#include "internal.h"
+ 
+ int vscnprintf(char *buffer, size_t size, const char *format, va_list args);
+ 
+@@ -117,14 +119,16 @@ void os_dump_core(void)
+ 	_exit(128 + SIGABRT);
+ }
+ 
+-static int host_write(int fd, const char *buffer, int length)
++static int console_write(const char *buffer, int length)
+ {
++	int fd = uml_ohos_console_fd();
+ 	int offset = 0;
+ 
+ 	while (offset < length) {
+ 		ssize_t result;
+ 
+-		CATCH_EINTR(result = write(fd, buffer + offset, length - offset));
++		CATCH_EINTR(result = send(fd, buffer + offset, length - offset,
++					  MSG_DONTWAIT | MSG_NOSIGNAL));
+ 		if (result <= 0)
+ 			return -1;
+ 		offset += result;
+@@ -134,7 +138,7 @@ static int host_write(int fd, const char *buffer, int length)
+ 
+ void um_early_printk(const char *string, unsigned int length)
+ {
+-	host_write(STDERR_FILENO, string, length);
++	console_write(string, length);
+ }
+ 
+ static int quiet_info;
+@@ -155,7 +159,7 @@ static void host_message(const char *format, va_list args)
+ 	char buffer[512];
+ 	int length = vscnprintf(buffer, sizeof(buffer), format, args);
+ 
+-	host_write(STDERR_FILENO, buffer, length);
++	console_write(buffer, length);
+ }
+ 
+ void os_info(const char *format, ...)
+@@ -187,7 +191,7 @@ int printf(const char *format, ...)
+ 	va_start(args, format);
+ 	length = vscnprintf(buffer, sizeof(buffer), format, args);
+ 	va_end(args);
+-	return host_write(STDOUT_FILENO, buffer, length);
++	return console_write(buffer, length);
+ }
+ 
+ void exit(int status)

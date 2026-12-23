@@ -1,0 +1,885 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Sat, 21 Nov 2026 13:13:24 +0800
+Subject: [PATCH] um: run OHOS secondary CPUs on fixed native carriers
+
+Use per-carrier timers, signal stacks and IRQ state. An eventfd wakes each vCPU and the translation sequence interrupts guest execution. Keep process-wide routing installed through the last secondary carrier join.
+---
+ arch/um/kernel/skas/embedded_guest.c |   4 +-
+ arch/um/kernel/smp.c                 |  10 +-
+ arch/um/os-OHOS/carrier.c            | 147 +++++++++++++++++++++------
+ arch/um/os-OHOS/internal.h           |   9 ++
+ arch/um/os-OHOS/signal.c             |  79 ++++++++------
+ arch/um/os-OHOS/smp.c                | 102 +++++++++++++++----
+ arch/um/os-OHOS/time.c               |  73 ++++++++-----
+ 7 files changed, 306 insertions(+), 118 deletions(-)
+
+diff --git a/arch/um/kernel/skas/embedded_guest.c b/arch/um/kernel/skas/embedded_guest.c
+index e4d0eeecbe37f4d3cf11b69205c2d61a3a9bce60..f5280c9d455859241617757858746827e5f448ac 100644
+--- a/arch/um/kernel/skas/embedded_guest.c
++++ b/arch/um/kernel/skas/embedded_guest.c
+@@ -306,7 +306,7 @@ void userspace(struct uml_pt_regs *registers)
+ 	for (;;) {
+ 		struct mm_id *mm_id = current_mm_id();
+ 		unsigned long guest_tls;
+-#ifndef UML_HOST_OHOS
++#if !defined(UML_HOST_OHOS) || IS_ENABLED(CONFIG_SMP)
+ 		const unsigned int *guest_ipi_sequence;
+ 		unsigned int guest_ipi_snapshot;
+ #endif
+@@ -339,7 +339,7 @@ void userspace(struct uml_pt_regs *registers)
+ 		UPT_FP(registers) = current_x86_ldt();
+ #endif
+ 		guest_tls = current_tls();
+-#ifndef UML_HOST_OHOS
++#if !defined(UML_HOST_OHOS) || IS_ENABLED(CONFIG_SMP)
+ 		/* Snapshot before polling so an IPI racing with the poll remains
+ 		 * visible to the translated-block check.  Polling may migrate this
+ 		 * task, so repeat until the vCPU identity is stable.
+diff --git a/arch/um/kernel/smp.c b/arch/um/kernel/smp.c
+index ef8f9f2869852d196b4d9d3d0fbd47e7a2287368..10b7f9b324711eac0ab409ef9953a8098f6a2117 100644
+--- a/arch/um/kernel/smp.c
++++ b/arch/um/kernel/smp.c
+@@ -331,6 +331,9 @@ void __init smp_prepare_cpus(unsigned int max_cpus)
+ 		if (err) {
+ 			pr_crit("CPU#%d failed to start cpu thread, err = %d",
+ 				cpu, err);
++#ifdef UML_HOST_OHOS
++			set_cpu_possible(cpu, false);
++#endif
+ 			continue;
+ 		}
+ 
+@@ -391,14 +394,7 @@ static int __init uml_ncpus_setup(char *line, int *add)
+ 		return -1;
+ 	}
+ 
+-#ifdef UML_HOST_OHOS
+-	/* Until the OHOS host has secondary carriers, expose only CPU 0. */
+-	if (uml_ncpus != 1)
+-		os_warn("OHOS UML: this SMP build supports only ncpus=1\n");
+-	uml_ncpus = 1;
+-#else
+ 	uml_ncpus = clamp(uml_ncpus, 1, NR_CPUS);
+-#endif
+ 
+ 	return 0;
+ }
+diff --git a/arch/um/os-OHOS/carrier.c b/arch/um/os-OHOS/carrier.c
+index ff9566d7bec1b384399097efb959cb9b563c6652..9e0fb6f5b64368cd1c0cf1107fa9eff07901a3b8 100644
+--- a/arch/um/os-OHOS/carrier.c
++++ b/arch/um/os-OHOS/carrier.c
+@@ -12,6 +12,7 @@
+ #include <as-layout.h>
+ #include <kern_util.h>
+ #include <os.h>
++#include <smp.h>
+ #include "../os-Darwin/internal.h"
+ #include "../os-Darwin/uml_darwin_host.h"
+ #include "internal.h"
+@@ -21,17 +22,27 @@ struct carrier_start {
+ 	jmp_buf *context;
+ };
+ 
+-static pthread_t carrier;
+-static jmp_buf native_context;
+-static int carrier_started;
+-static int carrier_result;
+-static volatile sig_atomic_t carrier_tid;
++struct carrier {
++	pthread_t thread;
++	jmp_buf native_context;
++	volatile sig_atomic_t tid;
++	int started;
++	unsigned int relax_count;
++};
++
++static struct carrier carriers[CONFIG_NR_CPUS];
++static int carrier_result = -EIO;
++
++static struct carrier *current_carrier(void)
++{
++	return &carriers[uml_curr_cpu()];
++}
+ 
+ extern int setjmp(jmp_buf) __attribute__((returns_twice));
+ 
+ int uml_ohos_on_carrier(void)
+ {
+-	return __atomic_load_n(&carrier_tid, __ATOMIC_RELAXED) == gettid();
++	return __atomic_load_n(&current_carrier()->tid, __ATOMIC_RELAXED) == gettid();
+ }
+ 
+ void new_thread(void *stack, jmp_buf *context, void (*handler)(void))
+@@ -56,23 +67,26 @@ void switch_threads(jmp_buf *previous, jmp_buf *next)
+ 	switch_threads_dead(previous, next, 0);
+ }
+ 
+-static void *run_carrier(void *argument)
++static int begin_carrier(struct carrier *carrier)
+ {
+-	const struct carrier_start *start = argument;
+ 	int error;
+ 
+-	__atomic_store_n(&carrier_tid, gettid(), __ATOMIC_RELAXED);
++#if IS_ENABLED(CONFIG_SMP)
++	error = uml_ohos_enter_carrier(carrier - carriers);
++	if (error)
++		return error;
++#endif
++	__atomic_store_n(&carrier->tid, gettid(), __ATOMIC_RELAXED);
+ 	error = uml_ohos_install_signals();
+-	if (error) {
++	if (error)
+ 		os_warn("OHOS UML: carrier signal setup failed (%d)\n", error);
+-		carrier_result = error;
+-	} else if (setjmp(native_context) == 0) {
+-		new_thread(start->stack, start->context, uml_finishsetup);
+-		UML_LONGJMP(start->context, 1);
+-		__builtin_unreachable();
+-	}
++	return error;
++}
++
++static void end_carrier(struct carrier *carrier)
++{
++	int error;
+ 
+-	/* Back on the pthread stack, so libc may retire it normally. */
+ 	uml_ohos_close_timer();
+ 	block_signals();
+ 	error = uml_ohos_restore_signals();
+@@ -81,41 +95,104 @@ static void *run_carrier(void *argument)
+ 		/* A process-wide handler could still point into the kernel image. */
+ 		_exit(2);
+ 	}
+-	__atomic_store_n(&carrier_tid, 0, __ATOMIC_RELAXED);
+-	return NULL;
++	__atomic_store_n(&carrier->tid, 0, __ATOMIC_RELAXED);
++#if IS_ENABLED(CONFIG_SMP)
++	uml_ohos_leave_carrier();
++#endif
+ }
+ 
+-int uml_ohos_join_carrier(void)
++static int join_carrier(struct carrier *carrier)
+ {
+ 	int result;
+ 
+-	if (!carrier_started)
++	if (!carrier->started)
+ 		return 0;
+-	result = pthread_join(carrier, NULL);
++	result = pthread_join(carrier->thread, NULL);
+ 	if (result)
+ 		return -result;
+-	carrier_started = 0;
++	carrier->started = 0;
+ 	return 0;
+ }
+ 
++static void *run_carrier(void *argument)
++{
++	const struct carrier_start *start = argument;
++	struct carrier *carrier = &carriers[0];
++	int cpu;
++	int error = begin_carrier(carrier);
++
++	if (error) {
++		__atomic_store_n(&carrier_result, error, __ATOMIC_RELEASE);
++	} else if (setjmp(carrier->native_context) == 0) {
++		new_thread(start->stack, start->context, uml_finishsetup);
++		UML_LONGJMP(start->context, 1);
++		__builtin_unreachable();
++	}
++
++	/* Back on the pthread stack. Keep process-wide signal routing installed
++	 * until all secondary carriers have left the kernel image. */
++	for (cpu = 1; cpu < uml_ncpus; cpu++) {
++		error = join_carrier(&carriers[cpu]);
++		if (error) {
++			os_warn("OHOS UML: failed to join CPU%d: %d\n", cpu, error);
++			_exit(2);
++		}
++	}
++	uml_ohos_close_ipis();
++	end_carrier(carrier);
++	return NULL;
++}
++
++int uml_ohos_join_carrier(void)
++{
++	return join_carrier(&carriers[0]);
++}
++
+ int start_idle_thread(void *stack, jmp_buf *context)
+ {
+ 	struct carrier_start start = { .stack = stack, .context = context };
+ 	int result;
+ 
+-	carrier_result = -EIO;
+-	result = pthread_create(&carrier, NULL, run_carrier, &start);
++	result = pthread_create(&carriers[0].thread, NULL, run_carrier, &start);
+ 	if (result)
+ 		return -result;
+-	carrier_started = 1;
++	carriers[0].started = 1;
+ 	result = uml_ohos_join_carrier();
+ 	if (result) {
+ 		os_warn("OHOS UML: carrier join failed (%d)\n", result);
+ 		_exit(2);
+ 	}
+-	return carrier_result;
++	return __atomic_load_n(&carrier_result, __ATOMIC_ACQUIRE);
+ }
+ 
++#if IS_ENABLED(CONFIG_SMP)
++static void *run_secondary(void *argument)
++{
++	struct carrier *carrier = argument;
++
++	if (begin_carrier(carrier))
++		panic("OHOS UML: could not initialize CPU%d", (int)(carrier - carriers));
++	if (setjmp(carrier->native_context) == 0) {
++		darwin_enable_cooperative_timers();
++		uml_start_secondary(NULL);
++		panic("OHOS UML: secondary carrier returned");
++	}
++	end_carrier(carrier);
++	return NULL;
++}
++
++int os_start_cpu_thread(int cpu)
++{
++	struct carrier *carrier = &carriers[cpu];
++	int result = pthread_create(&carrier->thread, NULL, run_secondary, carrier);
++
++	if (result)
++		return -result;
++	carrier->started = 1;
++	return 0;
++}
++#endif
++
+ void initial_thread_cb_skas(void (*procedure)(void *), void *argument)
+ {
+ 	procedure(argument);
+@@ -123,10 +200,15 @@ void initial_thread_cb_skas(void (*procedure)(void *), void *argument)
+ 
+ static void __attribute__((noreturn)) stop_carrier(int result)
+ {
++	struct carrier *carrier = current_carrier();
++	int running = -EIO;
++
+ 	if (!uml_ohos_on_carrier())
+ 		_exit(2);
+-	carrier_result = result;
+-	UML_LONGJMP(&native_context, 1);
++	if (__atomic_compare_exchange_n(&carrier_result, &running, result, 0,
++					__ATOMIC_RELEASE, __ATOMIC_RELAXED))
++		uml_ohos_wake_carriers();
++	UML_LONGJMP(&carrier->native_context, 1);
+ 	__builtin_unreachable();
+ }
+ 
+@@ -142,7 +224,8 @@ void reboot_skas(void)
+ 
+ void uml_ohos_stop_checkpoint(void)
+ {
+-	if (darwin_uml_stop_requested())
++	if (darwin_uml_stop_requested() ||
++	    __atomic_load_n(&carrier_result, __ATOMIC_ACQUIRE) != -EIO)
+ 		darwin_host_stop();
+ }
+ 
+@@ -161,10 +244,10 @@ void darwin_cpu_relax(void);
+ 
+ void darwin_cpu_relax(void)
+ {
+-	static unsigned int relax_count;
++	struct carrier *carrier = current_carrier();
+ 
+ 	asm volatile("yield" : : : "memory");
+-	if (um_get_signals() && (++relax_count & 0xffU) == 0)
++	if (um_get_signals() && (++carrier->relax_count & 0xffU) == 0)
+ 		darwin_timer_kernel_checkpoint();
+ }
+ 
+diff --git a/arch/um/os-OHOS/internal.h b/arch/um/os-OHOS/internal.h
+index 8a1b68e28e9640ce2466289ed9c27bd1d4a4992c..a0cbb829626e8ca1f9b0023f3c056d35d8be017f 100644
+--- a/arch/um/os-OHOS/internal.h
++++ b/arch/um/os-OHOS/internal.h
+@@ -20,11 +20,20 @@ int uml_ohos_boot_timer_active(void);
+ void uml_ohos_close_timer(void);
+ 
+ #if IS_ENABLED(CONFIG_SMP)
++int uml_ohos_enter_carrier(unsigned int cpu);
++void uml_ohos_leave_carrier(void);
++unsigned int uml_ohos_carrier_cpu(void);
+ int uml_ohos_ipi_pending(void);
+ void uml_ohos_deliver_ipis(void);
++int uml_ohos_ipi_fd(void);
++void uml_ohos_wake_carriers(void);
++void uml_ohos_close_ipis(void);
+ #else
+ static inline int uml_ohos_ipi_pending(void) { return 0; }
+ static inline void uml_ohos_deliver_ipis(void) { }
++static inline int uml_ohos_ipi_fd(void) { return -1; }
++static inline void uml_ohos_wake_carriers(void) { }
++static inline void uml_ohos_close_ipis(void) { }
+ #endif
+ 
+ #endif
+diff --git a/arch/um/os-OHOS/signal.c b/arch/um/os-OHOS/signal.c
+index a11123b8e1b4055c04a8b8a161fe76f06d2ad7e0..01112c8d350ff28ee2fb2952ed7e74792c58a63c 100644
+--- a/arch/um/os-OHOS/signal.c
++++ b/arch/um/os-OHOS/signal.c
+@@ -13,6 +13,7 @@
+ #include <unistd.h>
+ #include <kern_util.h>
+ #include <os.h>
++#include <smp.h>
+ #include "internal.h"
+ 
+ #define SIGNAL_STACK_SIZE (64 * 1024)
+@@ -28,12 +29,22 @@ static const int handled_signals[] = {
+ };
+ extern int uml_ohos_carrier_signal(int signal, const struct sigaction *action);
+ static unsigned int installed;
+-static stack_t previous_stack;
+-static void *signal_stack;
+-static sigset_t previous_mask;
+-static int mask_saved;
+-static volatile sig_atomic_t irqs_enabled;
+-static volatile sig_atomic_t signal_depth;
++
++struct carrier_signals {
++	stack_t previous_stack;
++	void *signal_stack;
++	sigset_t previous_mask;
++	int mask_saved;
++	volatile sig_atomic_t irqs_enabled;
++	volatile sig_atomic_t signal_depth;
++};
++
++static struct carrier_signals carrier_signals[CONFIG_NR_CPUS];
++
++static struct carrier_signals *current_signals(void)
++{
++	return &carrier_signals[uml_curr_cpu()];
++}
+ 
+ static unsigned long frame_esr(const mcontext_t *machine)
+ {
+@@ -75,10 +86,11 @@ static void host_signal(int signal, siginfo_t *info, void *context)
+ {
+ 	ucontext_t *frame = context;
+ 	struct uml_pt_regs regs = { };
++	struct carrier_signals *state = current_signals();
+ 	int saved_errno = errno;
+ 	int previous;
+ 
+-	++signal_depth;
++	++state->signal_depth;
+ 	registers_from_context(&regs, &frame->uc_mcontext);
+ 	if (signal == SIGALRM) {
+ 		uml_ohos_boot_alarm(&regs);
+@@ -100,13 +112,14 @@ static void host_signal(int signal, siginfo_t *info, void *context)
+ 		}
+ 		um_set_signals_trace(previous);
+ 	}
+-	--signal_depth;
++	--state->signal_depth;
+ 	errno = saved_errno;
+ }
+ 
+ int uml_ohos_install_signals(void)
+ {
+ 	stack_t stack = { .ss_size = SIGNAL_STACK_SIZE };
++	struct carrier_signals *state = current_signals();
+ 	sigset_t signals;
+ 	unsigned int i;
+ 	int error;
+@@ -115,12 +128,12 @@ int uml_ohos_install_signals(void)
+ 			   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+ 	if (stack.ss_sp == MAP_FAILED)
+ 		return -errno;
+-	if (sigaltstack(&stack, &previous_stack) < 0) {
++	if (sigaltstack(&stack, &state->previous_stack) < 0) {
+ 		error = -errno;
+ 		munmap(stack.ss_sp, stack.ss_size);
+ 		return error;
+ 	}
+-	signal_stack = stack.ss_sp;
++	state->signal_stack = stack.ss_sp;
+ 	sigemptyset(&signals);
+ 	for (i = 0; i < ARRAY_SIZE(handled_signals); ++i) {
+ 		struct sigaction action = {
+@@ -132,22 +145,25 @@ int uml_ohos_install_signals(void)
+ 		sigaddset(&action.sa_mask, SIGALRM);
+ 		if (signal == SIGSEGV)
+ 			action.sa_flags |= SA_NODEFER;
+-		error = uml_ohos_carrier_signal(signal, &action);
+-		if (error)
+-			return error;
+-		++installed;
++		if (uml_curr_cpu() == 0) {
++			error = uml_ohos_carrier_signal(signal, &action);
++			if (error)
++				return error;
++			++installed;
++		}
+ 		sigaddset(&signals, signal);
+ 	}
+-	error = pthread_sigmask(SIG_UNBLOCK, &signals, &previous_mask);
+-	mask_saved = !error;
++	error = pthread_sigmask(SIG_UNBLOCK, &signals, &state->previous_mask);
++	state->mask_saved = !error;
+ 	return error ? -error : 0;
+ }
+ 
+ int uml_ohos_restore_signals(void)
+ {
++	struct carrier_signals *state = current_signals();
+ 	int result = 0;
+ 
+-	while (installed) {
++	while (uml_curr_cpu() == 0 && installed) {
+ 		int error;
+ 
+ 		--installed;
+@@ -155,19 +171,19 @@ int uml_ohos_restore_signals(void)
+ 		if (error)
+ 			result = error;
+ 	}
+-	if (mask_saved) {
+-		int error = pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
++	if (state->mask_saved) {
++		int error = pthread_sigmask(SIG_SETMASK, &state->previous_mask, NULL);
+ 
+ 		if (error)
+ 			result = -error;
+-		mask_saved = 0;
++		state->mask_saved = 0;
+ 	}
+-	if (signal_stack) {
+-		if (sigaltstack(&previous_stack, NULL) < 0)
++	if (state->signal_stack) {
++		if (sigaltstack(&state->previous_stack, NULL) < 0)
+ 			return -errno;
+-		if (munmap(signal_stack, SIGNAL_STACK_SIZE) < 0)
++		if (munmap(state->signal_stack, SIGNAL_STACK_SIZE) < 0)
+ 			result = -errno;
+-		signal_stack = NULL;
++		state->signal_stack = NULL;
+ 	}
+ 	return result;
+ }
+@@ -191,27 +207,30 @@ int change_sig(int signal, int on)
+ 
+ void block_signals(void)
+ {
+-	if (irqs_enabled && !signal_depth && uml_ohos_boot_timer_active() &&
++	struct carrier_signals *state = current_signals();
++
++	if (state->irqs_enabled && !state->signal_depth && uml_ohos_boot_timer_active() &&
+ 	    change_sig(SIGALRM, 0))
+ 		_exit(2);
+-	irqs_enabled = 0;
++	state->irqs_enabled = 0;
+ 	barrier();
+ }
+ 
+ void unblock_signals(void)
+ {
+-	int was_enabled = irqs_enabled;
++	struct carrier_signals *state = current_signals();
++	int was_enabled = state->irqs_enabled;
+ 
+ 	barrier();
+-	irqs_enabled = 1;
+-	if (!was_enabled && !signal_depth && uml_ohos_boot_timer_active() &&
++	state->irqs_enabled = 1;
++	if (!was_enabled && !state->signal_depth && uml_ohos_boot_timer_active() &&
+ 	    change_sig(SIGALRM, 1))
+ 		_exit(2);
+ }
+ 
+ int um_get_signals(void)
+ {
+-	return irqs_enabled;
++	return current_signals()->irqs_enabled;
+ }
+ 
+ int um_set_signals(int enable)
+diff --git a/arch/um/os-OHOS/smp.c b/arch/um/os-OHOS/smp.c
+index 41c19497195b60d72c30706544a4377a0d3c9ae4..f6ef1e638936866e0931032c9db7c7a41bd02460 100644
+--- a/arch/um/os-OHOS/smp.c
++++ b/arch/um/os-OHOS/smp.c
+@@ -2,13 +2,15 @@
+ /*
+  * Local interrupt delivery follows Kernarium
+  * 538de0dddaa0af5779bfbf7bb8e12e0938c3389a, replayed Linux source
+- * arch/um/os-Darwin/smp.c. OHOS runs the SMP kernel on CPU 0 for this
+- * configuration, so a local vector only needs a logical pending bit.
++ * arch/um/os-Darwin/smp.c. OHOS wakes each carrier through eventfd.
+  */
+ 
+ #include <errno.h>
+ #include <linux/futex.h>
++#include <stdint.h>
++#include <sys/eventfd.h>
+ #include <sys/syscall.h>
++#include <time.h>
+ #include <unistd.h>
+ #include <kern_util.h>
+ #include <os.h>
+@@ -17,23 +19,54 @@
+ #include "../os-Darwin/internal.h"
+ #include "internal.h"
+ 
+-static unsigned int pending_ipis;
++static int ipi_fds[CONFIG_NR_CPUS] = { [0 ... CONFIG_NR_CPUS - 1] = -1 };
++static unsigned int pending_ipis[CONFIG_NR_CPUS];
++static unsigned int guest_sequences[CONFIG_NR_CPUS];
+ 
+ int uml_curr_cpu(void)
+ {
+-	return 0;
++	return uml_ohos_carrier_cpu();
+ }
+ 
+ void os_init_smp(void)
+ {
+-	if (uml_ncpus != 1)
+-		panic("OHOS UML: unsupported vCPU topology");
++	int cpu;
++
++	for (cpu = 0; cpu < uml_ncpus; cpu++) {
++		ipi_fds[cpu] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++		if (ipi_fds[cpu] < 0)
++			panic("OHOS UML: could not create CPU%d wake descriptor: %d", cpu, errno);
++	}
++}
++
++static void wake_cpu(int cpu)
++{
++	const uint64_t edge = 1;
++	ssize_t result;
++
++	if (ipi_fds[cpu] < 0)
++		return;
++	do {
++		result = write(ipi_fds[cpu], &edge, sizeof(edge));
++	} while (result < 0 && errno == EINTR);
+ }
+ 
+-int os_start_cpu_thread(int cpu)
++void uml_ohos_wake_carriers(void)
+ {
+-	(void)cpu;
+-	return -EOPNOTSUPP;
++	int cpu;
++
++	for (cpu = 0; cpu < uml_ncpus; cpu++)
++		wake_cpu(cpu);
++}
++
++void uml_ohos_close_ipis(void)
++{
++	int cpu;
++
++	for (cpu = 0; cpu < uml_ncpus; cpu++) {
++		os_close_file(ipi_fds[cpu]);
++		ipi_fds[cpu] = -1;
++	}
+ }
+ 
+ void os_start_secondary(void *opaque, jmp_buf *switch_buf)
+@@ -51,11 +84,14 @@ void os_restart_secondary(void *stack, jmp_buf *switch_buf)
+ 
+ int os_futex_wait(void *address, unsigned int value)
+ {
++	const struct timespec wait = { .tv_nsec = 10000000 };
+ 	unsigned int *word = address;
+ 
+ 	while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == value) {
+-		if (syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, value, NULL,
+-			    NULL, 0) < 0 && errno != EAGAIN && errno != EINTR)
++		uml_ohos_stop_checkpoint();
++		if (syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, value, &wait,
++			    NULL, 0) < 0 && errno != EAGAIN && errno != EINTR &&
++		    errno != ETIMEDOUT)
+ 			return -errno;
+ 	}
+ 	return 0;
+@@ -69,41 +105,69 @@ int os_futex_wake(void *address)
+ 
+ int os_send_ipi(int cpu, int vector)
+ {
+-	if (cpu != 0 || vector < 0 || vector >= 32)
++	unsigned int bits, previous;
++
++	if (cpu < 0 || cpu >= uml_ncpus || vector < 0 || vector >= 32)
+ 		return -EINVAL;
+-	__atomic_fetch_or(&pending_ipis, 1U << vector, __ATOMIC_RELEASE);
++	bits = 1U << vector;
++	previous = __atomic_fetch_or(&pending_ipis[cpu], bits, __ATOMIC_RELEASE);
++	if (!(previous & bits)) {
++		__atomic_add_fetch(&guest_sequences[cpu], 1, __ATOMIC_RELEASE);
++		wake_cpu(cpu);
++	}
+ 	return 0;
+ }
+ 
+ void os_raise_local_ipi(int vector)
+ {
+-	os_send_ipi(0, vector);
++	os_send_ipi(uml_curr_cpu(), vector);
++}
++
++int uml_ohos_ipi_fd(void)
++{
++	return ipi_fds[uml_curr_cpu()];
+ }
+ 
+ int uml_ohos_ipi_pending(void)
+ {
+-	return __atomic_load_n(&pending_ipis, __ATOMIC_ACQUIRE) != 0;
++	return __atomic_load_n(&pending_ipis[uml_curr_cpu()], __ATOMIC_ACQUIRE) != 0;
+ }
+ 
+ void uml_ohos_deliver_ipis(void)
+ {
+-	unsigned int pending = __atomic_exchange_n(&pending_ipis, 0, __ATOMIC_ACQ_REL);
+-
++	int cpu = uml_curr_cpu();
++	unsigned int pending;
++	uint64_t edge;
++	ssize_t result;
++
++	if (ipi_fds[cpu] >= 0) {
++		do {
++			result = read(ipi_fds[cpu], &edge, sizeof(edge));
++		} while (result < 0 && errno == EINTR);
++	}
++	/* A sender after the exchange leaves its wake edge for the next poll. */
++	pending = __atomic_exchange_n(&pending_ipis[cpu], 0, __ATOMIC_ACQ_REL);
+ 	if (pending)
+ 		uml_ipi_handler_mask(pending);
+ }
+ 
+ void darwin_ipi_poll(void)
+ {
++	uml_ohos_stop_checkpoint();
+ 	if (um_get_signals() && uml_ohos_ipi_pending()) {
+ 		int previous = um_set_signals_trace(0);
+-
+ 		uml_ohos_deliver_ipis();
+ 		um_set_signals_trace(previous);
+ 	}
+ }
+ 
+-/* The guest entry points need no cross-carrier wake on CPU 0. */
++unsigned int darwin_ipi_guest_snapshot(const unsigned int **sequence)
++{
++	*sequence = &guest_sequences[uml_curr_cpu()];
++	return __atomic_load_n(*sequence, __ATOMIC_ACQUIRE);
++}
++
++/* eventfd and the sequence cover both the idle and translated boundaries. */
+ void darwin_ipi_guest_begin(void) { }
+ void darwin_ipi_guest_end(void) { }
+ void os_local_ipi_enable(void) { }
+diff --git a/arch/um/os-OHOS/time.c b/arch/um/os-OHOS/time.c
+index cadffefd0d8fa18f3a5262ea6cbdca6bee9fcbda..f927342e92ebe1c35774e44311471459f75c9731 100644
+--- a/arch/um/os-OHOS/time.c
++++ b/arch/um/os-OHOS/time.c
+@@ -19,6 +19,7 @@
+ #include <unistd.h>
+ #include <kern_util.h>
+ #include <os.h>
++#include <smp.h>
+ #include "../os-Darwin/uml_darwin_host.h"
+ #include "internal.h"
+ 
+@@ -30,7 +31,7 @@
+  * kernel also defines timer_delete(), with a different argument type. */
+ static int boot_timer;
+ static int boot_timer_open;
+-static int timer_fd = -1;
++static int timer_fds[CONFIG_NR_CPUS] = { [0 ... CONFIG_NR_CPUS - 1] = -1 };
+ static struct itimerspec boot_schedule;
+ 
+ _Static_assert(sizeof(int) == 4 && sizeof(struct timespec) == 16 &&
+@@ -100,18 +101,19 @@ int os_timer_create(void)
+ 
+ int uml_ohos_boot_timer_active(void)
+ {
+-	return boot_timer_open;
++	return uml_curr_cpu() == 0 && boot_timer_open;
+ }
+ 
+-static int program_timer(const struct itimerspec *schedule)
++static int program_timer(int cpu, const struct itimerspec *schedule)
+ {
+ 	sigset_t previous;
+ 	int error;
++	int fd = timer_fds[cpu];
+ 
+-	if (timer_fd >= 0)
+-		return timerfd_settime(timer_fd, TFD_TIMER_ABSTIME, schedule, NULL) < 0 ?
++	if (fd >= 0)
++		return timerfd_settime(fd, TFD_TIMER_ABSTIME, schedule, NULL) < 0 ?
+ 		       -errno : 0;
+-	if (!boot_timer_open)
++	if (cpu || !boot_timer_open)
+ 		return -ENODEV;
+ 
+ 	error = mask_alarm(&previous);
+@@ -131,14 +133,14 @@ static int set_timer(int cpu, unsigned long long delay, int periodic)
+ 	unsigned long long now = os_nsecs();
+ 	struct itimerspec schedule = { };
+ 
+-	if (cpu || !delay)
++	if (cpu < 0 || cpu >= CONFIG_NR_CPUS || !delay)
+ 		return -EINVAL;
+ 	if (delay > LLONG_MAX - now)
+ 		return -EOVERFLOW;
+ 	schedule.it_value = to_timespec(now + delay);
+ 	if (periodic)
+ 		schedule.it_interval = to_timespec(delay);
+-	return program_timer(&schedule);
++	return program_timer(cpu, &schedule);
+ }
+ 
+ int os_timer_one_shot(int cpu, unsigned long long delay)
+@@ -155,31 +157,38 @@ void os_timer_disable(int cpu)
+ {
+ 	const struct itimerspec disabled = { };
+ 
+-	if (!cpu && (boot_timer_open || timer_fd >= 0))
+-		program_timer(&disabled);
++	if (cpu >= 0 && cpu < CONFIG_NR_CPUS)
++		program_timer(cpu, &disabled);
+ }
+ 
+ void uml_ohos_close_timer(void)
+ {
+-	close_boot_timer();
+-	os_close_file(timer_fd);
+-	timer_fd = -1;
+-	boot_schedule = (struct itimerspec) { };
++	int cpu = uml_curr_cpu();
++
++	if (cpu == 0) {
++		close_boot_timer();
++		boot_schedule = (struct itimerspec) { };
++	}
++	os_close_file(timer_fds[cpu]);
++	timer_fds[cpu] = -1;
+ }
+ 
+ void darwin_enable_cooperative_timers(void)
+ {
+-	if (timer_fd >= 0)
++	int cpu = uml_curr_cpu();
++
++	if (timer_fds[cpu] >= 0)
+ 		return;
+-	close_boot_timer();
+-	timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+-	if (timer_fd < 0 || program_timer(&boot_schedule) < 0)
++	if (cpu == 0)
++		close_boot_timer();
++	timer_fds[cpu] = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
++	if (timer_fds[cpu] < 0 || (cpu == 0 && program_timer(0, &boot_schedule) < 0))
+ 		panic("OHOS UML: could not switch to the cooperative timer: %d", errno);
+ }
+ 
+ int darwin_timers_cooperative(void)
+ {
+-	return timer_fd >= 0;
++	return timer_fds[uml_curr_cpu()] >= 0;
+ }
+ 
+ static void fire_boot_timer(struct uml_pt_regs *regs)
+@@ -188,7 +197,7 @@ static void fire_boot_timer(struct uml_pt_regs *regs)
+ 	unsigned long long period = to_ns(boot_schedule.it_interval);
+ 	unsigned long long now;
+ 
+-	if (!deadline || !boot_timer_open)
++	if (!deadline || !uml_ohos_boot_timer_active())
+ 		return;
+ 	now = os_nsecs();
+ 	if (now < deadline)
+@@ -201,7 +210,7 @@ void uml_ohos_boot_alarm(struct uml_pt_regs *regs)
+ {
+ 	int previous;
+ 
+-	if (!um_get_signals() || !boot_timer_open)
++	if (!um_get_signals() || !uml_ohos_boot_timer_active())
+ 		return;
+ 	previous = um_set_signals_trace(0);
+ 	fire_boot_timer(regs);
+@@ -210,10 +219,13 @@ void uml_ohos_boot_alarm(struct uml_pt_regs *regs)
+ 
+ static void collect_events(struct uml_pt_regs *regs, int timeout)
+ {
++	int cpu = uml_curr_cpu();
++	int timer_fd = timer_fds[cpu];
+ 	struct pollfd events[] = {
+-		{ .fd = uml_ohos_irq_fd(), .events = POLLIN },
++		{ .fd = cpu == 0 ? uml_ohos_irq_fd() : -1, .events = POLLIN },
+ 		{ .fd = timer_fd, .events = POLLIN },
+ 		{ .fd = darwin_uml_stop_fd(), .events = POLLIN },
++		{ .fd = uml_ohos_ipi_fd(), .events = POLLIN },
+ 	};
+ 	uint64_t expirations;
+ 	int previous;
+@@ -225,18 +237,20 @@ static void collect_events(struct uml_pt_regs *regs, int timeout)
+ 	ready = poll(events, ARRAY_SIZE(events), timeout);
+ 	if (ready < 0 && errno != EINTR)
+ 		panic("OHOS UML: event poll failed: %d", errno);
+-	if (events[2].revents)
++	if (events[2].revents || events[3].revents)
+ 		uml_ohos_stop_checkpoint();
+-	if (!ready && !boot_timer_open && !uml_ohos_ipi_pending())
++	if (!ready && !uml_ohos_boot_timer_active() && !uml_ohos_ipi_pending())
+ 		return;
+ 	previous = um_set_signals_trace(0);
+-	uml_ohos_deliver_ipis();
++	if (events[3].revents || uml_ohos_ipi_pending())
++		uml_ohos_deliver_ipis();
+ 	if (events[0].revents & POLLIN)
+ 		sigio_handler(SIGIO, NULL, regs, NULL);
+ 	if ((events[1].revents & POLLIN) &&
+ 	    read(timer_fd, &expirations, sizeof(expirations)) == sizeof(expirations))
+ 		timer_handler(SIGALRM, NULL, regs);
+-	fire_boot_timer(regs);
++	if (cpu == 0)
++		fire_boot_timer(regs);
+ 	um_set_signals_trace(previous);
+ }
+ 
+@@ -253,7 +267,7 @@ void os_idle_sleep(void)
+ 	unsigned long long now;
+ 	int timeout = -1;
+ 
+-	if (boot_timer_open) {
++	if (uml_ohos_boot_timer_active()) {
+ 		/*
+ 		 * No lost wake if SIGALRM arrived with logical IRQs masked
+ 		 * just before poll. The absolute deadline still drives idle.
+@@ -272,7 +286,10 @@ void os_idle_sleep(void)
+ 
+ int os_irq_wake_pending(void)
+ {
+-	struct pollfd events = { .fd = uml_ohos_irq_fd(), .events = POLLIN };
++	struct pollfd events = {
++		.fd = uml_curr_cpu() == 0 ? uml_ohos_irq_fd() : -1,
++		.events = POLLIN,
++	};
+ 
+ 	return poll(&events, 1, 0) > 0 && (events.revents & POLLIN);
+ }

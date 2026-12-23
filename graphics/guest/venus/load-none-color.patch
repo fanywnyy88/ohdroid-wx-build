@@ -1,0 +1,108 @@
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -141,6 +141,7 @@
+    VN_DEBUG_VERTEX_REPLAY = 1ull << 23,
+    VN_DEBUG_XFB_INDIRECT = 1ull << 24,
+    VN_DEBUG_NULL_INDEX = 1ull << 25,
++   VN_DEBUG_LOAD_NONE = 1ull << 26,
+ };
+
+ enum vn_perf {
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -44,6 +44,7 @@
+    { "xfb_streams", VN_DEBUG_XFB_STREAMS },
+    { "xfb_indirect", VN_DEBUG_XFB_INDIRECT },
+    { "null_index", VN_DEBUG_NULL_INDEX },
++   { "load_none", VN_DEBUG_LOAD_NONE },
+    { "int64_lower", VN_DEBUG_INT64_LOWER },
+    { "viewport_zero", VN_DEBUG_VIEWPORT_ZERO },
+    { "viewport_remap", VN_DEBUG_VIEWPORT_REMAP },
+--- a/src/virtio/vulkan/vn_image.h
++++ b/src/virtio/vulkan/vn_image.h
+@@ -83,6 +83,8 @@
+    struct vn_object_base base;
+
+    const struct vn_image *image;
++   VkFormat load_none_format;
++   bool load_none_compatible;
+    bool blend_storage;
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vn_image_view,
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -1039,6 +1039,10 @@
+
+    vn_object_base_init(&view->base, VK_OBJECT_TYPE_IMAGE_VIEW, &dev->base);
+    view->image = img;
++   view->load_none_format = pCreateInfo->format;
++   view->load_none_compatible = !img->rgba4_alias && !img->bcn &&
++      pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D &&
++      pCreateInfo->subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT;
+    view->blend_storage = img->blend_storage &&
+       vn_blend_view_storage(pCreateInfo, img->base.vk.format);
+
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -84,6 +84,7 @@
+
+ struct vn_query_feedback_cmd;
+ struct vn_depth_copy_buffer;
++struct vn_load_none_attachment;
+ struct vn_viewport_chunk;
+
+ struct vn_command_buffer {
+@@ -95,6 +96,7 @@
+    struct vn_xfb_capture xfb;
+    struct vn_vertex_replay_cmd vertex_replay;
+    struct vn_depth_copy_buffer *depth_copy_buffers;
++   struct vn_load_none_attachment *load_none;
+    struct vn_viewport_chunk *viewport_chunks;
+    const struct vn_pipeline *viewport_pipeline;
+    uint8_t viewport_overridden;
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -21,6 +21,7 @@
+ #include "vn_device_memory.h"
+ #include "vn_feedback.h"
+ #include "vn_image.h"
++#include "vn_load_none.h"
+ #include "vn_physical_device.h"
+ #include "vn_pipeline.h"
+ #include "vn_query_pool.h"
+@@ -827,6 +828,7 @@
+    vn_cmd_destroy_depth_copy_buffers(cmd);
+    vn_viewport_command_reset(cmd);
+    vn_blend_command_reset(cmd);
++   vn_load_none_reset(cmd);
+    vn_bcn_cmd_reset(cmd);
+    vn_cs_encoder_reset(&cmd->cs);
+
+@@ -1973,6 +1975,17 @@
+                      const VkRenderingInfo *pRenderingInfo)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   VkRenderingInfo rendering;
++   VkRenderingAttachmentInfo colors[MESA_VK_MAX_COLOR_ATTACHMENTS];
++   if (VN_DEBUG(LOAD_NONE)) {
++      rendering = *pRenderingInfo;
++      const VkResult result = vn_load_none_prepare(cmd, pRenderingInfo, &rendering, colors);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd->base.vk, result);
++         return;
++      }
++      pRenderingInfo = &rendering;
++   }
+    if (VN_DEBUG(BLEND_PIPELINE))
+       pRenderingInfo = vn_blend_begin_rendering(cmd, pRenderingInfo);
+    vn_cmd_begin_rendering(cmd, pRenderingInfo);
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -130,6 +130,7 @@
+   'vn_vertex_replay.c',
+   'vn_vertex_replay_runtime.c',
+   'vn_blend_render.c',
++  'vn_load_none.c',
+   'vn_xfb_position.c',
+   'vn_xfb_streams.c',
+   'vn_xfb_capture.c',

@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Thu, 19 Nov 2026 21:04:38 +0800
+Subject: [PATCH] um: omit the OHOS network driver when networking is disabled
+
+---
+ arch/um/drivers/Makefile | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index 216a95cc3fe65d15b1c516b528b2aa816bee5100..587a373cd9a96b724c315a9a7f80c4e2694f2cec 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -29,7 +29,9 @@ obj-$(CONFIG_SSL) += ssl.o
+ obj-$(CONFIG_STDERR_CONSOLE) += stderr_console.o
+ 
+ obj-$(CONFIG_UML_NET_VECTOR) += vector.o
+-ifneq ($(filter Darwin OHOS,$(UML_HOST_OS)),)
++ifeq ($(UML_HOST_OS),OHOS)
++obj-$(CONFIG_NETDEVICES) += darwin_net_kern.o
++else ifeq ($(UML_HOST_OS),Darwin)
+ obj-y += darwin_net_kern.o
+ endif
+ obj-$(CONFIG_MCONSOLE) += mconsole.o

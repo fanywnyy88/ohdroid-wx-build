@@ -1,0 +1,161 @@
+diff --git a/src/virtio/vulkan/vn_pipeline.h b/src/virtio/vulkan/vn_pipeline.h
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -13,9 +13,12 @@
+
+ #include "vn_common.h"
+
++struct vn_int64_spec_map;
++
+ struct vn_shader_module {
+    struct vn_object_base base;
+    size_t code_size;
++   struct vn_int64_spec_map *int64_spec_map;
+    bool xfb_deferred;
+    uint32_t code[];
+ };
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -268,8 +268,10 @@
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+
+    VkShaderModuleCreateInfo lowered = { 0 };
++   struct vn_int64_spec_map *spec_map = NULL;
+    if (VN_DEBUG(INT64_LOWER)) {
+-      VkResult result = vn_int64_lower(pCreateInfo, dev->base.vk.enabled_features.scalarBlockLayout, &lowered);
++      VkResult result = vn_int64_lower(pCreateInfo, dev->base.vk.enabled_features.scalarBlockLayout,
++                                       &lowered, &spec_map);
+       if (result == VK_SUCCESS)
+          pCreateInfo = &lowered;
+       else if (result != VK_NOT_READY)
+@@ -280,6 +282,7 @@
+    const bool save_code = dev->xfb || VN_DEBUG(BLEND_PIPELINE) || vn_xfb_position_enabled(dev);
+    const size_t code_size = save_code ? pCreateInfo->codeSize : 0;
+    if (code_size > SIZE_MAX - sizeof(struct vn_shader_module)) {
++      free(spec_map);
+       free((void *)lowered.pCode);
+       return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+@@ -288,12 +291,14 @@
+       vk_zalloc(alloc, sizeof(*mod) + code_size, VN_DEFAULT_ALIGN,
+                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!mod) {
++      free(spec_map);
+       free((void *)lowered.pCode);
+       return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+
+    vn_object_base_init(&mod->base, VK_OBJECT_TYPE_SHADER_MODULE, &dev->base);
+    mod->code_size = code_size;
++   mod->int64_spec_map = spec_map;
+    mod->xfb_deferred = deferred;
+    if (code_size)
+       memcpy(mod->code, pCreateInfo->pCode, code_size);
+@@ -326,6 +331,7 @@
+       vn_async_vkDestroyShaderModule(dev->primary_ring, device, shaderModule, NULL);
+
+    vn_object_base_fini(&mod->base);
++   free(mod->int64_spec_map);
+    vk_free(alloc, mod);
+ }
+
+@@ -2204,7 +2210,7 @@
+    const VkAllocationCallbacks *alloc;
+    void *infos;
+    VkPipelineShaderStageCreateInfo *stages;
+-   struct vn_int64_inline_shader *shaders;
++   struct vn_int64_stage_rewrite *shaders;
+ };
+
+ static const VkPipelineShaderStageCreateInfo *
+@@ -2256,8 +2262,15 @@
+    }
+ }
+
++static const struct vn_int64_spec_map *
++vn_int64_stage_spec_map(const VkPipelineShaderStageCreateInfo *stage)
++{
++   const struct vn_shader_module *module = vn_shader_module_from_handle(stage->module);
++   return module ? module->int64_spec_map : NULL;
++}
++
+ static VkResult
+-vn_int64_fix_inline_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
++vn_int64_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+                               uint32_t count, const void *infos,
+                               const VkAllocationCallbacks *alloc,
+                               struct vn_int64_pipeline_fix *fix)
+@@ -2272,7 +2285,7 @@
+       [VN_PIPELINE_TYPE_RAY_TRACING] = sizeof(VkRayTracingPipelineCreateInfoKHR),
+    };
+    size_t total = 0;
+-   bool has_inline = false;
++   bool needs_rewrite = false;
+    for (uint32_t i = 0; i < count; i++) {
+       uint32_t stages_count;
+       const VkPipelineShaderStageCreateInfo *stages =
+@@ -2280,10 +2293,13 @@
+       if (stages_count > SIZE_MAX / sizeof(*stages) - total)
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
+       total += stages_count;
+-      for (uint32_t j = 0; !has_inline && j < stages_count; j++)
+-         has_inline = vn_int64_inline_module(&stages[j]) != NULL;
+-   }
+-   if (!has_inline)
++      for (uint32_t j = 0; !needs_rewrite && j < stages_count; j++) {
++         const VkSpecializationInfo *spec = stages[j].pSpecializationInfo;
++         needs_rewrite = vn_int64_inline_module(&stages[j]) ||
++                         (spec && spec->mapEntryCount && vn_int64_stage_spec_map(&stages[j]));
++      }
++   }
++   if (!needs_rewrite)
+       return VK_SUCCESS;
+
+    const size_t info_size = info_sizes[type];
+@@ -2308,7 +2324,8 @@
+
+       memcpy(next, stages, stages_count * sizeof(*next));
+       for (uint32_t j = 0; j < stages_count; j++) {
+-         VkResult result = vn_int64_lower_inline_stage(&next[j], scalar_layout, &fix->shaders);
++         const struct vn_int64_spec_map *spec_map = vn_int64_stage_spec_map(&next[j]);
++         VkResult result = vn_int64_rewrite_stage(&next[j], scalar_layout, spec_map, &fix->shaders);
+          if (result != VK_SUCCESS && result != VK_NOT_READY)
+             return result;
+       }
+@@ -2325,7 +2342,7 @@
+       return;
+
+    /* The Venus encoder consumes shader bytes before each pipeline call returns. */
+-   vn_int64_free_inline_shaders(fix->shaders);
++   vn_int64_free_stage_rewrites(fix->shaders);
+    vk_free(fix->alloc, fix->stages);
+    vk_free(fix->alloc, fix->infos);
+ }
+@@ -2523,7 +2540,7 @@
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+    struct vn_int64_pipeline_fix fix = { 0 };
+-   VkResult result = vn_int64_fix_inline_pipelines(dev, VN_PIPELINE_TYPE_GRAPHICS,
++   VkResult result = vn_int64_fix_pipelines(dev, VN_PIPELINE_TYPE_GRAPHICS,
+                                                   createInfoCount, pCreateInfos, pAllocator, &fix);
+    if (result == VK_SUCCESS) {
+       const VkGraphicsPipelineCreateInfo *infos = fix.infos ? fix.infos : pCreateInfos;
+@@ -2547,7 +2564,7 @@
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+    struct vn_int64_pipeline_fix fix = { 0 };
+-   VkResult result = vn_int64_fix_inline_pipelines(dev, VN_PIPELINE_TYPE_COMPUTE,
++   VkResult result = vn_int64_fix_pipelines(dev, VN_PIPELINE_TYPE_COMPUTE,
+                                                   createInfoCount, pCreateInfos, pAllocator, &fix);
+    if (result == VK_SUCCESS) {
+       const VkComputePipelineCreateInfo *infos = fix.infos ? fix.infos : pCreateInfos;
+@@ -2573,7 +2590,7 @@
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+    struct vn_int64_pipeline_fix fix = { 0 };
+-   VkResult result = vn_int64_fix_inline_pipelines(dev, VN_PIPELINE_TYPE_RAY_TRACING,
++   VkResult result = vn_int64_fix_pipelines(dev, VN_PIPELINE_TYPE_RAY_TRACING,
+                                                   createInfoCount, pCreateInfos, pAllocator, &fix);
+    if (result == VK_SUCCESS) {
+       const VkRayTracingPipelineCreateInfoKHR *infos = fix.infos ? fix.infos : pCreateInfos;

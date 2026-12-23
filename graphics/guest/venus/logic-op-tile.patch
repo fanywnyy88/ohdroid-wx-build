@@ -1,0 +1,370 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+index 43f16ed..df00250 100644
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -102,6 +102,7 @@ libvn_files = files(
+   'vn_acceleration_structure.c',
+   'vn_bcn.c',
+   'vn_blend.c',
++  'vn_logic_op.c',
+   'vn_blend_render.c',
+   'vn_xfb_position.c',
+   'vn_xfb_streams.c',
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+index 1c5ab0a..b10e1cf 100644
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -45,6 +45,7 @@ static const struct debug_control vn_debug_options[] = {
+    { "int64_lower", VN_DEBUG_INT64_LOWER },
+    { "viewport_zero", VN_DEBUG_VIEWPORT_ZERO },
+    { "viewport_remap", VN_DEBUG_VIEWPORT_REMAP },
++   { "logic_op_tile", VN_DEBUG_LOGIC_OP_TILE },
+    { NULL, 0 },
+    /* clang-format on */
+ };
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+index d7c2b8f..f942263 100644
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -137,6 +137,7 @@ enum vn_debug {
+    VN_DEBUG_INT64_LOWER = 1ull << 19,
+    VN_DEBUG_VIEWPORT_ZERO = 1ull << 20,
+    VN_DEBUG_VIEWPORT_REMAP = 1ull << 21,
++   VN_DEBUG_LOGIC_OP_TILE = 1ull << 22,
+ };
+
+ enum vn_perf {
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+index 946c162..139de20 100644
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -380,6 +380,9 @@ vn_device_fix_create_info(const struct vn_device *dev,
+       block_exts[block_count++] = VK_EXT_PCI_BUS_INFO_EXTENSION_NAME;
+    }
+
++   if (dev->logic_op_tile && !app_exts->EXT_shader_tile_image)
++      extra_exts[extra_count++] = VK_EXT_SHADER_TILE_IMAGE_EXTENSION_NAME;
++
+    assert(extra_count <= ARRAY_SIZE(extra_exts));
+    assert(block_count <= ARRAY_SIZE(block_exts));
+
+@@ -480,6 +483,7 @@ vn_trial_mask_host_features(const struct vn_physical_device *physical_dev,
+                                 VkPhysicalDeviceFeatures *features)
+ {
+    features->multiViewport &= physical_dev->renderer_multi_viewport;
++   features->logicOp &= physical_dev->renderer_logic_op;
+    if (VN_DEBUG(D3D9_TRIAL) && VN_DEBUG(BCN_DECODE)) {
+       features->textureCompressionBC &= physical_dev->renderer_texture_compression_bc;
+       if (VN_DEBUG(BLEND_PIPELINE))
+@@ -515,14 +519,24 @@ vn_device_init(struct vn_device *dev,
+    dev->viewport_remap = dev->viewport_zero && VN_DEBUG(VIEWPORT_REMAP) &&
+       physical_dev->base.vk.supported_features.shaderClipDistance;
+
++   dev->logic_op_tile = dev->base.vk.enabled_features.logicOp &&
++                        vn_physical_device_logic_op_tile(physical_dev);
++   const VkPhysicalDeviceShaderTileImageFeaturesEXT *app_tile =
++      vk_find_struct_const(create_info->pNext, PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT);
++   if (dev->logic_op_tile && app_tile && !app_tile->shaderTileImageColorReadAccess)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
+    const bool d3d9_trial = VN_DEBUG(D3D9_TRIAL) && VN_DEBUG(BCN_DECODE);
+-   if (d3d9_trial || dev->viewport_zero) {
++   if (d3d9_trial || dev->viewport_zero || dev->logic_op_tile) {
+       const VkPhysicalDeviceFeatures2 *features2 = vk_find_struct_const(
+          create_info->pNext, PHYSICAL_DEVICE_FEATURES_2);
+       trial_create_info = *create_info;
+       if (features2) {
+-         /* DXVK puts Features2 first. Keep the rest of its chain intact. */
+-         if (features2 != create_info->pNext)
++         /* The loader prepends private link records that never go on the wire. */
++         const VkBaseInStructure *first = create_info->pNext;
++         while (first && first->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO)
++            first = first->pNext;
++         if (features2 != (const void *)first)
+             return VK_ERROR_FEATURE_NOT_PRESENT;
+          trial_features2 = *features2;
+          vn_trial_mask_host_features(physical_dev, &trial_features2.features);
+@@ -553,6 +567,13 @@ vn_device_init(struct vn_device *dev,
+       dev->device_mask = (1 << group->physicalDeviceCount) - 1;
+
+    VkDeviceCreateInfo final_create_info = *create_info;
++   VkPhysicalDeviceShaderTileImageFeaturesEXT native_tile = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT,
++      .pNext = (void *)create_info->pNext,
++      .shaderTileImageColorReadAccess = VK_TRUE,
++   };
++   if (dev->logic_op_tile && !app_tile)
++      final_create_info.pNext = &native_tile;
+    STACK_ARRAY(VkDeviceQueueCreateInfo, queue_infos,
+                create_info->queueCreateInfoCount);
+    for (uint32_t i = 0; i < create_info->queueCreateInfoCount; i++) {
+diff --git a/src/virtio/vulkan/vn_device.h b/src/virtio/vulkan/vn_device.h
+index 1aa2522..3b75450 100644
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -51,6 +51,7 @@ struct vn_device {
+    bool has_sync2;
+    bool viewport_zero;
+    bool viewport_remap;
++   bool logic_op_tile;
+    VkDescriptorSetLayout viewport_set_layout;
+
+    simple_mtx_t mutex;
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index 2f06b2c..b3bd314 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -428,6 +428,11 @@ vn_physical_device_init_features(struct vn_physical_device *physical_dev)
+    physical_dev->renderer_texture_compression_bc = feats->textureCompressionBC;
+    physical_dev->renderer_multi_viewport = feats->multiViewport;
+    physical_dev->renderer_dual_src_blend = feats->dualSrcBlend;
++   physical_dev->renderer_logic_op = feats->logicOp;
++
++   /* Opt-in coverage for dynamic rendering on RGBA8 single-sample targets. */
++   if (vn_physical_device_logic_op_tile(physical_dev))
++      feats->logicOp = true;
+
+    /* Diagnostic only. Upstream DXVK requires these bits before
+     * creating a device. The candidate still has limited format and
+diff --git a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/vn_physical_device.h
+index 40775ae..8cf1f62 100644
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -75,6 +75,7 @@ struct vn_physical_device {
+    bool renderer_texture_compression_bc;
+    bool renderer_multi_viewport;
+    bool renderer_dual_src_blend;
++   bool renderer_logic_op;
+
+    /* For maintenance7 layered api properties. */
+    struct vn_layered_api_properties layered_properties;
+@@ -174,4 +175,13 @@ vn_physical_device_viewport_zero_trial(const struct vn_physical_device *dev)
+           vn_physical_device_is_maleoon_920(dev);
+ }
+
++static inline bool
++vn_physical_device_logic_op_tile(const struct vn_physical_device *dev)
++{
++   const struct vk_features *features = &dev->base.vk.supported_features;
++   return VN_DEBUG(LOGIC_OP_TILE) && !dev->renderer_logic_op &&
++          dev->renderer_extensions.EXT_shader_tile_image &&
++          features->shaderTileImageColorReadAccess && features->dynamicRendering;
++}
++
+ #endif /* VN_PHYSICAL_DEVICE_H */
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+index 363db94..da99c9c 100644
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -12,6 +12,7 @@
+
+ #include "vn_blend.h"
+ #include "vn_blend_render.h"
++#include "vn_logic_op.h"
+ #include "vn_geometry_clip.h"
+ #include "vn_int64.h"
+ #include "vn_tess_isoline.h"
+@@ -274,7 +275,7 @@ vn_create_shader_module(struct vn_device *dev,
+                         const VkAllocationCallbacks *alloc,
+                         VkShaderModule *handle)
+ {
+-   const bool save_code = dev->xfb || VN_DEBUG(BLEND_PIPELINE) ||
++   const bool save_code = dev->xfb || dev->logic_op_tile || VN_DEBUG(BLEND_PIPELINE) ||
+                           vn_xfb_position_enabled(dev) || vn_geometry_clip_enabled(dev) ||
+                           dev->viewport_zero;
+    const size_t code_size = save_code ? info->codeSize : 0;
+@@ -2323,7 +2324,8 @@ vn_create_xfb_graphics_pipelines(VkDevice device, VkPipelineCache cache, uint32_
+    if (result == VK_SUCCESS || result == VK_NOT_READY) {
+       /* Temporary modules must remain alive until pipeline creation completes. */
+       result = vn_create_graphics_pipelines(device, cache, count, linked_infos ? linked_infos : infos,
+-                                            allocator, pipelines, links || viewport_plans, viewport_plans);
++                                            allocator, pipelines, dev->logic_op_tile || links || viewport_plans,
++                                            viewport_plans);
+    } else {
+       memset(pipelines, 0, count * sizeof(*pipelines));
+    }
+@@ -2355,6 +2357,11 @@ struct vn_clip_shader_module {
+    VkShaderModule module;
+ };
+
++struct vn_logic_pipeline_state {
++   VkPipelineColorBlendStateCreateInfo blend;
++   VkPipelineColorBlendAttachmentState attachment;
++};
++
+ struct vn_shader_pipeline_fix {
+    const VkAllocationCallbacks *alloc;
+    void *infos;
+@@ -2362,6 +2369,7 @@ struct vn_shader_pipeline_fix {
+    struct vn_int64_stage_rewrite *shaders;
+    struct vn_clip_shader_module *clip_modules;
+    struct vn_viewport_plan **viewport_plans;
++   struct vn_logic_pipeline_state *logic_states;
+    uint32_t graphics_count;
+ };
+
+@@ -2660,6 +2668,82 @@ vn_viewport_prepare_pipeline(struct vn_device *dev, VkGraphicsPipelineCreateInfo
+    return VK_SUCCESS;
+ }
+
++static bool
++vn_pipeline_uses_logic_op(const VkGraphicsPipelineCreateInfo *info)
++{
++   return info->pColorBlendState && info->pColorBlendState->logicOpEnable;
++}
++
++static VkResult
++vn_prepare_logic_op_pipeline(struct vn_device *dev,
++                             VkGraphicsPipelineCreateInfo *info,
++                             VkPipelineShaderStageCreateInfo *stages,
++                             struct vn_shader_pipeline_fix *fix,
++                             struct vn_logic_pipeline_state *state)
++{
++   const VkPipelineRenderingCreateInfo *rendering =
++      vk_find_struct_const(info->pNext, PIPELINE_RENDERING_CREATE_INFO);
++   const VkPipelineColorBlendStateCreateInfo *blend = info->pColorBlendState;
++   const VkPipelineMultisampleStateCreateInfo *msaa = info->pMultisampleState;
++   const VkPipelineCreateFlags2 flags = vn_pipeline_create_flags2(info->pNext, info->flags);
++   if (info->renderPass || (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) ||
++       vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR) ||
++       !rendering || rendering->viewMask || rendering->colorAttachmentCount != 1 ||
++       blend->attachmentCount != 1 || !blend->pAttachments || !msaa ||
++       msaa->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT ||
++       msaa->alphaToCoverageEnable || msaa->alphaToOneEnable)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   const VkPipelineDynamicStateCreateInfo *dynamic = info->pDynamicState;
++   if (dynamic) {
++      for (uint32_t i = 0; i < dynamic->dynamicStateCount; i++) {
++         switch (dynamic->pDynamicStates[i]) {
++         case VK_DYNAMIC_STATE_LOGIC_OP_EXT:
++         case VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT:
++         case VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT:
++         case VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT:
++         case VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT:
++         case VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT:
++            return VK_ERROR_FEATURE_NOT_PRESENT;
++         default:
++            break;
++         }
++      }
++   }
++
++   VkPipelineShaderStageCreateInfo *fragment = NULL;
++   for (uint32_t i = 0; i < info->stageCount; i++)
++      if (stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
++         fragment = &stages[i];
++   if (!fragment)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   const VkShaderModuleCreateInfo *inline_code =
++      vk_find_struct_const(fragment->pNext, SHADER_MODULE_CREATE_INFO);
++   if (inline_code && fragment->pNext != inline_code)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   const VkShaderModuleCreateInfo code = vn_pipeline_stage_code(fragment);
++   VkShaderModuleCreateInfo lowered;
++   VkResult result = vn_logic_op_lower(&code, fragment->pName,
++                                       rendering->pColorAttachmentFormats[0], blend->logicOp, &lowered);
++   if (result == VK_SUCCESS) {
++      result = vn_replace_pipeline_module(dev, fragment, &lowered, fix);
++      free((void *)lowered.pCode);
++   }
++   if (result != VK_SUCCESS)
++      return result;
++   if (inline_code)
++      fragment->pNext = inline_code->pNext;
++
++   state->attachment = blend->pAttachments[0];
++   state->attachment.blendEnable = VK_FALSE;
++   state->blend = *blend;
++   state->blend.logicOpEnable = VK_FALSE;
++   state->blend.pAttachments = &state->attachment;
++   info->pColorBlendState = &state->blend;
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+                               uint32_t count, const void *infos,
+@@ -2674,7 +2758,8 @@ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+    };
+    const bool geometry_clip = type == VN_PIPELINE_TYPE_GRAPHICS && vn_geometry_clip_enabled(dev);
+    const bool viewport_remap = type == VN_PIPELINE_TYPE_GRAPHICS && dev->viewport_remap;
+-   if (!options.int64 && !options.tess_isoline && !geometry_clip && !viewport_remap)
++   const bool logic_op_tile = type == VN_PIPELINE_TYPE_GRAPHICS && dev->logic_op_tile;
++   if (!options.int64 && !options.tess_isoline && !geometry_clip && !viewport_remap && !logic_op_tile)
+       return VK_SUCCESS;
+
+    fix->alloc = alloc ? alloc : &dev->base.vk.alloc;
+@@ -2686,7 +2771,10 @@ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+    };
+    size_t total = 0;
+    bool needs_rewrite = false;
++   bool needs_logic = false;
+    for (uint32_t i = 0; i < count; i++) {
++      if (logic_op_tile && vn_pipeline_uses_logic_op(&((const VkGraphicsPipelineCreateInfo *)infos)[i]))
++         needs_logic = needs_rewrite = true;
+       uint32_t stages_count;
+       const VkPipelineShaderStageCreateInfo *stages =
+          vn_shader_pipeline_stages(type, infos, i, &stages_count);
+@@ -2720,6 +2808,15 @@ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+                            VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+    if (!fix->infos || !fix->stages)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
++   if (needs_logic) {
++      size_t logic_size;
++      if (__builtin_mul_overflow(count, sizeof(*fix->logic_states), &logic_size))
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      fix->logic_states = vk_alloc(fix->alloc, logic_size,
++                                  VN_DEFAULT_ALIGN, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++      if (!fix->logic_states)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
+    memcpy(fix->infos, infos, count * info_size);
+
+    VkPipelineShaderStageCreateInfo *next = fix->stages;
+@@ -2727,8 +2824,13 @@ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+       uint32_t stages_count;
+       const VkPipelineShaderStageCreateInfo *stages =
+          vn_shader_pipeline_stages(type, infos, i, &stages_count);
+-      if (!stages_count)
++      VkGraphicsPipelineCreateInfo *graphics = needs_logic ? fix->infos : NULL;
++      const bool use_logic = graphics && vn_pipeline_uses_logic_op(&graphics[i]);
++      if (!stages_count) {
++         if (use_logic)
++            return VK_ERROR_FEATURE_NOT_PRESENT;
+          continue;
++      }
+
+       struct vn_shader_rewrite_options pipeline_options = options;
+       pipeline_options.tess_isoline_from_evaluation = options.tess_isoline &&
+@@ -2765,6 +2867,11 @@ vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+          if (result != VK_SUCCESS)
+             return result;
+       }
++      if (use_logic) {
++         VkResult result = vn_prepare_logic_op_pipeline(dev, &graphics[i], next, fix, &fix->logic_states[i]);
++         if (result != VK_SUCCESS)
++            return result;
++      }
+       next += stages_count;
+    }
+    return VK_SUCCESS;
+@@ -2789,6 +2896,7 @@ vn_shader_pipeline_fix_finish(struct vn_device *dev, struct vn_shader_pipeline_f
+          vk_free(fix->alloc, fix->viewport_plans[i]);
+       vk_free(fix->alloc, fix->viewport_plans);
+    }
++   vk_free(fix->alloc, fix->logic_states);
+    vk_free(fix->alloc, fix->stages);
+    vk_free(fix->alloc, fix->infos);
+ }
+@@ -2818,7 +2926,8 @@ vn_dispatch_graphics_pipelines(VkDevice device,
+       return vn_create_xfb_graphics_pipelines(device, pipelineCache, createInfoCount,
+                                               pCreateInfos, pAllocator, pPipelines, viewport_plans);
+    return vn_create_graphics_pipelines(device, pipelineCache, createInfoCount, pCreateInfos,
+-                                       pAllocator, pPipelines, viewport_plans != NULL, viewport_plans);
++                                       pAllocator, pPipelines, dev->logic_op_tile || viewport_plans != NULL,
++                                       viewport_plans);
+ }
+
+ static VkResult

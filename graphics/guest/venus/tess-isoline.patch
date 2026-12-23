@@ -1,0 +1,175 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+index f3f846d..9e777bc 100644
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -109,4 +109,5 @@ libvn_files = files(
+   'vn_xfb_vertex.c',
+   'vn_int64.c',
++  'vn_tess_isoline.c',
+   'vn_buffer.c',
+   'vn_command_buffer.c',
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+index faaa629..88a6763 100644
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -270,12 +270,14 @@ vn_CreateShaderModule(VkDevice device,
+    VkShaderModuleCreateInfo lowered = { 0 };
+    struct vn_int64_spec_map *spec_map = NULL;
+-   if (VN_DEBUG(INT64_LOWER)) {
+-      VkResult result = vn_int64_lower(pCreateInfo, dev->base.vk.enabled_features.scalarBlockLayout,
+-                                       &lowered, &spec_map);
+-      if (result == VK_SUCCESS)
+-         pCreateInfo = &lowered;
+-      else if (result != VK_NOT_READY)
+-         return vn_error(dev->instance, result);
+-   }
++   const struct vn_shader_rewrite_options options = {
++      .int64 = VN_DEBUG(INT64_LOWER),
++      .tess_isoline = vn_physical_device_is_maleoon_920(dev->physical_device),
++      .scalar_block_layout = dev->base.vk.enabled_features.scalarBlockLayout,
++   };
++   VkResult result = vn_shader_rewrite_module(pCreateInfo, options, &lowered, &spec_map);
++   if (result == VK_SUCCESS)
++      pCreateInfo = &lowered;
++   else if (result != VK_NOT_READY)
++      return vn_error(dev->instance, result);
+
+    const bool deferred = dev->xfb && vn_xfb_shader_has_multistream(pCreateInfo);
+@@ -2209,5 +2211,5 @@ vn_create_xfb_graphics_pipelines(VkDevice device, VkPipelineCache cache, uint32_
+ }
+
+-struct vn_int64_pipeline_fix {
++struct vn_shader_pipeline_fix {
+    const VkAllocationCallbacks *alloc;
+    void *infos;
+@@ -2217,5 +2219,5 @@ struct vn_int64_pipeline_fix {
+
+ static const VkPipelineShaderStageCreateInfo *
+-vn_int64_pipeline_stages(enum vn_pipeline_type type, const void *infos,
++vn_shader_pipeline_stages(enum vn_pipeline_type type, const void *infos,
+                          uint32_t index, uint32_t *count)
+ {
+@@ -2249,5 +2251,5 @@ vn_int64_pipeline_stages(enum vn_pipeline_type type, const void *infos,
+
+ static void
+-vn_int64_set_pipeline_stages(enum vn_pipeline_type type, void *infos,
++vn_shader_set_pipeline_stages(enum vn_pipeline_type type, void *infos,
+                              uint32_t index, const VkPipelineShaderStageCreateInfo *stages)
+ {
+@@ -2273,10 +2275,16 @@ vn_int64_stage_spec_map(const VkPipelineShaderStageCreateInfo *stage)
+
+ static VkResult
+-vn_int64_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
++vn_shader_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+                               uint32_t count, const void *infos,
+                               const VkAllocationCallbacks *alloc,
+-                              struct vn_int64_pipeline_fix *fix)
++                              struct vn_shader_pipeline_fix *fix)
+ {
+-   if (!VN_DEBUG(INT64_LOWER))
++   const struct vn_shader_rewrite_options options = {
++      .int64 = VN_DEBUG(INT64_LOWER),
++      .tess_isoline = type == VN_PIPELINE_TYPE_GRAPHICS &&
++                      vn_physical_device_is_maleoon_920(dev->physical_device),
++      .scalar_block_layout = dev->base.vk.enabled_features.scalarBlockLayout,
++   };
++   if (!options.int64 && !options.tess_isoline)
+       return VK_SUCCESS;
+
+@@ -2292,5 +2300,5 @@ vn_int64_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+       uint32_t stages_count;
+       const VkPipelineShaderStageCreateInfo *stages =
+-         vn_int64_pipeline_stages(type, infos, i, &stages_count);
++         vn_shader_pipeline_stages(type, infos, i, &stages_count);
+       if (stages_count > SIZE_MAX / sizeof(*stages) - total)
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -2298,6 +2306,8 @@ vn_int64_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+       for (uint32_t j = 0; !needs_rewrite && j < stages_count; j++) {
+          const VkSpecializationInfo *spec = stages[j].pSpecializationInfo;
+-         needs_rewrite = vn_int64_inline_module(&stages[j]) ||
+-                         (spec && spec->mapEntryCount && vn_int64_stage_spec_map(&stages[j]));
++         const bool can_inline = options.int64 ||
++            (options.tess_isoline && stages[j].stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT);
++         needs_rewrite = (can_inline && vn_int64_inline_module(&stages[j])) ||
++                         (options.int64 && spec && spec->mapEntryCount && vn_int64_stage_spec_map(&stages[j]));
+       }
+    }
+@@ -2316,10 +2326,9 @@ vn_int64_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+    memcpy(fix->infos, infos, count * info_size);
+
+-   const bool scalar_layout = dev->base.vk.enabled_features.scalarBlockLayout;
+    VkPipelineShaderStageCreateInfo *next = fix->stages;
+    for (uint32_t i = 0; i < count; i++) {
+       uint32_t stages_count;
+       const VkPipelineShaderStageCreateInfo *stages =
+-         vn_int64_pipeline_stages(type, infos, i, &stages_count);
++         vn_shader_pipeline_stages(type, infos, i, &stages_count);
+       if (!stages_count)
+          continue;
+@@ -2328,9 +2337,9 @@ vn_int64_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+       for (uint32_t j = 0; j < stages_count; j++) {
+          const struct vn_int64_spec_map *spec_map = vn_int64_stage_spec_map(&next[j]);
+-         VkResult result = vn_int64_rewrite_stage(&next[j], scalar_layout, spec_map, &fix->shaders);
++         VkResult result = vn_shader_rewrite_stage(&next[j], options, spec_map, &fix->shaders);
+          if (result != VK_SUCCESS && result != VK_NOT_READY)
+             return result;
+       }
+-      vn_int64_set_pipeline_stages(type, fix->infos, i, next);
++      vn_shader_set_pipeline_stages(type, fix->infos, i, next);
+       next += stages_count;
+    }
+@@ -2339,5 +2348,5 @@ vn_int64_fix_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
+
+ static void
+-vn_int64_pipeline_fix_finish(struct vn_int64_pipeline_fix *fix)
++vn_shader_pipeline_fix_finish(struct vn_shader_pipeline_fix *fix)
+ {
+    if (!fix->alloc)
+@@ -2542,6 +2551,6 @@ vn_CreateGraphicsPipelines(VkDevice device,
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+-   struct vn_int64_pipeline_fix fix = { 0 };
+-   VkResult result = vn_int64_fix_pipelines(dev, VN_PIPELINE_TYPE_GRAPHICS,
++   struct vn_shader_pipeline_fix fix = { 0 };
++   VkResult result = vn_shader_fix_pipelines(dev, VN_PIPELINE_TYPE_GRAPHICS,
+                                                   createInfoCount, pCreateInfos, pAllocator, &fix);
+    if (result == VK_SUCCESS) {
+@@ -2553,5 +2562,5 @@ vn_CreateGraphicsPipelines(VkDevice device,
+       result = vn_error(dev->instance, result);
+    }
+-   vn_int64_pipeline_fix_finish(&fix);
++   vn_shader_pipeline_fix_finish(&fix);
+    return result;
+ }
+@@ -2566,6 +2575,6 @@ vn_CreateComputePipelines(VkDevice device,
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+-   struct vn_int64_pipeline_fix fix = { 0 };
+-   VkResult result = vn_int64_fix_pipelines(dev, VN_PIPELINE_TYPE_COMPUTE,
++   struct vn_shader_pipeline_fix fix = { 0 };
++   VkResult result = vn_shader_fix_pipelines(dev, VN_PIPELINE_TYPE_COMPUTE,
+                                                   createInfoCount, pCreateInfos, pAllocator, &fix);
+    if (result == VK_SUCCESS) {
+@@ -2577,5 +2586,5 @@ vn_CreateComputePipelines(VkDevice device,
+       result = vn_error(dev->instance, result);
+    }
+-   vn_int64_pipeline_fix_finish(&fix);
++   vn_shader_pipeline_fix_finish(&fix);
+    return result;
+ }
+@@ -2592,6 +2601,6 @@ vn_CreateRayTracingPipelinesKHR(
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+-   struct vn_int64_pipeline_fix fix = { 0 };
+-   VkResult result = vn_int64_fix_pipelines(dev, VN_PIPELINE_TYPE_RAY_TRACING,
++   struct vn_shader_pipeline_fix fix = { 0 };
++   VkResult result = vn_shader_fix_pipelines(dev, VN_PIPELINE_TYPE_RAY_TRACING,
+                                                   createInfoCount, pCreateInfos, pAllocator, &fix);
+    if (result == VK_SUCCESS) {
+@@ -2603,5 +2612,5 @@ vn_CreateRayTracingPipelinesKHR(
+       result = vn_error(dev->instance, result);
+    }
+-   vn_int64_pipeline_fix_finish(&fix);
++   vn_shader_pipeline_fix_finish(&fix);
+    return result;
+ }

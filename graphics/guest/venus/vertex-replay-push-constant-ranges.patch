@@ -1,0 +1,15 @@
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -554,11 +554,8 @@
+       vn_pipeline_layout_from_handle(layout->viewport_layout)->viewport_set = pCreateInfo->setLayoutCount;
+    }
+
+-   VkShaderStageFlags push_stages = 0;
+-   for (uint32_t i = 0; dev->vertex_replay_set_layout && i < pCreateInfo->pushConstantRangeCount; ++i)
+-      push_stages |= pCreateInfo->pPushConstantRanges[i].stageFlags;
+    if (append_graphics_sets && dev->vertex_replay_set_layout &&
+-       !layout->push_descriptor_set_layout && !(push_stages & ~VK_SHADER_STAGE_FRAGMENT_BIT) &&
++       !layout->push_descriptor_set_layout &&
+        !pCreateInfo->flags && !pCreateInfo->pNext &&
+        pCreateInfo->setLayoutCount < dev->physical_device->base.vk.properties.maxBoundDescriptorSets &&
+        pCreateInfo->setLayoutCount < MESA_VK_MAX_DESCRIPTOR_SETS) {

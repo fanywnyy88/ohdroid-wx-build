@@ -1,0 +1,249 @@
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -27,7 +27,7 @@
+ static void
+ vn_cmd_submit(struct vn_command_buffer *cmd);
+
+-#define VN_CMD_EMIT(cmd_name, commandBuffer, track_state, ...)               \
++#define VN_CMD_EMIT_RAW(cmd_name, commandBuffer, track_state, ...)               \
+    do {                                                                      \
+       struct vn_command_buffer *_cmd =                                       \
+          vn_command_buffer_from_handle(commandBuffer);                       \
+@@ -47,6 +47,33 @@
+          vn_cmd_submit(_cmd);                                                \
+    } while (0)
+
++static void
++vn_cmd_emit_deferred_xfb_query(VkCommandBuffer handle)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   struct vn_xfb_order *xfb = &cmd->builder.xfb_order;
++   const VkQueryPool pool = xfb->pending_pool;
++   xfb->pending_pool = VK_NULL_HANDLE;
++   if (xfb->indexed)
++      VN_CMD_EMIT_RAW(vkCmdEndQueryIndexedEXT, handle, false, pool, xfb->query, 0);
++   else
++      VN_CMD_EMIT_RAW(vkCmdEndQuery, handle, false, pool, xfb->query);
++}
++
++static inline void
++vn_cmd_flush_xfb_order(VkCommandBuffer handle)
++{
++   const struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   if (unlikely(cmd->builder.xfb_order.pending_pool))
++      vn_cmd_emit_deferred_xfb_query(handle);
++}
++
++#define VN_CMD_EMIT(cmd_name, commandBuffer, track_state, ...)               \
++   do {                                                                      \
++      vn_cmd_flush_xfb_order(commandBuffer);                                  \
++      VN_CMD_EMIT_RAW(cmd_name, commandBuffer, track_state, ##__VA_ARGS__);    \
++   } while (0)
++
+ #define VN_CMD_ENQUEUE(cmd_name, commandBuffer, ...)                          \
+    VN_CMD_EMIT(cmd_name, commandBuffer, false, ##__VA_ARGS__)
+
+@@ -1153,6 +1180,10 @@
+       return vn_error(instance, record_result);
+    }
+
++   vn_cmd_flush_xfb_order(commandBuffer);
++   if (cmd->base.vk.state != MESA_VK_COMMAND_BUFFER_STATE_RECORDING)
++      return vn_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++
+    cmd_size = vn_sizeof_vkEndCommandBuffer(commandBuffer);
+    if (!vn_cs_encoder_reserve(&cmd->cs, cmd_size)) {
+       cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INVALID;
+@@ -1904,17 +1935,39 @@
+    list_addtail(&record->head, &cmd->builder.query_records);
+ }
+
++static void
++vn_cmd_end_query(VkCommandBuffer handle, VkQueryPool pool, uint32_t query,
++                 bool indexed, uint32_t stream)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   struct vn_xfb_order *xfb = &cmd->builder.xfb_order;
++   if (VN_DEBUG(BLEND_PIPELINE))
++      cmd->blend.active_queries--;
++
++   vn_cmd_flush_xfb_order(handle);
++   if (xfb->active && !stream &&
++       vn_query_pool_from_handle(pool)->type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
++      /* EndTransformFeedback can finish an adjacent query after flushing the
++       * capture. Any intervening command must see the original query end.
++       */
++      xfb->pending_pool = pool;
++      xfb->query = query;
++      xfb->indexed = indexed;
++   } else if (indexed) {
++      VN_CMD_EMIT_RAW(vkCmdEndQueryIndexedEXT, handle, false, pool, query, stream);
++   } else {
++      VN_CMD_EMIT_RAW(vkCmdEndQuery, handle, false, pool, query);
++   }
++
++   vn_cmd_record_query(handle, pool, query, vn_cmd_get_query_count(handle), true);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdEndQuery(VkCommandBuffer commandBuffer,
+                VkQueryPool queryPool,
+                uint32_t query)
+ {
+-   if (VN_DEBUG(BLEND_PIPELINE))
+-      vn_command_buffer_from_handle(commandBuffer)->blend.active_queries--;
+-   VN_CMD_ENQUEUE(vkCmdEndQuery, commandBuffer, queryPool, query);
+-
+-   const uint32_t query_count = vn_cmd_get_query_count(commandBuffer);
+-   vn_cmd_record_query(commandBuffer, queryPool, query, query_count, true);
++   vn_cmd_end_query(commandBuffer, queryPool, query, false, 0);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2128,13 +2181,7 @@
+                          uint32_t query,
+                          uint32_t index)
+ {
+-   if (VN_DEBUG(BLEND_PIPELINE))
+-      vn_command_buffer_from_handle(commandBuffer)->blend.active_queries--;
+-   VN_CMD_ENQUEUE(vkCmdEndQueryIndexedEXT, commandBuffer, queryPool, query,
+-                  index);
+-
+-   const uint32_t query_count = vn_cmd_get_query_count(commandBuffer);
+-   vn_cmd_record_query(commandBuffer, queryPool, query, query_count, true);
++   vn_cmd_end_query(commandBuffer, queryPool, query, true, index);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2156,8 +2203,13 @@
+                                 const VkBuffer *pCounterBuffers,
+                                 const VkDeviceSize *pCounterBufferOffsets)
+ {
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    if (VN_DEBUG(BLEND_PIPELINE))
+-      vn_command_buffer_from_handle(commandBuffer)->blend.transform_feedback = true;
++      cmd->blend.transform_feedback = true;
++
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   cmd->builder.xfb_order.active = VN_DEBUG(XFB_ORDER) &&
++      vn_physical_device_is_maleoon_920(dev->physical_device);
+    VN_CMD_ENQUEUE(vkCmdBeginTransformFeedbackEXT, commandBuffer,
+                   firstCounterBuffer, counterBufferCount, pCounterBuffers,
+                   pCounterBufferOffsets);
+@@ -2170,11 +2222,15 @@
+                               const VkBuffer *pCounterBuffers,
+                               const VkDeviceSize *pCounterBufferOffsets)
+ {
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    if (VN_DEBUG(BLEND_PIPELINE))
+-      vn_command_buffer_from_handle(commandBuffer)->blend.transform_feedback = false;
+-   VN_CMD_ENQUEUE(vkCmdEndTransformFeedbackEXT, commandBuffer,
+-                  firstCounterBuffer, counterBufferCount, pCounterBuffers,
+-                  pCounterBufferOffsets);
++      cmd->blend.transform_feedback = false;
++   cmd->builder.xfb_order.active = false;
++
++   VN_CMD_EMIT_RAW(vkCmdEndTransformFeedbackEXT, commandBuffer, false,
++                   firstCounterBuffer, counterBufferCount, pCounterBuffers,
++                   pCounterBufferOffsets);
++   vn_cmd_flush_xfb_order(commandBuffer);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/virtio/vulkan/vn_command_buffer.h b/src/virtio/vulkan/vn_command_buffer.h
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -47,6 +47,13 @@
+                                VkCommandPool,
+                                VK_OBJECT_TYPE_COMMAND_POOL)
+
++struct vn_xfb_order {
++   VkQueryPool pending_pool;
++   uint32_t query;
++   bool indexed;
++   bool active;
++};
++
+ /* command buffer builder to:
+  * - fix wsi image ownership and layout transitions
+  * - scrub ignored bits in VkCommandBufferBeginInfo
+@@ -67,6 +74,7 @@
+    bool is_simultaneous;
+    /* track the recorded queries and resets */
+    struct list_head query_records;
++   struct vn_xfb_order xfb_order;
+ };
+
+ struct vn_query_feedback_cmd;
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -40,6 +40,7 @@
+    { "d3d9_trial", VN_DEBUG_D3D9_TRIAL },
+    { "blend_pipeline", VN_DEBUG_BLEND_PIPELINE },
+    { "xfb_position", VN_DEBUG_XFB_POSITION },
++   { "xfb_order", VN_DEBUG_XFB_ORDER },
+    { NULL, 0 },
+    /* clang-format on */
+ };
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -132,6 +132,7 @@
+    VN_DEBUG_D3D9_TRIAL = 1ull << 14,
+    VN_DEBUG_BLEND_PIPELINE = 1ull << 15,
+    VN_DEBUG_XFB_POSITION = 1ull << 16,
++   VN_DEBUG_XFB_ORDER = 1ull << 17,
+ };
+
+ enum vn_perf {
+diff --git a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/vn_physical_device.h
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -161,4 +161,10 @@
+    return props->queueFamilyProperties.queueFlags & transfer_flags;
+ }
+
++static inline bool
++vn_physical_device_is_maleoon_920(const struct vn_physical_device *dev)
++{
++   return !strcmp(dev->base.vk.properties.deviceName, "Virtio-GPU Venus (Maleoon 920)");
++}
++
+ #endif /* VN_PHYSICAL_DEVICE_H */
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -249,8 +249,7 @@
+ static bool
+ vn_xfb_position_enabled(const struct vn_device *dev)
+ {
+-   return VN_DEBUG(XFB_POSITION) &&
+-      !strcmp(dev->physical_device->base.vk.properties.deviceName, "Virtio-GPU Venus (Maleoon 920)");
++   return VN_DEBUG(XFB_POSITION) && vn_physical_device_is_maleoon_920(dev->physical_device);
+ }
+
+ /* shader module commands */
+diff --git a/src/virtio/vulkan/vn_query_pool.c b/src/virtio/vulkan/vn_query_pool.c
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -38,6 +38,7 @@
+
+    pool->allocator = *alloc;
+    pool->query_count = pCreateInfo->queryCount;
++   pool->type = pCreateInfo->queryType;
+
+    simple_mtx_init(&pool->mutex, mtx_plain);
+
+diff --git a/src/virtio/vulkan/vn_query_pool.h b/src/virtio/vulkan/vn_query_pool.h
+--- a/src/virtio/vulkan/vn_query_pool.h
++++ b/src/virtio/vulkan/vn_query_pool.h
+@@ -21,6 +21,7 @@
+    VkAllocationCallbacks allocator;
+
+    uint32_t query_count;
++   VkQueryType type;
+    /* synchronize lazy init of qfb buffer */
+    simple_mtx_t mutex;
+    /* non-NULL if VN_PERF_NO_QUERY_FEEDBACK is disabled */

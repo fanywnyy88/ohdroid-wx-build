@@ -1,0 +1,237 @@
+diff --git a/src/virtio/vulkan/vn_query_pool.h b/src/virtio/vulkan/vn_query_pool.h
+index 3c9002b..9dd5d85 100644
+--- a/src/virtio/vulkan/vn_query_pool.h
++++ b/src/virtio/vulkan/vn_query_pool.h
+@@ -32,6 +32,29 @@
+                                               VN_QUERY_STATISTICS_CLIPPING_OUTPUT)
+ #define VN_QUERY_STATISTICS_DRAWS (VN_QUERY_STATISTICS_IA | VN_QUERY_STATISTICS_TCS | VN_QUERY_STATISTICS_GS)
+
++enum {
++   VN_STATISTICS_TRACE_SLOTS = 4,
++   VN_STATISTICS_TRACE_BATCHES = 8,
++   VN_STATISTICS_TRACE_VERTEX_WORDS = 4,
++};
++
++struct vn_statistics_trace_batch {
++   uint32_t type;
++   uint32_t count;
++   uint32_t capacity;
++   uint32_t primitive_bytes;
++   uint64_t written;
++   uint64_t needed;
++   uint32_t cursor;
++   uint32_t vertex_overflow[VN_STATISTICS_TRACE_VERTEX_WORDS];
++};
++
++struct vn_statistics_trace_slot {
++   struct vn_statistics_trace_batch batches[VN_STATISTICS_TRACE_BATCHES];
++   uint64_t command_id;
++   uint32_t ready_count;
++};
++
+ struct vn_query_pool {
+    struct vn_object_base base;
+
+@@ -51,7 +74,9 @@
+    VkQueryPipelineStatisticFlags emulated_statistics;
+    VkDeviceSize statistics_stride;
+    VkDeviceSize statistics_prefix;
+-   uint32_t statistics_trace_state[4];
++   uint32_t statistics_trace_state[VN_STATISTICS_TRACE_SLOTS];
++   uint32_t statistics_trace_reported[VN_STATISTICS_TRACE_SLOTS];
++   struct vn_feedback_buffer *statistics_trace;
+    VkDescriptorPool fragment_pool;
+    VkDescriptorSet *fragment_sets;
+ };
+diff --git a/src/virtio/vulkan/vn_query_pool.c b/src/virtio/vulkan/vn_query_pool.c
+index 66abb9f..abbc150 100644
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -198,6 +198,16 @@
+          return vn_error(dev->instance, result);
+       }
+    }
++   if (statistics == VN_QUERY_STATISTICS_ALL &&
++       VN_DEBUG(MSAA_SECONDARY_REPLAY) && VN_DEBUG(RESULT)) {
++      const uint32_t size = sizeof(struct vn_statistics_trace_slot) * MIN2(pool->query_count, VN_STATISTICS_TRACE_SLOTS);
++      const VkResult trace_result = vn_feedback_buffer_create(dev, size, 0, alloc, &pool->statistics_trace);
++      if (trace_result == VK_SUCCESS)
++         memset(pool->statistics_trace->data, 0, size);
++      else
++         vn_log(dev->instance, "WINETONG_VENUS_MSAA_STATS phase=query-batch pool=%" PRIu64
++                " allocation_result=%d", pool->base.id, trace_result);
++   }
+    VkQueryPool pool_handle = vn_query_pool_to_handle(pool);
+    if (!pool->emulated_statistics)
+       vn_async_vkCreateQueryPool(dev->primary_ring, device, pCreateInfo, NULL,
+@@ -223,6 +233,8 @@
+    alloc = pAllocator ? pAllocator : &pool->allocator;
+
+    vn_fragment_statistics_pool_fini(dev, pool);
++   if (pool->statistics_trace)
++      vn_feedback_buffer_destroy(dev, pool->statistics_trace, alloc);
+    if (pool->fb_buf)
+       vn_feedback_buffer_destroy(dev, pool->fb_buf, alloc);
+
+@@ -240,6 +252,42 @@
+ {
+    return (const uint64_t *)(pool->fb_buf->data +
+       slot * vn_query_feedback_stride(pool) + vn_query_feedback_prefix(pool));
++}
++
++static void
++vn_statistics_trace_batches(struct vn_device *dev, struct vn_query_pool *pool, uint32_t slot)
++{
++   if (!pool->statistics_trace || slot >= VN_STATISTICS_TRACE_SLOTS)
++      return;
++
++   const struct vn_statistics_trace_slot *trace =
++      (const struct vn_statistics_trace_slot *)pool->statistics_trace->data + slot;
++   const uint32_t count = p_atomic_read(&trace->ready_count);
++   if (!count) {
++      if (p_atomic_read(&pool->statistics_trace_reported[slot]))
++         p_atomic_set(&pool->statistics_trace_reported[slot], 0);
++      return;
++   }
++   if (count > VN_STATISTICS_TRACE_BATCHES || p_atomic_read(&pool->statistics_trace_reported[slot]) ||
++       p_atomic_xchg(&pool->statistics_trace_reported[slot], 1))
++      return;
++
++   for (uint32_t index = 0; index < count; ++index) {
++      const struct vn_statistics_trace_batch *batch = &trace->batches[index];
++      if (batch->type == VN_STATISTICS_CLIPPING_OUTPUT) {
++         vn_log(dev->instance, "WINETONG_VENUS_MSAA_STATS phase=query-batch pool=%" PRIu64
++                " slot=%u cmd=%" PRIu64 " batch=%u kind=clip capacity=%u stride=%u"
++                " cursor=%u written=%" PRIu64 " needed=%" PRIu64,
++                pool->base.id, slot, trace->command_id, index, batch->capacity, batch->primitive_bytes,
++                batch->cursor, batch->written, batch->needed);
++      } else if (batch->type == VN_STATISTICS_VERTEX_REPLAY) {
++         vn_log(dev->instance, "WINETONG_VENUS_MSAA_STATS phase=query-batch pool=%" PRIu64
++                " slot=%u cmd=%" PRIu64 " batch=%u kind=vertex entries=%u overflow=%u,%u,%u,%u",
++                pool->base.id, slot, trace->command_id, index, batch->count,
++                batch->vertex_overflow[0], batch->vertex_overflow[1],
++                batch->vertex_overflow[2], batch->vertex_overflow[3]);
++      }
++   }
+ }
+
+ static void
+@@ -249,6 +297,7 @@
+    if (slot >= ARRAY_SIZE(pool->statistics_trace_state))
+       return;
+
++   vn_statistics_trace_batches(dev, pool, slot);
+    const uint64_t *payload = vn_statistics_trace_payload(pool, slot);
+    const uint64_t published = p_atomic_read(&payload[pool->result_array_size]);
+    const uint64_t provisional = p_atomic_read(&payload[-1]);
+@@ -294,6 +343,13 @@
+                    " slot=%u previous=%" PRIu64 "/%" PRIu64 " previous_ia=%" PRIu64,
+                    pool->base.id, slot, p_atomic_read(&payload[-1]),
+                    p_atomic_read(&payload[pool->result_array_size]), p_atomic_read(&payload[0]));
++            vn_statistics_trace_batches(dev, pool, slot);
++            if (pool->statistics_trace) {
++               struct vn_statistics_trace_slot *trace =
++                  (struct vn_statistics_trace_slot *)pool->statistics_trace->data + slot;
++               memset(trace, 0, sizeof(*trace));
++               p_atomic_set(&pool->statistics_trace_reported[slot], 0);
++            }
+             p_atomic_set(&pool->statistics_trace_state[slot], 0);
+          }
+       }
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index 13e1477..5d460e4 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -4585,6 +4585,70 @@
+ }
+
+ static void
++vn_cmd_trace_statistics_batches(VkCommandBuffer handle, const struct vn_command_buffer *cmd,
++                                 const struct vn_statistics_result *result)
++{
++   const struct vn_query_pool *pool = result->pool;
++   if (!pool->statistics_trace || result->query >= VN_STATISTICS_TRACE_SLOTS || !result->batch)
++      return;
++
++   const VkBuffer dst = pool->statistics_trace->buf_handle;
++   const VkDeviceSize slot = result->query * sizeof(struct vn_statistics_trace_slot);
++   uint32_t count = 0;
++   vn_cmd_xfb_before_transfer(handle);
++   for (const struct vn_compute_statistics_batch *batch = result->batch;
++        batch && count < VN_STATISTICS_TRACE_BATCHES; batch = batch->previous_batch) {
++      const bool clipping = batch->type == VN_STATISTICS_CLIPPING_OUTPUT &&
++                            (batch->clipping.flags & VN_CLIPPING_CAPTURE_CURSOR);
++      if (!clipping && batch->type != VN_STATISTICS_VERTEX_REPLAY)
++         continue;
++
++      const VkDeviceSize offset = slot + count++ * sizeof(struct vn_statistics_trace_batch);
++      const struct vn_statistics_trace_batch metadata = {
++         .type = batch->type, .count = batch->count,
++         .capacity = clipping ? batch->clipping.primitive_capacity : 0,
++         .primitive_bytes = clipping ? vn_clipping_capture_bytes(&batch->clipping) / batch->clipping.primitive_capacity : 0,
++      };
++      VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, dst, offset,
++                     offsetof(struct vn_statistics_trace_batch, written), &metadata);
++      if (clipping) {
++         const VkBufferCopy copies[] = {
++            { .srcOffset = 0, .dstOffset = offset + offsetof(struct vn_statistics_trace_batch, cursor),
++              .size = sizeof(metadata.cursor) },
++            { .srcOffset = vn_clipping_query_offset(&batch->clipping),
++              .dstOffset = offset + offsetof(struct vn_statistics_trace_batch, written),
++              .size = sizeof(metadata.written) + sizeof(metadata.needed) },
++         };
++         VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, batch->buffer, dst, ARRAY_SIZE(copies), copies);
++      } else {
++         VkBufferCopy copies[VN_STATISTICS_TRACE_VERTEX_WORDS];
++         const uint32_t entries = MIN2(batch->count, ARRAY_SIZE(copies));
++         for (uint32_t i = 0; i < entries; ++i) {
++            copies[i] = (VkBufferCopy) {
++               .srcOffset = i * sizeof(struct vn_compute_statistics_dispatch) +
++                            offsetof(struct vn_compute_statistics_dispatch, args.y),
++               .dstOffset = offset + offsetof(struct vn_statistics_trace_batch, vertex_overflow) +
++                            i * sizeof(uint32_t),
++               .size = sizeof(uint32_t),
++            };
++         }
++         if (entries)
++            VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, batch->buffer, dst, entries, copies);
++      }
++   }
++   if (!count)
++      return;
++
++   VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, dst,
++                  slot + offsetof(struct vn_statistics_trace_slot, command_id),
++                  sizeof(cmd->base.id), &cmd->base.id);
++   vn_cmd_xfb_publish_transfer(handle);
++   VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, dst,
++                  slot + offsetof(struct vn_statistics_trace_slot, ready_count), sizeof(count), &count);
++   vn_cmd_xfb_publish_transfer(handle);
++}
++
++static void
+ vn_cmd_publish_statistics(VkCommandBuffer handle, struct vn_command_buffer *cmd,
+                           const struct vn_statistics_result *result)
+ {
+@@ -4622,6 +4686,8 @@
+    };
+    VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, buffer, buffer, 1, &publication);
+    vn_cmd_xfb_publish_transfer(handle);
++   if (unlikely(pool->statistics_trace))
++      vn_cmd_trace_statistics_batches(handle, cmd, result);
+ }
+
+ static void
+@@ -4762,6 +4828,12 @@
+       vn_cmd_xfb_before_transfer(commandBuffer);
+       VN_CMD_ENQUEUE(vkCmdFillBuffer, commandBuffer, state->fb_buf->buf_handle,
+                      firstQuery * stride, queryCount * stride, 0);
++      if (state->statistics_trace && firstQuery < VN_STATISTICS_TRACE_SLOTS && queryCount) {
++         const VkDeviceSize trace_stride = sizeof(struct vn_statistics_trace_slot);
++         const uint32_t count = MIN2(queryCount, VN_STATISTICS_TRACE_SLOTS - firstQuery);
++         VN_CMD_ENQUEUE(vkCmdFillBuffer, commandBuffer, state->statistics_trace->buf_handle,
++                        firstQuery * trace_stride, count * trace_stride, 0);
++      }
+       vn_cmd_xfb_publish_transfer(commandBuffer);
+    } else {
+       vn_cmd_record_query(commandBuffer, queryPool, firstQuery, queryCount, false);

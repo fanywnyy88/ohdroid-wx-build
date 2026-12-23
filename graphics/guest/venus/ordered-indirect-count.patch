@@ -1,0 +1,46 @@
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -154,6 +154,7 @@
+    VN_DEBUG_ORDERED_BATCH = 1ull << 34,
+    VN_DEBUG_TESS_EXECUTION = 1ull << 35,
+    VN_DEBUG_MSAA_SECONDARY_REPLAY = 1ull << 36,
++   VN_DEBUG_ORDERED_COUNT = 1ull << 37,
+ };
+
+ enum vn_perf {
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -48,6 +48,7 @@
+    { "ordered_batch", VN_DEBUG_ORDERED_BATCH },
+    { "tess_execution", VN_DEBUG_TESS_EXECUTION },
+    { "msaa_secondary_replay", VN_DEBUG_MSAA_SECONDARY_REPLAY },
++   { "ordered_count", VN_DEBUG_ORDERED_COUNT },
+    { "null_index", VN_DEBUG_NULL_INDEX },
+    { "load_none", VN_DEBUG_LOAD_NONE },
+    { "compute_statistics", VN_DEBUG_COMPUTE_STATISTICS },
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -158,6 +158,9 @@
+    VkDescriptorPool instance_pool;
+ #ifdef VN_TESS_EXECUTION_BUILD
+    struct vn_tess_batch tess;
++   VkCommandBuffer counted_snapshot;
++   VkBuffer counted_source;
++   struct vn_indirect_draw_layout counted_layout;
+    VkQueryPipelineStatisticFlags statistics;
+    bool tessellation;
+ #endif
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -3665,6 +3665,11 @@
+ static bool
+ vn_cmd_replay_counted_draw(VkCommandBuffer handle, const struct vn_xfb_indirect_draw *draw)
+ {
++   if (VN_DEBUG(ORDERED_COUNT) && VN_DEBUG(TESS_EXECUTION) && draw->count > VN_INDIRECT_DRAW_LIMIT &&
++       vn_ordered_record_draw_impl(handle, draw->buffer, draw->offset, draw->count, draw->stride,
++                                   draw->indexed, NULL, draw->count_buffer, draw->count_offset))
++      return true;
++
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
+    const struct vn_command_buffer_builder *builder = &cmd->builder;
+    const struct vn_pipeline *pipeline = builder->assembly_pipeline;

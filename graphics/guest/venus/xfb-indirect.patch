@@ -1,0 +1,338 @@
+diff --git a/src/virtio/vulkan/vn_pipeline.h b/src/virtio/vulkan/vn_pipeline.h
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -69,6 +69,7 @@
+    struct vn_viewport_pipeline *viewport;
+    struct vn_xfb_stream_layout *xfb;
+    struct vn_xfb_vertex_pipeline *xfb_vertex;
++   struct vn_xfb_indirect_pipeline *xfb_indirect;
+    struct vn_vertex_replay_pipeline vertex_replay;
+
+    /**
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -752,6 +752,7 @@
+          vn_pipeline_from_handle(pipeline_handles[i]);
+
+       if (!failed_only || pipeline->base.id == 0) {
++         vn_xfb_indirect_pipeline_destroy(dev, pipeline->xfb_indirect);
+          vn_xfb_vertex_pipeline_destroy(dev, pipeline->xfb_vertex);
+          if (pipeline->layout) {
+             vn_pipeline_layout_unref(dev, pipeline->layout);
+@@ -2153,6 +2154,7 @@
+    VkShaderModuleCreateInfo code;
+    struct vn_xfb_stream_layout *xfb;
+    struct vn_xfb_vertex_pipeline *vertex;
++   struct vn_xfb_indirect_pipeline *indirect;
+    uint32_t index;
+    VkPipelineShaderStageCreateInfo stages[];
+ };
+@@ -2192,6 +2194,7 @@
+    VkShaderModuleCreateInfo linked = { 0 };
+    VkShaderModuleCreateInfo lowered = { 0 };
+    struct vn_xfb_stream_layout layout;
++   struct vn_xfb_indirect_pipeline *indirect = NULL;
+    uint32_t location;
+    bool dynamic_stride = false;
+    VkResult result = VK_NOT_READY;
+@@ -2247,12 +2250,27 @@
+                                    limits->maxTransformFeedbackStreamDataSize,
+                                    limits->maxTransformFeedbackBufferDataSize);
+       if (supported) {
+-         result = vn_xfb_lower_point_streams(linked.pCode ? &linked : &geometry_code,
++         const VkShaderModuleCreateInfo *source_geometry = linked.pCode ? &linked : &geometry_code;
++         result = vn_xfb_lower_point_streams(source_geometry,
+                                              geometry->pName, props->maxGeometryOutputComponents / 4,
+                                              stride, rasterizes ? &raster_limits : NULL,
+                                              &lowered, &layout);
+-         if (result == VK_SUCCESS)
++         if (result == VK_SUCCESS) {
+             layout.input_topology = assembly->topology;
++            VkShaderModuleCreateInfo sources[3];
++            if (VN_DEBUG(XFB_INDIRECT) && info->stageCount <= ARRAY_SIZE(sources)) {
++               const uint32_t geometry_index = geometry - info->pStages;
++               for (uint32_t i = 0; i < info->stageCount; ++i)
++                  sources[i] = vn_pipeline_stage_code(&info->pStages[i]);
++               sources[geometry_index] = *source_geometry;
++               const VkResult replay = vn_xfb_indirect_pipeline_create(dev, info, sources,
++                                                        geometry_index, layout.stream_mask, &indirect);
++               if (replay < VK_SUCCESS && replay != VK_ERROR_FEATURE_NOT_PRESENT) {
++                  free((void *)lowered.pCode);
++                  result = replay;
++               }
++            }
++         }
+       } else {
+          result = VK_NOT_READY;
+       }
+@@ -2270,13 +2288,16 @@
+    struct vn_xfb_pipeline_link *link = vk_zalloc(alloc, sizeof(*link) + stages_size,
+                                                   VN_DEFAULT_ALIGN, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+    if (!link) {
++      vn_xfb_indirect_pipeline_destroy(dev, indirect);
+       free((void *)linked.pCode);
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    link->code = linked;
++   link->indirect = indirect;
+    if (multistream) {
+       link->xfb = vk_alloc(alloc, sizeof(layout), VN_DEFAULT_ALIGN, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+       if (!link->xfb) {
++         vn_xfb_indirect_pipeline_destroy(dev, link->indirect);
+          free((void *)linked.pCode);
+          vk_free(alloc, link);
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -2290,6 +2311,7 @@
+    } else {
+       result = vn_CreateShaderModule(vn_device_to_handle(dev), &link->code, alloc, &link->module);
+       if (result != VK_SUCCESS) {
++         vn_xfb_indirect_pipeline_destroy(dev, link->indirect);
+          free((void *)link->code.pCode);
+          vk_free(alloc, link->xfb);
+          vk_free(alloc, link);
+@@ -2312,6 +2334,7 @@
+       }
+       if (result != VK_SUCCESS) {
+          vn_log(dev->instance, "xfb static vertex template result=%d", result);
++         vn_xfb_indirect_pipeline_destroy(dev, link->indirect);
+          vn_DestroyShaderModule(vn_device_to_handle(dev), link->module, alloc);
+          free((void *)link->code.pCode);
+          vk_free(alloc, link->xfb);
+@@ -2375,11 +2398,16 @@
+       if (pipeline && link->xfb) {
+          pipeline->xfb = link->xfb;
+          pipeline->xfb_vertex = link->vertex;
++         pipeline->xfb_indirect = link->indirect;
++         if (!pipeline->layout && (link->vertex || link->indirect) && infos[link->index].layout)
++            pipeline->layout = vn_pipeline_layout_ref(dev, vn_pipeline_layout_from_handle(infos[link->index].layout));
+          link->vertex = NULL;
++         link->indirect = NULL;
+          vn_log(dev->instance, "xfb multistream pipeline fields=%u record_words=%u max_vertices=%u",
+                 link->xfb->field_count, link->xfb->record_words, link->xfb->max_vertices);
+          link->xfb = NULL;
+       }
++      vn_xfb_indirect_pipeline_destroy(dev, link->indirect);
+       vn_xfb_vertex_pipeline_destroy(dev, link->vertex);
+       vn_DestroyShaderModule(device, link->module, alloc);
+       free((void *)link->code.pCode);
+@@ -3041,6 +3069,7 @@
+    if (!pipeline)
+       return;
+
++   vn_xfb_indirect_pipeline_destroy(dev, pipeline->xfb_indirect);
+    vn_xfb_vertex_pipeline_destroy(dev, pipeline->xfb_vertex);
+    if (pipeline->vertex_replay.capture)
+       vn_DestroyPipeline(device, pipeline->vertex_replay.capture, NULL);
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1573,6 +1573,18 @@
+ vn_cmd_xfb_rebind_vertex_buffers(VkCommandBuffer handle, const struct vn_xfb_vertex_state *state,
+                                  bool dynamic);
+
++struct vn_xfb_indirect_draw {
++   VkBuffer buffer;
++   VkDeviceSize offset;
++   uint32_t count;
++   uint32_t stride;
++   VkBuffer count_buffer;
++   VkDeviceSize count_offset;
++   bool indexed;
++};
++
++static bool
++vn_cmd_xfb_draw_indirect(VkCommandBuffer handle, const struct vn_xfb_indirect_draw *draw);
+
+ static bool
+ vn_cmd_xfb_begin_draw(VkCommandBuffer handle, uint32_t count, uint32_t instances)
+@@ -2002,6 +2014,9 @@
+ {
+    if (vn_cmd_replay_vertex_indirect(commandBuffer, buffer, offset, drawCount, stride, false))
+       return;
++   const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = drawCount, .stride = stride };
++   if (vn_cmd_xfb_draw_indirect(commandBuffer, &draw))
++      return;
+    VN_CMD_DRAW(vkCmdDrawIndirect, commandBuffer, buffer, offset, drawCount,
+                   stride);
+ }
+@@ -2015,6 +2030,10 @@
+ {
+    if (vn_cmd_replay_vertex_indirect(commandBuffer, buffer, offset, drawCount, stride, true))
+       return;
++   const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = drawCount,
++      .stride = stride, .indexed = true };
++   if (vn_cmd_xfb_draw_indirect(commandBuffer, &draw))
++      return;
+    VN_CMD_DRAW(vkCmdDrawIndexedIndirect, commandBuffer, buffer, offset,
+                   drawCount, stride);
+ }
+@@ -2028,6 +2047,10 @@
+                         uint32_t maxDrawCount,
+                         uint32_t stride)
+ {
++   const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = maxDrawCount,
++      .stride = stride, .count_buffer = countBuffer, .count_offset = countBufferOffset };
++   if (vn_cmd_xfb_draw_indirect(commandBuffer, &draw))
++      return;
+    VN_CMD_DRAW(vkCmdDrawIndirectCount, commandBuffer, buffer, offset,
+                   countBuffer, countBufferOffset, maxDrawCount, stride);
+ }
+@@ -2041,6 +2064,10 @@
+                                uint32_t maxDrawCount,
+                                uint32_t stride)
+ {
++   const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = maxDrawCount,
++      .stride = stride, .count_buffer = countBuffer, .count_offset = countBufferOffset, .indexed = true };
++   if (vn_cmd_xfb_draw_indirect(commandBuffer, &draw))
++      return;
+    VN_CMD_DRAW(vkCmdDrawIndexedIndirectCount, commandBuffer, buffer,
+                   offset, countBuffer, countBufferOffset, maxDrawCount,
+                   stride);
+@@ -3288,6 +3315,18 @@
+       VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, cmd->xfb.state, job->buffers[3], query_copies, queries);
+    VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, job->buffers[3], control_begin,
+                   control_end - control_begin, &job->control.record_words);
++   if (job->native_query) {
++      const VkMemoryBarrier update = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++         .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++      };
++      VN_CMD_ENQUEUE(vkCmdPipelineBarrier, handle, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                     0, 1, &update, 0, NULL, 0, NULL);
++      VN_CMD_ENQUEUE(vkCmdCopyQueryPoolResults, handle, job->native_query, 0, 1, job->buffers[3],
++                     offsetof(struct vn_xfb_scatter_control, needed), sizeof(struct vn_xfb_query_value),
++                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
++   }
+    VkMemoryBarrier barrier = {
+       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+       .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+@@ -3362,6 +3401,105 @@
+ }
+
+ static void
++vn_cmd_xfb_emit_indirect(VkCommandBuffer handle, const struct vn_xfb_indirect_draw *draw)
++{
++   if (draw->count_buffer) {
++      if (draw->indexed)
++         VN_CMD_ENQUEUE(vkCmdDrawIndexedIndirectCount, handle, draw->buffer, draw->offset,
++                        draw->count_buffer, draw->count_offset, draw->count, draw->stride);
++      else
++         VN_CMD_ENQUEUE(vkCmdDrawIndirectCount, handle, draw->buffer, draw->offset,
++                        draw->count_buffer, draw->count_offset, draw->count, draw->stride);
++   } else if (draw->indexed) {
++      VN_CMD_ENQUEUE(vkCmdDrawIndexedIndirect, handle, draw->buffer, draw->offset, draw->count, draw->stride);
++   } else {
++      VN_CMD_ENQUEUE(vkCmdDrawIndirect, handle, draw->buffer, draw->offset, draw->count, draw->stride);
++   }
++}
++
++static bool
++vn_cmd_xfb_draw_indirect(VkCommandBuffer handle, const struct vn_xfb_indirect_draw *draw)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   struct vn_xfb_capture *capture = &cmd->xfb;
++   if (likely(!capture->active))
++      return false;
++   if (!draw->count || vk_command_buffer_get_record_result(&cmd->base.vk) != VK_SUCCESS)
++      return true;
++   const struct vn_pipeline *pipeline = vn_pipeline_from_handle(capture->pipeline);
++   if (!pipeline->xfb_indirect || capture->conditional || !capture->can_restart_rendering ||
++       cmd->blend.active_queries) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return true;
++   }
++
++   struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   const uint32_t streams = capture->layout->stream_mask;
++   if (VN_DEBUG(RESULT))
++      vn_log(dev->instance, "xfb indirect draw indexed=%u offset=%llu count=%u stride=%u streams=%#x",
++             draw->indexed, (unsigned long long)draw->offset, draw->count, draw->stride, streams);
++   VkPipeline variants[VN_XFB_STREAM_BUFFER_COUNT];
++   struct vn_xfb_job *jobs[VN_XFB_STREAM_BUFFER_COUNT];
++   for (uint32_t remaining = streams; remaining;) {
++      const uint32_t stream = u_bit_scan(&remaining);
++      const struct vn_xfb_stream_layout *layout;
++      VkResult result = vn_xfb_indirect_pipeline_get(dev, pipeline->xfb_indirect, stream, &capture->vertex,
++                                                     &variants[stream], &layout);
++      if (result == VK_SUCCESS)
++         result = vn_xfb_prepare_indirect_job(cmd, layout, stream, &jobs[stream]);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd->base.vk, result);
++         return true;
++      }
++   }
++   VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
++   /* Private capture passes discard rasterization and have no attachments. */
++   const VkRenderingInfo empty = {
++      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
++      .renderArea.extent = { 1, 1 }, .layerCount = 1,
++   };
++   const VkDeviceSize zero = 0;
++   /* Capture hidden streams before the visible pass, so fragment writes
++    * cannot be observed by a replay of the pre-raster stages.
++    */
++   for (uint32_t i = 1; i <= VN_XFB_STREAM_BUFFER_COUNT; ++i) {
++      const uint32_t stream = i % VN_XFB_STREAM_BUFFER_COUNT;
++      if (!(streams & (1u << stream)))
++         continue;
++      const struct vn_xfb_job *job = jobs[stream];
++      if (job->native_query)
++         VN_CMD_ENQUEUE(vkCmdResetQueryPool, handle, job->native_query, 0, 1);
++      if (!stream && capture->layout->rasterizes)
++         vn_cmd_xfb_restart_rendering(handle, capture);
++      else
++         VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &empty);
++      VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS, variants[stream]);
++      if (pipeline->xfb_vertex)
++         vn_cmd_xfb_rebind_vertex_buffers(handle, &capture->vertex, false);
++      VN_CMD_ENQUEUE(vkCmdBindTransformFeedbackBuffersEXT, handle, 0, 1, job->buffers, &zero, &job->record_size);
++      if (job->native_query)
++         VN_CMD_ENQUEUE(vkCmdBeginQueryIndexedEXT, handle, job->native_query, 0, 0, 0);
++      VN_CMD_ENQUEUE(vkCmdBeginTransformFeedbackEXT, handle, 0, 0, NULL, NULL);
++      vn_cmd_xfb_emit_indirect(handle, draw);
++      VN_CMD_ENQUEUE(vkCmdEndTransformFeedbackEXT, handle, 0, 1, &job->buffers[1], &zero);
++      if (job->native_query)
++         VN_CMD_ENQUEUE(vkCmdEndQueryIndexedEXT, handle, job->native_query, 0, 0);
++      VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
++   }
++   for (uint32_t remaining = streams; remaining;)
++      vn_cmd_xfb_scatter(handle, cmd, jobs[u_bit_scan(&remaining)]);
++
++   const struct vn_xfb_target *original = &capture->targets[0];
++   VN_CMD_ENQUEUE(vkCmdBindTransformFeedbackBuffersEXT, handle, 0, 1, &original->buffer,
++                  &original->offset, &original->size);
++   VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS, capture->pipeline);
++   if (pipeline->xfb_vertex)
++      vn_cmd_xfb_rebind_vertex_buffers(handle, &capture->vertex, true);
++   vn_cmd_xfb_restart_rendering(handle, capture);
++   return true;
++}
++
++static void
+ vn_cmd_xfb_write_counters(VkCommandBuffer handle, const struct vn_xfb_capture *capture,
+                           uint32_t first, uint32_t count, const VkBuffer *buffers,
+                           const VkDeviceSize *offsets)
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -139,6 +139,7 @@
+    VN_DEBUG_VIEWPORT_REMAP = 1ull << 21,
+    VN_DEBUG_LOGIC_OP_TILE = 1ull << 22,
+    VN_DEBUG_VERTEX_REPLAY = 1ull << 23,
++   VN_DEBUG_XFB_INDIRECT = 1ull << 24,
+ };
+
+ enum vn_perf {
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -42,6 +42,7 @@
+    { "xfb_position", VN_DEBUG_XFB_POSITION },
+    { "xfb_order", VN_DEBUG_XFB_ORDER },
+    { "xfb_streams", VN_DEBUG_XFB_STREAMS },
++   { "xfb_indirect", VN_DEBUG_XFB_INDIRECT },
+    { "int64_lower", VN_DEBUG_INT64_LOWER },
+    { "viewport_zero", VN_DEBUG_VIEWPORT_ZERO },
+    { "viewport_remap", VN_DEBUG_VIEWPORT_REMAP },

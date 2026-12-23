@@ -1,0 +1,93 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -eu
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+
+export PATH=/bin:/usr/bin:/usr/sbin
+export LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu
+export XDG_RUNTIME_DIR=/run/wayland-probe WAYLAND_DISPLAY=wayland-probe
+export LIBSEAT_BACKEND=seatd SEATD_VTBOUND=0 SEATD_SOCK=/run/seatd.sock
+export MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu
+/bin/busybox mkdir -m 700 "$XDG_RUNTIME_DIR"
+seatd &
+seat=$!
+wait_for_path() {
+    path=$1 process=$2
+    for attempt in $(/bin/busybox seq 1 100); do
+        test ! -e "$path" || return 0
+        kill -0 "$process" || return 1
+        /bin/busybox sleep 0.1
+    done
+    return 1
+}
+
+start_mixed_gl() {
+    ready="$XDG_RUNTIME_DIR/desktop-gl-ready"
+    read -r extent </etc/weston-mixed-extent || return 1
+    /bin/desktop-gl --windowed "$ready" "$extent" &
+    client=$!
+    wait_for_path "$ready" "$client"
+}
+
+run_prime_readers() {
+    # Keep GL active through the baseline and the settled sample after each
+    # process has released its shared image, targets and two DRM contexts.
+    echo UML_PRIME_READERS_CHECK_BEGIN
+    /bin/busybox sleep 8
+    for run in 1 2 3; do
+        echo "UML_PRIME_READERS_RUN=$run"
+        /bin/busybox timeout 60 /bin/venus-prime-readers || return 1
+        echo "UML_PRIME_READERS_DRAINED=$run"
+        /bin/busybox sleep 8
+    done
+    kill -0 "$client" || return 1
+    echo UML_PRIME_READERS_CHECK_DONE
+}
+
+run_weston() {
+    wait_for_path "$SEATD_SOCK" "$seat" || return 1
+    if [ -f /etc/weston-mixed.ini ]; then
+        set -- --shell=desktop --config=/etc/weston-mixed.ini
+    else
+        set -- --shell=kiosk --no-config
+    fi
+    weston --backend=drm --renderer=gl --drm-device=card0 --continue-without-input \
+        --socket="$WAYLAND_DISPLAY" --idle-time=0 "$@" &
+    compositor=$!
+    wait_for_path "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" "$compositor" || return 1
+    echo UML_WAYLAND_WESTON_READY
+    if [ -x /bin/venus-prime-readers ] || [ -x /bin/venus-wsi-wayland ]; then
+        export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json
+        start_mixed_gl || return 1
+        if [ -x /bin/venus-wsi-wayland ]; then
+            set --
+            if [ -f /etc/weston-wsi-recovery ]; then set -- --recovery; fi
+            /bin/busybox timeout 150 /bin/venus-wsi-wayland "$@" || return 1
+        fi
+        if [ -x /bin/venus-prime-readers ]; then
+            run_prime_readers || return 1
+        fi
+        kill -0 "$client" || return 1
+    elif [ -x /bin/venus-wayland ]; then
+        export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json
+        export VN_DEBUG=init
+        if [ -f /etc/weston-mixed.ini ]; then
+            start_mixed_gl || return 1
+            /bin/venus-wayland --windowed
+        else
+            /bin/venus-wayland
+        fi
+    elif [ -x /bin/desktop-gl ]; then
+        /bin/desktop-gl
+    else
+        weston-simple-egl -f -o
+    fi
+}
+if [ -x /etc/weston-start ]; then
+    /etc/weston-start
+fi
+run_weston || echo "UML_WAYLAND_ERROR=$?"
+while :; do /bin/busybox sleep 60; done

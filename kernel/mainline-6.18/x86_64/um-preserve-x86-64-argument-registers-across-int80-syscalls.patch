@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Sat, 21 Nov 2026 08:09:16 +0800
+Subject: [PATCH] um: preserve x86-64 argument registers across int80 syscalls
+
+---
+ arch/arm64/um/shared/sysdep/ptrace.h  | 22 ++++++++++++----------
+ arch/arm64/um/x86_64_syscalls.c       |  4 ++--
+ arch/um/include/asm/syscall-generic.h | 16 ++++++++++------
+ arch/um/kernel/skas/syscall.c         | 10 ++++------
+ 4 files changed, 28 insertions(+), 24 deletions(-)
+
+diff --git a/arch/arm64/um/shared/sysdep/ptrace.h b/arch/arm64/um/shared/sysdep/ptrace.h
+index 0accca74c5d96461a73eb1f9b0bd702ba2e40e22..611a2eb434794c61c8412210b1dd8b93af3836ab 100644
+--- a/arch/arm64/um/shared/sysdep/ptrace.h
++++ b/arch/arm64/um/shared/sysdep/ptrace.h
+@@ -180,18 +180,20 @@ upt_syscall_argument(struct uml_pt_regs *regs, unsigned int argument)
+ #define UPT_SYSCALL_ARG5(regs) (*upt_syscall_argument((regs), 4))
+ #define UPT_SYSCALL_ARG6(regs) (*upt_syscall_argument((regs), 5))
+ 
++static inline unsigned long
++upt_normalize_syscall_arg(const struct uml_pt_regs *regs, unsigned long arg)
++{
++	return upt_x86_64_compat_syscall(regs) ? (unsigned int)arg : arg;
++}
++
++#define UPT_NORMALIZE_SYSCALL_ARG(regs, arg) upt_normalize_syscall_arg(regs, arg)
++
+ static inline void upt_save_original_syscall(struct uml_pt_regs *regs)
+ {
+-	unsigned int argument;
+-
+-	if (upt_x86_64_compat_syscall(regs)) {
+-		UPT_X86_64(regs, UML_X86_64_RAX) =
+-			(unsigned int)UPT_X86_64(regs, UML_X86_64_RAX);
+-		for (argument = 0; argument < 6; argument++)
+-			*upt_syscall_argument(regs, argument) =
+-				(unsigned int)*upt_syscall_argument(regs, argument);
+-	}
+-	regs->orig_x0 = UPT_X86_64(regs, UML_X86_64_RAX);
++	/* Long-mode INT 0x80 consumes 32-bit arguments, but preserves the
++	 * full argument registers on return.
++	 */
++	regs->orig_x0 = upt_syscall_arch_nr(regs);
+ }
+ 
+ #define UPT_SAVE_ORIGINAL_SYSCALL(regs) upt_save_original_syscall(regs)
+diff --git a/arch/arm64/um/x86_64_syscalls.c b/arch/arm64/um/x86_64_syscalls.c
+index 0a47c2a37da978937041f41ef2be43f0df6c4576..5aa081370420d7d19899a17b77f6acac61c68cfe 100644
+--- a/arch/arm64/um/x86_64_syscalls.c
++++ b/arch/arm64/um/x86_64_syscalls.c
+@@ -624,8 +624,8 @@ bool uml_x86_in_compat_syscall(void)
+ 
+ long uml_x86_64_arch_prctl(struct uml_pt_regs *regs)
+ {
+-	unsigned long operation = UPT_SYSCALL_ARG1(regs);
+-	unsigned long address = UPT_SYSCALL_ARG2(regs);
++	unsigned long operation = UPT_NORMALIZE_SYSCALL_ARG(regs, UPT_SYSCALL_ARG1(regs));
++	unsigned long address = UPT_NORMALIZE_SYSCALL_ARG(regs, UPT_SYSCALL_ARG2(regs));
+ 
+ 	switch (operation) {
+ 	case UML_ARCH_SET_FS:
+diff --git a/arch/um/include/asm/syscall-generic.h b/arch/um/include/asm/syscall-generic.h
+index bfbb6178818d74edd57d3a4c11349182a52fb20e..63b73eb8a5f9439e2156fdddedb62f117dd7117b 100644
+--- a/arch/um/include/asm/syscall-generic.h
++++ b/arch/um/include/asm/syscall-generic.h
+@@ -67,18 +67,22 @@ static inline void syscall_set_return_value(struct task_struct *task,
+ 	PT_REGS_SET_SYSCALL_RETURN(regs, (long) error ?: val);
+ }
+ 
++#ifndef UPT_NORMALIZE_SYSCALL_ARG
++#define UPT_NORMALIZE_SYSCALL_ARG(regs, arg) (arg)
++#endif
++
+ static inline void syscall_get_arguments(struct task_struct *task,
+ 					 struct pt_regs *regs,
+ 					 unsigned long *args)
+ {
+ 	struct uml_pt_regs *r = &regs->regs;
+ 
+-	*args++ = UPT_SYSCALL_ENTRY_ARG1(r);
+-	*args++ = UPT_SYSCALL_ARG2(r);
+-	*args++ = UPT_SYSCALL_ARG3(r);
+-	*args++ = UPT_SYSCALL_ARG4(r);
+-	*args++ = UPT_SYSCALL_ARG5(r);
+-	*args   = UPT_SYSCALL_ARG6(r);
++	*args++ = UPT_NORMALIZE_SYSCALL_ARG(r, UPT_SYSCALL_ENTRY_ARG1(r));
++	*args++ = UPT_NORMALIZE_SYSCALL_ARG(r, UPT_SYSCALL_ARG2(r));
++	*args++ = UPT_NORMALIZE_SYSCALL_ARG(r, UPT_SYSCALL_ARG3(r));
++	*args++ = UPT_NORMALIZE_SYSCALL_ARG(r, UPT_SYSCALL_ARG4(r));
++	*args++ = UPT_NORMALIZE_SYSCALL_ARG(r, UPT_SYSCALL_ARG5(r));
++	*args   = UPT_NORMALIZE_SYSCALL_ARG(r, UPT_SYSCALL_ARG6(r));
+ }
+ 
+ static inline void syscall_set_arguments(struct task_struct *task,
+diff --git a/arch/um/kernel/skas/syscall.c b/arch/um/kernel/skas/syscall.c
+index b4af4e470d1c0ba7515ac64ccd589c815f9f9b05..76242004b0b1fd5c839e229f3d58863cec6d2056 100644
+--- a/arch/um/kernel/skas/syscall.c
++++ b/arch/um/kernel/skas/syscall.c
+@@ -115,15 +115,13 @@ void handle_syscall(struct uml_pt_regs *r)
+ 		PT_REGS_SET_SYSCALL_RETURN(regs,
+ 					   UML_SYSCALL_OUT_OF_TABLE(r, syscall));
+ 	} else if (syscall >= 0) {
++		unsigned long args[6];
+ 		unsigned long ret;
+ 		const sys_call_ptr_t *table = UML_SYSCALL_TABLE(r);
+ 
+-		ret = (*table[syscall])(UPT_SYSCALL_ARG1(&regs->regs),
+-					UPT_SYSCALL_ARG2(&regs->regs),
+-					UPT_SYSCALL_ARG3(&regs->regs),
+-					UPT_SYSCALL_ARG4(&regs->regs),
+-					UPT_SYSCALL_ARG5(&regs->regs),
+-					UPT_SYSCALL_ARG6(&regs->regs));
++		syscall_get_arguments(current, regs, args);
++		ret = (*table[syscall])(args[0], args[1], args[2],
++					args[3], args[4], args[5]);
+ 		if ((!compat && UPT_SYSCALL_NR(r) == 63) ||
+ 		    (compat && UPT_SYSCALL_NR(r) == 122))
+ 			ret = uml_x86_64_fixup_uname(r, ret);

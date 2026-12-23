@@ -1,0 +1,12 @@
+/.env
+/.certs/
+/.local/
+/.hvigor/
+/build/
+/oh_modules/
+/oh-package-lock.json5
+/entry/build/
+/entry/oh_modules/
+/entry/.cxx/
+/entry/src/main/resources/rawfile/*.gz
+/entry/libs/

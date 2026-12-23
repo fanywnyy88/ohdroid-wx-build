@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Sun, 6 Dec 2026 22:48:19 +0800
+Subject: [PATCH] Deliver OpenHarmony AccessToken identity through Binder
+
+Adapt OpenHarmony kernel_linux_6.6 commit 19b978ab962254b26d9d3ab3a6d253c0da040f91, drivers/android/binder.c, binder_internal.h and include/uapi/linux/android/binder.h. Capture identity at send time and publish it only for an accepted receive. Keep the upstream Binder wire protocol and one-way sender PID behavior.
+---
+ drivers/android/binder.c            | 38 +++++++++++++++++++++++++++++
+ drivers/android/binder_internal.h   |  6 +++++
+ include/uapi/linux/android/binder.h | 20 +++++++++++++++
+ 3 files changed, 64 insertions(+)
+
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+index ca8e5ddf991b38ed35ec65a8f706fef75e862a77..d9ef041a6c0c7ebc47fc821cc8534e22a23ded88 100644
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -3135,6 +3135,10 @@ static void binder_transaction(struct binder_proc *proc,
+ 	t->from_pid = proc->pid;
+ 	t->from_tid = thread->pid;
+ 	t->sender_euid = task_euid(proc->tsk);
++#ifdef CONFIG_ACCESS_TOKENID
++	t->ohos_tokens.sender_tokenid = current->token;
++	t->ohos_tokens.first_tokenid = current->ftoken;
++#endif
+ 	t->code = tr->code;
+ 	t->flags = tr->flags;
+ 	t->priority = task_nice(current);
+@@ -5150,6 +5154,13 @@ static int binder_thread_read(struct binder_proc *proc,
+ 			     t_from ? t_from->pid : 0, cmd,
+ 			     t->buffer->data_size, t->buffer->offsets_size);
+ 
++#ifdef CONFIG_ACCESS_TOKENID
++		binder_inner_proc_lock(proc);
++		thread->ohos_sender.tokens = t->ohos_tokens;
++		thread->ohos_sender.sender_pid_nr =
++			t_from ? task_tgid_nr(t_from->proc->tsk) : 0;
++		binder_inner_proc_unlock(proc);
++#endif
+ 		if (t_from)
+ 			binder_thread_dec_tmpref(t_from);
+ 		t->buffer->allow_user_free = 1;
+@@ -5987,6 +5998,33 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 		if (ret < 0)
+ 			goto err;
+ 		break;
++#ifdef CONFIG_ACCESS_TOKENID
++	case BINDER_FEATURE_SET: {
++		const struct binder_feature_set features = {
++			.feature_set = BIT_ULL(0) | BIT_ULL(2),
++		};
++
++		if (copy_to_user(ubuf, &features, sizeof(features))) {
++			ret = -EFAULT;
++			goto err;
++		}
++		break;
++	}
++	case BINDER_GET_ACCESS_TOKEN:
++	case BINDER_GET_SENDER_INFO: {
++		struct binder_sender_info sender;
++
++		binder_inner_proc_lock(proc);
++		sender = thread->ohos_sender;
++		binder_inner_proc_unlock(proc);
++		if (copy_to_user(ubuf, &sender, cmd == BINDER_GET_ACCESS_TOKEN ?
++				 sizeof(sender.tokens) : sizeof(sender))) {
++			ret = -EFAULT;
++			goto err;
++		}
++		break;
++	}
++#endif
+ 	default:
+ 		ret = -EINVAL;
+ 		goto err;
+diff --git a/drivers/android/binder_internal.h b/drivers/android/binder_internal.h
+index 342574bfd28a889f46fc601d3e0e6e1a45a6a10c..2d66fdcf219ddeaf173d95f966d01f5df160fb29 100644
+--- a/drivers/android/binder_internal.h
++++ b/drivers/android/binder_internal.h
+@@ -502,6 +502,9 @@ struct binder_thread {
+ 	struct binder_error return_error;
+ 	struct binder_error reply_error;
+ 	struct binder_extended_error ee;
++#ifdef CONFIG_ACCESS_TOKENID
++	struct binder_sender_info ohos_sender;
++#endif
+ 	wait_queue_head_t wait;
+ 	struct binder_stats stats;
+ 	atomic_t tmp_ref;
+@@ -546,6 +549,9 @@ struct binder_transaction {
+ 	long    priority;
+ 	long    saved_priority;
+ 	kuid_t  sender_euid;
++#ifdef CONFIG_ACCESS_TOKENID
++	struct access_token ohos_tokens;
++#endif
+ 	ktime_t start_time;
+ 	struct list_head fd_fixups;
+ 	binder_uintptr_t security_ctx;
+diff --git a/include/uapi/linux/android/binder.h b/include/uapi/linux/android/binder.h
+index 03ee4c7010d70bac5ac06b569073c25b9971767e..f6d9ec5900aa80b38de4e48b300bbda5fb895433 100644
+--- a/include/uapi/linux/android/binder.h
++++ b/include/uapi/linux/android/binder.h
+@@ -257,6 +257,26 @@ struct binder_extended_error {
+ 	__s32	param;
+ };
+ 
++/* OpenHarmony Binder identity extensions. */
++struct binder_feature_set {
++	__u64 feature_set;
++};
++
++struct access_token {
++	__u64 sender_tokenid;
++	__u64 first_tokenid;
++	__u64 reserved[2];
++};
++
++struct binder_sender_info {
++	struct access_token tokens;
++	__u64 sender_pid_nr;
++};
++
++#define BINDER_FEATURE_SET	_IOWR('b', 30, struct binder_feature_set)
++#define BINDER_GET_ACCESS_TOKEN	_IOWR('b', 31, struct access_token)
++#define BINDER_GET_SENDER_INFO	_IOWR('b', 32, struct binder_sender_info)
++
+ enum {
+ 	BINDER_WRITE_READ		= _IOWR('b', 1, struct binder_write_read),
+ 	BINDER_SET_IDLE_TIMEOUT		= _IOW('b', 3, __s64),

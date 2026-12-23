@@ -1,0 +1,8 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "Ohdroid entry module",
+  "dependencies": {
+    "libohdroid_terminal.so": "file:./src/main/cpp/types/libohdroid_terminal"
+  }
+}

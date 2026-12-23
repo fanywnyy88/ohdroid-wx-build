@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Thu, 19 Nov 2026 20:43:39 +0800
+Subject: [PATCH] um: forbid text relocations in the OHOS kernel image
+
+Require LLD to reject writes to executable or read-only segments, and omit the system-linker runpath for the embedded OHOS kernel.
+---
+ arch/arm64/Makefile.um | 7 ++++++-
+ arch/um/Makefile       | 2 ++
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/Makefile.um b/arch/arm64/Makefile.um
+index f9efd693563bc9d71b6b913e921e923c83ab5aad..9f613a3a72105f834e169bf3095d4e47b5199e66 100644
+--- a/arch/arm64/Makefile.um
++++ b/arch/arm64/Makefile.um
+@@ -43,6 +43,11 @@ ELF_FORMAT := elf64-littleaarch64
+ 
+ ifneq ($(filter Darwin OHOS,$(UML_HOST_OS)),)
+ LINK-y += --target=aarch64-unknown-linux-gnu -nostdlib -shared -fuse-ld=lld \
+-	-Wl,-Bsymbolic,-z,notext -Wl,--unresolved-symbols=ignore-all \
++	-Wl,-Bsymbolic -Wl,--unresolved-symbols=ignore-all \
+ 	-Wl,-e,main
++ifeq ($(UML_HOST_OS),OHOS)
++LINK-y += -Wl,-z,text
++else
++LINK-y += -Wl,-z,notext
++endif
+ endif
+diff --git a/arch/um/Makefile b/arch/um/Makefile
+index 5da3b3571e34c2f029abee29970a7a9b5023913e..b38aca22184487b926800c3bc43546885c5f642f 100644
+--- a/arch/um/Makefile
++++ b/arch/um/Makefile
+@@ -139,8 +139,10 @@ ifeq ($(HEADER_ARCH),arm64)
+ endif
+ 
+ LINK-$(CONFIG_LD_SCRIPT_STATIC) += -static
++ifneq ($(UML_HOST_OS),OHOS)
+ LINK-$(CONFIG_LD_SCRIPT_DYN) += -no-pie
+ LINK-$(CONFIG_LD_SCRIPT_DYN_RPATH) += -Wl,-rpath,/lib
++endif
+ 
+ CFLAGS_NO_HARDENING := $(call cc-option, -fno-PIC,) $(call cc-option, -fno-pic,) \
+ 	-fno-stack-protector $(call cc-option, -fno-stack-protector-all)

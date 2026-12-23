@@ -1,0 +1,207 @@
+diff --git a/darwin/device/camera/camera_device.cpp b/darwin/device/camera/camera_device.cpp
+index cda90a53b4a5f0c29765bf1ca8b7d129f10146e8..186839ea6b0e0467fcafb023cf460f6a1ee0b989 100644
+--- a/darwin/device/camera/camera_device.cpp
++++ b/darwin/device/camera/camera_device.cpp
+@@ -8,7 +8,8 @@
+ #include "raw_pitch.hpp"
+ #include "unique_descriptor.hpp"
+ 
+-#include <sys/event.h>
++#include <poll.h>
++#include <sys/timerfd.h>
+ 
+ #include <algorithm>
+ #include <array>
+@@ -67,8 +68,6 @@ constexpr std::uint64_t lossRecordReadNanoseconds = 100'000'000;
+  * then waits for the guest to stop the streams of that video (`BackgroundVideo`). A loss older than this was not acted on,
+  * and a later departure does not wait for it. */
+ constexpr std::uint64_t lossBeingActedOnNanoseconds = 5'000'000'000;
+-constexpr std::uint32_t userIdent = 0;
+-constexpr std::uint32_t groupTimerIdent = 0xffffff00u;
+ constexpr std::uint32_t reservedStreamIds = 0xffff0000u;
+ /* The black pictures are written to a guest's buffer from a chunk of the
+  * device's own, a plane at a time, so no stream or picture size holds a
+@@ -158,6 +157,7 @@ public:
+         std::deque<MetaEntry> backlog;  // meta streams
+         bool started {};
+         bool timerArmed {};
++        uml::gpu::UniqueDescriptor timer;
+         std::uint64_t lastDelivered {};
+         bool delivered {};
+         std::uint64_t framesOut {};
+@@ -294,7 +294,8 @@ public:
+     std::deque<VhostUserQueueCompletion> completions;
+     std::vector<Group> groups;
+     std::uint64_t nextToken {1};
+-    uml::gpu::UniqueDescriptor queue;
++    uml::platform::WakeSocket wake_;
++    uml::gpu::UniqueDescriptor groupTimer_;
+     std::vector<std::uint8_t> staging;
+     /* The one row a picture turned half around is written from (`copyRowsHalfTurned`). */
+     std::vector<std::uint8_t> turnedRow;
+@@ -332,10 +333,9 @@ public:
+     std::unique_ptr<uml::platform::CameraSession> session;
+ 
+     Implementation(std::shared_ptr<uml::platform::Camera> platform, CameraDeviceOptions opts)
+-        : host(std::move(platform)), options(std::move(opts)), limits(limitsOf(options.tier)), queue(::kqueue())
++        : host(std::move(platform)), options(std::move(opts)), limits(limitsOf(options.tier)), wake_("Virtio camera wake-up")
+     {
+         if (!host) throw std::invalid_argument("a platform camera is required");
+-        if (queue.get() < 0) throw std::runtime_error("Virtio camera event queue failed");
+         calibration = options.calibration ? options.calibration : std::make_shared<CalibrationStore>();
+         options.use.streams = std::max<std::uint32_t>(options.use.streams, 1);
+         options.use.stillWorkingBytesPerPixel = host->stillWorkingBytesPerPixel();
+@@ -360,9 +360,6 @@ public:
+             const auto orientation = camera.sensorOrientation;
+             runtimes.emplace_back(std::move(camera), blocked, orientation);
+         }
+-        struct kevent change {};
+-        EV_SET(&change, userIdent, EVFILT_USER, EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, nullptr);
+-        if (::kevent(queue.get(), &change, 1, nullptr, 0, nullptr) < 0) throw std::runtime_error("Virtio camera wake-up failed");
+         if (options.background) options.background->attach([this] { wake(); });
+     }
+ 
+@@ -817,9 +814,7 @@ public:
+ 
+     void wake()
+     {
+-        struct kevent change {};
+-        EV_SET(&change, userIdent, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+-        ::kevent(queue.get(), &change, 1, nullptr, 0, nullptr);
++        (void)wake_.notify();
+     }
+ 
+     void cameraFrame(std::size_t camera, CameraFrame frame) override
+@@ -1211,17 +1206,18 @@ public:
+     void arm(Stream& stream)
+     {
+         const std::uint64_t microseconds = std::max<std::uint64_t>(1000, 1'000'000ull * stream.intervalNumerator / stream.intervalDenominator);
+-        struct kevent change {};
+-        EV_SET(&change, stream.id, EVFILT_TIMER, EV_ADD | EV_ENABLE, NOTE_USECONDS, static_cast<intptr_t>(microseconds), nullptr);
+-        if (::kevent(queue.get(), &change, 1, nullptr, 0, nullptr) == 0) stream.timerArmed = true;
++        if (stream.timer.get() < 0) stream.timer.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
++        if (stream.timer.get() < 0) return;
++        const timespec period {time_t(microseconds / 1'000'000), long((microseconds % 1'000'000) * 1000)};
++        const itimerspec spec {period, period};
++        if (::timerfd_settime(stream.timer.get(), 0, &spec, nullptr) == 0) stream.timerArmed = true;
+     }
+ 
+     void disarm(Stream& stream) noexcept
+     {
+         if (!stream.timerArmed) return;
+-        struct kevent change {};
+-        EV_SET(&change, stream.id, EVFILT_TIMER, EV_DELETE, 0, 0, nullptr);
+-        ::kevent(queue.get(), &change, 1, nullptr, 0, nullptr);
++        const itimerspec spec {};
++        if (stream.timer.get() >= 0) (void)::timerfd_settime(stream.timer.get(), 0, &spec, nullptr);
+         stream.timerArmed = false;
+     }
+ 
+@@ -1313,19 +1309,21 @@ public:
+      * own end of the capture. */
+     void armGroupTimer()
+     {
+-        struct kevent change {};
+         if (groups.empty()) {
+-            EV_SET(&change, groupTimerIdent, EVFILT_TIMER, EV_DELETE, 0, 0, nullptr);
+-            ::kevent(queue.get(), &change, 1, nullptr, 0, nullptr);
++            const itimerspec spec {};
++            if (groupTimer_.get() >= 0) (void)::timerfd_settime(groupTimer_.get(), 0, &spec, nullptr);
+             return;
+         }
+         std::uint64_t earliest = ~std::uint64_t {};
+         for (const auto& group : groups) earliest = std::min(earliest, group.deadline);
+         const auto time = now();
+         const std::uint64_t wait = earliest > time ? earliest - time : 0;
+-        EV_SET(&change, groupTimerIdent, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_USECONDS,
+-               static_cast<intptr_t>(std::max<std::uint64_t>(1000, wait / 1000)), nullptr);
+-        ::kevent(queue.get(), &change, 1, nullptr, 0, nullptr);
++        if (groupTimer_.get() < 0) groupTimer_.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
++        if (groupTimer_.get() < 0) return;
++        const std::uint64_t nanoseconds = std::max<std::uint64_t>(1000, wait / 1000) * 1000;
++        const timespec when {time_t(nanoseconds / 1'000'000'000), long(nanoseconds % 1'000'000'000)};
++        const itimerspec spec {timespec{}, when};
++        (void)::timerfd_settime(groupTimer_.get(), 0, &spec, nullptr);
+     }
+ 
+     /* A still buffer arrived. A buffer without GROUP_MORE completes a group of
+@@ -2419,25 +2417,39 @@ public:
+ 
+     void drainEvents()
+     {
+-        std::array<struct kevent, 8> ready {};
+-        const timespec none {};
+-        bool user = false, groupTimer = false;
++        std::vector<struct pollfd> ready;
++        ready.push_back({wake_.descriptor(), POLLIN, 0});
++        if (groupTimer_.get() >= 0) ready.push_back({groupTimer_.get(), POLLIN, 0});
++        std::vector<std::uint32_t> timerStreams;
++        for (const auto& [id, stream] : streams) {
++            (void)id;
++            if (!stream.timerArmed || stream.timer.get() < 0) continue;
++            ready.push_back({stream.timer.get(), POLLIN, 0});
++            timerStreams.push_back(stream.id);
++        }
++        int count;
++        do {
++            count = ::poll(ready.data(), nfds_t(ready.size()), 0);
++        } while (count < 0 && errno == EINTR);
++        if (count < 0) throw std::runtime_error("draining the camera events failed");
++        bool groupTimer = false;
+         std::vector<std::uint32_t> ticks;
+-        for (;;) {
+-            int count;
+-            do {
+-                count = ::kevent(queue.get(), nullptr, 0, ready.data(), int(ready.size()), &none);
+-            } while (count < 0 && errno == EINTR);
+-            if (count < 0) throw std::runtime_error("draining the camera events failed");
+-            for (int index = 0; index < count; ++index) {
+-                const auto& entry = ready[std::size_t(index)];
+-                if (entry.filter == EVFILT_USER) user = true;
+-                else if (entry.filter == EVFILT_TIMER && entry.ident == groupTimerIdent) groupTimer = true;
+-                else if (entry.filter == EVFILT_TIMER) ticks.push_back(std::uint32_t(entry.ident));
++        std::uint64_t counter {};
++        if (ready[0].revents & POLLIN) (void)wake_.drain();
++        std::size_t index = 1;
++        if (groupTimer_.get() >= 0) {
++            if (ready[index].revents & POLLIN) {
++                (void)::read(groupTimer_.get(), &counter, sizeof(counter));
++                groupTimer = true;
++            }
++            ++index;
++        }
++        for (std::size_t i = 0; i < timerStreams.size(); ++i, ++index) {
++            if (ready[index].revents & POLLIN) {
++                (void)::read(ready[index].fd, &counter, sizeof(counter));
++                ticks.push_back(timerStreams[i]);
+             }
+-            if (count < int(ready.size())) break;
+         }
+-        (void)user;
+         pump();
+         for (const auto id : ticks) blackTick(id);
+         if (groupTimer || !groups.empty()) expireGroups();
+@@ -2563,7 +2575,7 @@ bool VirtioCameraDevice::takeQueueCompletion(VhostUserQueueCompletion& completio
+     return true;
+ }
+ void VirtioCameraDevice::reset() noexcept { implementation_->shutdown(); }
+-int VirtioCameraDevice::eventDescriptor() const noexcept { return implementation_->queue.get(); }
++int VirtioCameraDevice::eventDescriptor() const noexcept { return implementation_->wake_.descriptor(); }
+ void VirtioCameraDevice::drainEventSource() { implementation_->drainEvents(); }
+ std::vector<CameraDescription> VirtioCameraDevice::cameras() const
+ {
+diff --git a/darwin/platform/synthetic_camera/synthetic_camera.cpp b/darwin/platform/synthetic_camera/synthetic_camera.cpp
+index df19ceca512ea6ff72ed79140d4e99b0da174020..f99003335d7c65f6d87f0a6c4fc4e50db6f2eac1 100644
+--- a/darwin/platform/synthetic_camera/synthetic_camera.cpp
++++ b/darwin/platform/synthetic_camera/synthetic_camera.cpp
+@@ -49,7 +49,9 @@ constexpr std::uint32_t blackLevel = 1024;
+ 
+ std::uint64_t realNow() noexcept
+ {
+-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    timespec now {};
++    (void)clock_gettime(CLOCK_MONOTONIC, &now);
++    return std::uint64_t(now.tv_sec) * 1'000'000'000ull + std::uint64_t(now.tv_nsec);
+ }
+ 
+ // ----------------------------------------------------------------------------

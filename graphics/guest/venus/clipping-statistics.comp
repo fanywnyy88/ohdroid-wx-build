@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MIT
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#define VN_CLIPPING_SHADER
+#include "vn_clipping_statistics.h"
+
+layout(local_size_x = VN_CLIPPING_GROUP_SIZE) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Capture {
+   uvec4 counts;
+   uint words[];
+} capture;
+
+layout(set = 0, binding = 1, std430) buffer Query {
+   uint words[];
+} query;
+
+layout(push_constant) uniform Parameters {
+   uint count_word;
+   uint availability_word;
+   uint primitive_capacity;
+   uint vertices_per_primitive;
+   uint clip_distances;
+   uint cull_distances;
+   uint flags;
+   uint geometry_count_word;
+   uint clipping_input_word;
+   uint replay_vertex_count;
+   uint replay_vertex_words;
+   uint replay_position_word;
+} params;
+
+const uint view_planes = 6;
+// Each half-space adds at most one vertex to a convex polygon.
+const uint polygon_capacity = 3 + view_planes + VN_CLIPPING_MAX_DISTANCES;
+shared uint totals[VN_CLIPPING_GROUP_SIZE];
+
+vec4 position(uint base)
+{
+   return uintBitsToFloat(uvec4(capture.words[base], capture.words[base + 1],
+                                capture.words[base + 2], capture.words[base + 3]));
+}
+
+float distance_to_plane(vec4 p, uint base, uint plane)
+{
+   switch (plane) {
+   case 0: return p.w + p.x;
+   case 1: return p.w - p.x;
+   case 2: return p.w + p.y;
+   case 3: return p.w - p.y;
+   case 4: return (params.flags & VN_CLIPPING_NEGATIVE_ONE_TO_ONE) != 0 ? p.w + p.z : p.z;
+   case 5: return p.w - p.z;
+   default: return uintBitsToFloat(capture.words[base + 4 + plane - view_planes]);
+   }
+}
+
+uint clip_primitive(uint primitive, bool replay)
+{
+   const uint vertices = params.vertices_per_primitive;
+   const uint stride = 4 + params.clip_distances + params.cull_distances;
+   uvec3 base;
+   if (replay) {
+      const uint per_instance = params.replay_vertex_count / 3;
+      const uint record = (primitive / per_instance) * params.replay_vertex_count +
+                          (primitive % per_instance) * 3;
+      base = params.replay_position_word + params.replay_vertex_words * (record + uvec3(0, 1, 2));
+   } else {
+      base = stride * (primitive * vertices + uvec3(0, 1, 2));
+   }
+   for (uint i = 0; i < params.cull_distances; ++i) {
+      const uint offset = 4 + params.clip_distances + i;
+      bool culled = true;
+      for (uint v = 0; v < vertices; ++v)
+         culled = culled && uintBitsToFloat(capture.words[base[v] + offset]) < 0.0;
+      if (culled)
+         return 0;
+   }
+
+   vec4 positions[3];
+   for (uint v = 0; v < vertices; ++v) {
+      positions[v] = position(base[v]);
+      if (any(isnan(positions[v])) || any(isinf(positions[v])))
+         return 0;
+   }
+
+   const bool user_points = vertices == 1 && (params.flags & VN_CLIPPING_POINT_USER_PLANES_ONLY) != 0;
+   const uint first_plane = user_points ? view_planes : 0;
+   float line_start = 0.0, line_end = 1.0;
+   vec3 polygon[polygon_capacity];
+   uint count = vertices;
+   polygon[0] = vec3(1, 0, 0);
+   polygon[1] = vec3(0, 1, 0);
+   polygon[2] = vec3(0, 0, 1);
+
+   for (uint plane = first_plane; plane < view_planes + params.clip_distances; ++plane) {
+      if (plane >= 4 && plane < view_planes && (params.flags & VN_CLIPPING_DEPTH) == 0)
+         continue;
+      vec3 distances = vec3(0);
+      for (uint v = 0; v < vertices; ++v)
+         distances[v] = distance_to_plane(positions[v], base[v], plane);
+      if (all(greaterThanEqual(distances, vec3(0))))
+         continue;
+      if (vertices == 1 || all(lessThan(distances, vec3(0))))
+         return 0;
+      if (vertices == 2) {
+         if (distances.x < 0.0 && distances.y < 0.0)
+            return 0;
+         const float crossing = distances.x / (distances.x - distances.y);
+         if (distances.x < 0.0)
+            line_start = max(line_start, crossing);
+         else
+            line_end = min(line_end, crossing);
+         if (line_start > line_end)
+            return 0;
+         continue;
+      }
+
+      vec3 next[polygon_capacity];
+      uint length = 0;
+      vec3 previous = polygon[count - 1];
+      float before = dot(distances, previous);
+      for (uint i = 0; i < count; ++i) {
+         const vec3 current = polygon[i];
+         const float after = dot(distances, current);
+         const bool crossing = (before < 0.0 && after > 0.0) || (before > 0.0 && after < 0.0);
+         if (crossing && length < polygon_capacity)
+            next[length++] = mix(previous, current, before / (before - after));
+         if (after >= 0.0 && length < polygon_capacity)
+            next[length++] = current;
+         previous = current;
+         before = after;
+      }
+      if (length == 0)
+         return 0;
+      count = length;
+      for (uint i = 0; i < count; ++i)
+         polygon[i] = next[i];
+   }
+
+   // A boundary-only polygon can have fewer than three distinct vertices.
+   return vertices == 3 ? max(count, 3u) - 2 : 1;
+}
+
+void accumulate_count(uint word, uint count)
+{
+   if (word == ~0u || count == 0)
+      return;
+   const uint low = atomicAdd(query.words[word], count);
+   if (low > ~0u - count)
+      atomicAdd(query.words[word + 1], 1);
+}
+
+void main()
+{
+   const uint index = gl_GlobalInvocationID.x;
+   const uint lane = gl_LocalInvocationID.x;
+   const bool replay = (params.flags & VN_CLIPPING_CAPTURE_REPLAY) != 0;
+   const uvec4 counts = capture.counts;
+   const bool byte_count = (params.flags & VN_CLIPPING_CAPTURE_BYTE_COUNT) != 0;
+   const uint primitive_bytes = 4 * params.vertices_per_primitive * (4 + params.clip_distances + params.cull_distances);
+   const uint primitives = replay ? params.primitive_capacity :
+      byte_count ? counts.x / primitive_bytes : counts.x;
+   const bool cursor_capture = (params.flags & VN_CLIPPING_CAPTURE_CURSOR) != 0;
+   bool invalid = !replay && (byte_count ? counts.x % primitive_bytes != 0 :
+      counts.y != 0 || counts.w != 0 || counts.x != counts.z);
+   if (cursor_capture && primitives == params.primitive_capacity) {
+      // The cursor gives the number actually written. At capacity, use the
+      // native written/needed difference only to detect discarded primitives.
+      const uint overflow_query = (params.primitive_capacity * (primitive_bytes / 4) + 1) & ~1u;
+      invalid = invalid || capture.words[overflow_query] != capture.words[overflow_query + 2] ||
+         capture.words[overflow_query + 1] != capture.words[overflow_query + 3];
+   }
+   if (invalid || primitives > params.primitive_capacity) {
+      if (index == 0)
+         query.words[params.availability_word] = 0;
+      return;
+   }
+   if (cursor_capture && index == 0) {
+      accumulate_count(params.geometry_count_word, primitives);
+      accumulate_count(params.clipping_input_word, primitives);
+   }
+   if (gl_WorkGroupID.x * VN_CLIPPING_GROUP_SIZE >= primitives)
+      return;
+   totals[lane] = index < primitives ? clip_primitive(index, replay) : 0;
+   barrier();
+   for (uint step = VN_CLIPPING_GROUP_SIZE / 2; step > 0; step /= 2) {
+      if (lane < step)
+         totals[lane] += totals[lane + step];
+      barrier();
+   }
+   if (lane == 0)
+      accumulate_count(params.count_word, totals[0]);
+}

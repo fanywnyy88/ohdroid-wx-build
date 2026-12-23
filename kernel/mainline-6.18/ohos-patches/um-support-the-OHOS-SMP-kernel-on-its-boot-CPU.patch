@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Sat, 21 Nov 2026 13:01:02 +0800
+Subject: [PATCH] um: support the OHOS SMP kernel on its boot CPU
+
+Reuse Linux UML SMP and Kernarium local interrupt semantics on the existing OHOS carrier. Until secondary carrier state is available, expose only CPU 0 so SMP-only controllers can be tested with the normal kernel paths.
+---
+ arch/um/kernel/smp.c       |  15 ++++-
+ arch/um/os-OHOS/Makefile   |   1 +
+ arch/um/os-OHOS/internal.h |   8 +++
+ arch/um/os-OHOS/smp.c      | 110 +++++++++++++++++++++++++++++++++++++
+ arch/um/os-OHOS/time.c     |   5 +-
+ 5 files changed, 136 insertions(+), 3 deletions(-)
+ create mode 100644 arch/um/os-OHOS/smp.c
+
+diff --git a/arch/um/kernel/smp.c b/arch/um/kernel/smp.c
+index 73c3f3f5af3327b1eeecb2ee674f90e1983daa8f..ef8f9f2869852d196b4d9d3d0fbd47e7a2287368 100644
+--- a/arch/um/kernel/smp.c
++++ b/arch/um/kernel/smp.c
+@@ -275,7 +275,9 @@ void uml_start_secondary(void *opaque)
+ 	struct mm_struct *mm = &init_mm;
+ 	struct task_struct *idle;
+ 
+-#ifdef UML_HOST_EMBEDDED
++#if defined(UML_HOST_OHOS)
++	/* The OHOS carrier already installed its own host signal stack. */
++#elif defined(UML_HOST_EMBEDDED)
+ 	/* The carrier takes its signal stack from the host, not from the
+ 	 * kernel image. */
+ 	set_sigstack(NULL, 0);
+@@ -357,7 +359,9 @@ void __init smp_cpus_done(unsigned int max_cpus)
+ }
+ 
+ /* Set in uml_ncpus_setup */
+-#ifdef UML_HOST_EMBEDDED
++#if defined(UML_HOST_OHOS)
++int uml_ncpus = 1;
++#elif defined(UML_HOST_EMBEDDED)
+ /* Zero selects every online host CPU, capped by CONFIG_NR_CPUS. */
+ int uml_ncpus;
+ #else
+@@ -387,7 +391,14 @@ static int __init uml_ncpus_setup(char *line, int *add)
+ 		return -1;
+ 	}
+ 
++#ifdef UML_HOST_OHOS
++	/* Until the OHOS host has secondary carriers, expose only CPU 0. */
++	if (uml_ncpus != 1)
++		os_warn("OHOS UML: this SMP build supports only ncpus=1\n");
++	uml_ncpus = 1;
++#else
+ 	uml_ncpus = clamp(uml_ncpus, 1, NR_CPUS);
++#endif
+ 
+ 	return 0;
+ }
+diff --git a/arch/um/os-OHOS/Makefile b/arch/um/os-OHOS/Makefile
+index 5dd45fa7b619839175073eac7151f5ee3580a087..ca8d7f9217fbd88b6b34fe3625bb1870bf4a5005 100644
+--- a/arch/um/os-OHOS/Makefile
++++ b/arch/um/os-OHOS/Makefile
+@@ -3,6 +3,7 @@
+ obj-y := carrier.o clock.o file.o irq.o main.o memory.o fault_context.o \
+ 	 signal.o skas_mem.o start_up.o time.o umid.o util.o
+ obj-$(CONFIG_UML_OHOS_HVC) += hvc.o
++obj-$(CONFIG_SMP) += smp.o
+ USER_OBJS := $(obj-y)
+ CFLAGS_file.o += $(if $(CONFIG_BLK_DEV_UBD),-DUML_OHOS_UBD)
+ 
+diff --git a/arch/um/os-OHOS/internal.h b/arch/um/os-OHOS/internal.h
+index 9c06252732a1d829821da752aa4d620f81626bc2..8a1b68e28e9640ce2466289ed9c27bd1d4a4992c 100644
+--- a/arch/um/os-OHOS/internal.h
++++ b/arch/um/os-OHOS/internal.h
+@@ -19,4 +19,12 @@ void uml_ohos_boot_alarm(struct uml_pt_regs *registers);
+ int uml_ohos_boot_timer_active(void);
+ void uml_ohos_close_timer(void);
+ 
++#if IS_ENABLED(CONFIG_SMP)
++int uml_ohos_ipi_pending(void);
++void uml_ohos_deliver_ipis(void);
++#else
++static inline int uml_ohos_ipi_pending(void) { return 0; }
++static inline void uml_ohos_deliver_ipis(void) { }
++#endif
++
+ #endif
+diff --git a/arch/um/os-OHOS/smp.c b/arch/um/os-OHOS/smp.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..41c19497195b60d72c30706544a4377a0d3c9ae4
+--- /dev/null
++++ b/arch/um/os-OHOS/smp.c
+@@ -0,0 +1,110 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Local interrupt delivery follows Kernarium
++ * 538de0dddaa0af5779bfbf7bb8e12e0938c3389a, replayed Linux source
++ * arch/um/os-Darwin/smp.c. OHOS runs the SMP kernel on CPU 0 for this
++ * configuration, so a local vector only needs a logical pending bit.
++ */
++
++#include <errno.h>
++#include <linux/futex.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#include <kern_util.h>
++#include <os.h>
++#include <skas/skas.h>
++#include <smp.h>
++#include "../os-Darwin/internal.h"
++#include "internal.h"
++
++static unsigned int pending_ipis;
++
++int uml_curr_cpu(void)
++{
++	return 0;
++}
++
++void os_init_smp(void)
++{
++	if (uml_ncpus != 1)
++		panic("OHOS UML: unsupported vCPU topology");
++}
++
++int os_start_cpu_thread(int cpu)
++{
++	(void)cpu;
++	return -EOPNOTSUPP;
++}
++
++void os_start_secondary(void *opaque, jmp_buf *switch_buf)
++{
++	(void)opaque;
++	UML_LONGJMP(switch_buf, 1);
++}
++
++void os_restart_secondary(void *stack, jmp_buf *switch_buf)
++{
++	new_thread(stack, switch_buf, new_thread_handler);
++	UML_LONGJMP(switch_buf, 1);
++	__builtin_unreachable();
++}
++
++int os_futex_wait(void *address, unsigned int value)
++{
++	unsigned int *word = address;
++
++	while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == value) {
++		if (syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, value, NULL,
++			    NULL, 0) < 0 && errno != EAGAIN && errno != EINTR)
++			return -errno;
++	}
++	return 0;
++}
++
++int os_futex_wake(void *address)
++{
++	return syscall(SYS_futex, address, FUTEX_WAKE_PRIVATE, 1, NULL,
++		       NULL, 0) < 0 ? -errno : 0;
++}
++
++int os_send_ipi(int cpu, int vector)
++{
++	if (cpu != 0 || vector < 0 || vector >= 32)
++		return -EINVAL;
++	__atomic_fetch_or(&pending_ipis, 1U << vector, __ATOMIC_RELEASE);
++	return 0;
++}
++
++void os_raise_local_ipi(int vector)
++{
++	os_send_ipi(0, vector);
++}
++
++int uml_ohos_ipi_pending(void)
++{
++	return __atomic_load_n(&pending_ipis, __ATOMIC_ACQUIRE) != 0;
++}
++
++void uml_ohos_deliver_ipis(void)
++{
++	unsigned int pending = __atomic_exchange_n(&pending_ipis, 0, __ATOMIC_ACQ_REL);
++
++	if (pending)
++		uml_ipi_handler_mask(pending);
++}
++
++void darwin_ipi_poll(void)
++{
++	if (um_get_signals() && uml_ohos_ipi_pending()) {
++		int previous = um_set_signals_trace(0);
++
++		uml_ohos_deliver_ipis();
++		um_set_signals_trace(previous);
++	}
++}
++
++/* The guest entry points need no cross-carrier wake on CPU 0. */
++void darwin_ipi_guest_begin(void) { }
++void darwin_ipi_guest_end(void) { }
++void os_local_ipi_enable(void) { }
++void os_local_ipi_disable(void) { }
+diff --git a/arch/um/os-OHOS/time.c b/arch/um/os-OHOS/time.c
+index 99d59cf36e2789e7bde22d7acfc9f5f08184c556..cadffefd0d8fa18f3a5262ea6cbdca6bee9fcbda 100644
+--- a/arch/um/os-OHOS/time.c
++++ b/arch/um/os-OHOS/time.c
+@@ -220,14 +220,17 @@ static void collect_events(struct uml_pt_regs *regs, int timeout)
+ 	int ready;
+ 
+ 	uml_ohos_stop_checkpoint();
++	if (uml_ohos_ipi_pending())
++		timeout = 0;
+ 	ready = poll(events, ARRAY_SIZE(events), timeout);
+ 	if (ready < 0 && errno != EINTR)
+ 		panic("OHOS UML: event poll failed: %d", errno);
+ 	if (events[2].revents)
+ 		uml_ohos_stop_checkpoint();
+-	if (!ready && !boot_timer_open)
++	if (!ready && !boot_timer_open && !uml_ohos_ipi_pending())
+ 		return;
+ 	previous = um_set_signals_trace(0);
++	uml_ohos_deliver_ipis();
+ 	if (events[0].revents & POLLIN)
+ 		sigio_handler(SIGIO, NULL, regs, NULL);
+ 	if ((events[1].revents & POLLIN) &&

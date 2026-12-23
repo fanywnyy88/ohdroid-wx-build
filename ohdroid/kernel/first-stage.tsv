@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# LineageOS 24 first-stage boot, aligned with Kernarium's Android product.
+# The Android product choices come from android.fragment; the OHOS host
+# replacements are in ohos-system.config and first-stage.config.
+slice	arm64
+feature	system
+feature	network
+feature	smp
+fragment	ohos-system.config
+fragment	@kernel/ohos-ubuntu-network.config
+fragment	@kernel/ohos-virtio-poc.config
+fragment	@kernel/ohos-gpu-2d.config
+fragment	@kernel/ohos-virtio-input.config
+fragment	@kernel/ohos-virtio-vsock.config
+fragment	@kernel/ohos-audio.config
+fragment	@kernel/ohos-video.config
+fragment	first-stage.config
+fragment	android-base.config
+fragment	@kernel/ohos-smp.config
+fragment	@kernel/ohos-smp-product.config
+fragment	android.fragment

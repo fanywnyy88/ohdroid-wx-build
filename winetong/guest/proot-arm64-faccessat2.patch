@@ -1,0 +1,11 @@
+diff --git a/src/syscall/sysnums-arm64.h b/src/syscall/sysnums-arm64.h
+index 0da8d5e..b5db373 100644
+--- a/src/syscall/sysnums-arm64.h
++++ b/src/syscall/sysnums-arm64.h
+@@ -265,5 +265,6 @@ static const Sysnum sysnums_arm64[] = {
+     [276] = PR_renameat2,
+     [291] = PR_statx,
+     [435] = PR_clone3,
++    [439] = PR_faccessat2,
+     [452] = PR_fchmodat2,
+ };

@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: MIT
+#version 450
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer IndirectCommands {
+    uint draw_count;
+    uint max_draw_count;
+    uint words_per_command;
+    uint commands[];
+};
+
+void main()
+{
+    uint draw = gl_GlobalInvocationID.x;
+    if (draw >= max_draw_count || draw < draw_count)
+        return;
+
+    uint first = draw * words_per_command;
+    for (uint i = 0; i < words_per_command; i++)
+        commands[first + i] = 0;
+}

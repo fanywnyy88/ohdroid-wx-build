@@ -1,0 +1,5 @@
+/dev/block/by-name/system     /usr       ext4 ro,barrier=1 wait,required
+/dev/block/by-name/vendor     /vendor    ext4 ro,barrier=1 wait,required
+/dev/block/by-name/sys_prod   /sys_prod  ext4 rw,barrier=1 wait,required
+/dev/block/by-name/chip_prod  /chip_prod ext4 rw,barrier=1 wait,required
+/dev/block/by-name/userdata   /data      f2fs nosuid,nodev,noatime,usrquota,grpquota,prjquota wait,required,reservedsize=104857600

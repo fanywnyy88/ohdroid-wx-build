@@ -1,0 +1,125 @@
+diff --git a/src/virtio/vulkan/vn_query_pool.h b/src/virtio/vulkan/vn_query_pool.h
+--- a/src/virtio/vulkan/vn_query_pool.h
++++ b/src/virtio/vulkan/vn_query_pool.h
+@@ -21,7 +21,8 @@
+ #define VN_QUERY_STATISTICS_COMPUTE VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT
+ #define VN_QUERY_STATISTICS_FRAGMENT VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT
+ #define VN_QUERY_STATISTICS_TCS VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT
+-#define VN_QUERY_STATISTICS_DRAWS (VN_QUERY_STATISTICS_IA | VN_QUERY_STATISTICS_TCS)
++#define VN_QUERY_STATISTICS_GS VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT
++#define VN_QUERY_STATISTICS_DRAWS (VN_QUERY_STATISTICS_IA | VN_QUERY_STATISTICS_TCS | VN_QUERY_STATISTICS_GS)
+
+ struct vn_query_pool {
+    struct vn_object_base base;
+diff --git a/src/virtio/vulkan/vn_pipeline.h b/src/virtio/vulkan/vn_pipeline.h
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -65,6 +65,8 @@
+
+ struct vn_pipeline_assembly {
+    VkPrimitiveTopology topology;
++   uint32_t geometry_invocations;
++   bool has_geometry;
+    uint32_t patch_control_points;
+    bool valid;
+    bool restart;
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -3451,12 +3451,26 @@
+       return;
+
+    VkShaderStageFlags stages = 0;
+-   for (uint32_t i = 0; i < info->stageCount; ++i)
+-      stages |= info->pStages[i].stage;
++   const VkPipelineShaderStageCreateInfo *geometry = NULL;
++   for (uint32_t i = 0; i < info->stageCount; ++i) {
++      const VkPipelineShaderStageCreateInfo *stage = &info->pStages[i];
++      stages |= stage->stage;
++      if (stage->stage == VK_SHADER_STAGE_GEOMETRY_BIT)
++         geometry = stage;
++   }
+    if (!(stages & VK_SHADER_STAGE_VERTEX_BIT))
+       return;
+
+    struct vn_pipeline_assembly *assembly = &pipeline->assembly;
++   if (geometry) {
++      const struct vn_shader_module *module = vn_shader_module_from_handle(geometry->module);
++      const VkShaderModuleCreateInfo *inline_code =
++         vk_find_struct_const(geometry->pNext, SHADER_MODULE_CREATE_INFO);
++      const uint32_t *code = module ? module->code : inline_code ? inline_code->pCode : NULL;
++      const size_t size = module ? module->code_size : inline_code ? inline_code->codeSize : 0;
++      assembly->has_geometry = true;
++      assembly->geometry_invocations = vn_geometry_invocations(code, size, geometry->pName);
++   }
+    if (info->pDynamicState) {
+       for (uint32_t i = 0; i < info->pDynamicState->dynamicStateCount; ++i) {
+          switch (info->pDynamicState->pDynamicStates[i]) {
+diff --git a/src/virtio/vulkan/vn_command_buffer.h b/src/virtio/vulkan/vn_command_buffer.h
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -86,6 +86,7 @@
+    uint64_t ia_vertices;
+    uint64_t ia_primitives;
+    uint64_t tcs_patches;
++   uint64_t geometry_invocations;
+    struct list_head pending_statistics;
+    uint32_t local_invocations;
+    uint64_t compute_invocations;
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -33,7 +33,7 @@
+    struct list_head head;
+    const struct vn_query_pool *pool;
+    uint32_t query;
+-   uint64_t counts[5];
++   uint64_t counts[6];
+    struct vn_compute_statistics_batch *batch;
+ };
+
+@@ -1991,6 +1991,10 @@
+    draw->first_primitive = shape.first;
+    draw->primitive_step = shape.step;
+    draw->tessellation = topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
++   draw->geometry_invocations = assembly->geometry_invocations;
++   if ((builder->statistics_mask & VN_QUERY_STATISTICS_GS) && assembly->has_geometry &&
++       (!draw->geometry_invocations || draw->tessellation))
++      return false;
+    return shape.step != 0;
+ }
+
+@@ -2058,6 +2062,7 @@
+    if (vertices >= draw.first_primitive) {
+       const uint64_t primitives = (uint64_t)(1 + (vertices - draw.first_primitive) / draw.primitive_step) * instances;
+       builder->ia_primitives += primitives;
++      builder->geometry_invocations += primitives * draw.geometry_invocations;
+       if (draw.tessellation)
+          builder->tcs_patches += primitives;
+    }
+@@ -3179,6 +3184,7 @@
+    cmd->builder.ia_vertices = 0;
+    cmd->builder.ia_primitives = 0;
+    cmd->builder.tcs_patches = 0;
++   cmd->builder.geometry_invocations = 0;
+    cmd->builder.compute_invocations = 0;
+    cmd->builder.compute_batch = NULL;
+    return true;
+@@ -3348,6 +3354,8 @@
+                         first_word + 2 * (result->pool->result_array_size - 1),
+          .vertices_word = has_vertices ? first_word : UINT32_MAX,
+          .primitives_word = has_primitives ? first_word + 2 * has_vertices : UINT32_MAX,
++         .geometry_word = mask & VN_QUERY_STATISTICS_GS ?
++                          first_word + 2 * util_bitcount(mask & (VN_QUERY_STATISTICS_GS - 1)) : UINT32_MAX,
+          .tcs_word = mask & VN_QUERY_STATISTICS_TCS ?
+                      first_word + 2 * util_bitcount(mask & (VN_QUERY_STATISTICS_TCS - 1)) : UINT32_MAX,
+          .count = batch->count, .restart = batch->restart,
+@@ -3428,6 +3436,8 @@
+       result.counts[next++] = builder->ia_vertices;
+    if (flags & VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT)
+       result.counts[next++] = builder->ia_primitives;
++   if (flags & VN_QUERY_STATISTICS_GS)
++      result.counts[next++] = builder->geometry_invocations;
+    if (flags & VN_QUERY_STATISTICS_FRAGMENT)
+       result.counts[next++] = 0; /* Published from the shader's counter. */
+    if (flags & VN_QUERY_STATISTICS_TCS)

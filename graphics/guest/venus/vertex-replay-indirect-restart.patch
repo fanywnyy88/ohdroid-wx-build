@@ -1,0 +1,140 @@
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1666,7 +1666,8 @@
+ vn_cmd_prepare_restart_indices(VkCommandBuffer handle, const struct vn_command_buffer *cmd,
+                                 const struct vn_vertex_replay_draw *draw, uint32_t first_index,
+                                 struct vn_vertex_restart_control *restart,
+-                                const struct vn_vertex_replay_job *job)
++                                const struct vn_vertex_replay_job *job, uint32_t max_vertices,
++                                VkDeviceSize raw_command, VkDeviceSize dispatch_command)
+ {
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+    struct vn_vertex_replay_draw raw = *draw;
+@@ -1675,29 +1676,38 @@
+    const VkDeviceSize indirect = vn_vertex_restart_byte_offset(restart->indirect);
+    VN_CMD_ENQUEUE(vkCmdFillBuffer, handle, job->buffer, indirect + sizeof(VkDrawIndexedIndirectCommand),
+                   sizeof(uint32_t), UINT32_MAX);
++   /* An empty indirect draw dispatches no restart invocations. Clear the
++    * generated command before reusing its storage in the capture pass.
++    */
++   if (raw_command)
++      VN_CMD_ENQUEUE(vkCmdFillBuffer, handle, job->buffer, indirect, sizeof(VkDrawIndexedIndirectCommand), 0);
+    vn_cmd_capture_vertex_records(handle, cmd, &raw, first_index, cmd->vertex_replay.pipeline->index_capture,
+                                  job->buffer, vn_vertex_restart_byte_offset(restart->raw),
+-                                 (VkDeviceSize)draw->vertex_count * sizeof(uint32_t), 0);
+-   vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
+-                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+-                                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT,
+-                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
++                                 (VkDeviceSize)max_vertices * sizeof(uint32_t), raw_command);
++   vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT |
++                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
++                                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_COMPUTE, dev->vertex_restart_pipeline);
+    VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_COMPUTE,
+                   dev->vertex_restart_layout, 0, 1, &job->set, 0, NULL);
+    const uint32_t groups = DIV_ROUND_UP((uint64_t)draw->vertex_count, VN_VERTEX_RESTART_LOCAL_SIZE);
+-   VN_CMD_ENQUEUE(vkCmdPushConstants, handle, dev->vertex_restart_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+-                  0, sizeof(*restart), restart);
+-   VN_CMD_ENQUEUE(vkCmdDispatch, handle, groups, 1, 1);
+-   vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+-                                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+-   restart->emit_indices = 1;
+-   VN_CMD_ENQUEUE(vkCmdPushConstants, handle, dev->vertex_restart_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+-                  0, sizeof(*restart), restart);
+-   VN_CMD_ENQUEUE(vkCmdDispatch, handle, groups, 1, 1);
+-   vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++   for (uint32_t phase = 0; phase < 2; phase++) {
++      restart->emit_indices = phase;
++      VN_CMD_ENQUEUE(vkCmdPushConstants, handle, dev->vertex_restart_layout, VK_SHADER_STAGE_COMPUTE_BIT,
++                     0, sizeof(*restart), restart);
++      if (dispatch_command)
++         VN_CMD_ENQUEUE(vkCmdDispatchIndirect, handle, job->buffer, dispatch_command);
++      else
++         VN_CMD_ENQUEUE(vkCmdDispatch, handle, groups, 1, 1);
++      if (phase == 0)
++         vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                                      VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
++   }
++   vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+-                                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
++                                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
++                                VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
+    VN_CMD_ENQUEUE(vkCmdBindIndexBuffer, handle, job->buffer, vn_vertex_restart_byte_offset(restart->fetch),
+                   VK_INDEX_TYPE_UINT32);
+ }
+@@ -1747,8 +1757,9 @@
+    const struct vn_xfb_capture *render = &cmd->xfb;
+    const uint32_t family = cmd->base.vk.pool->queue_family_index;
+    const VkQueueFlags queue_flags = dev->physical_device->queue_family_properties[family].queueFamilyProperties.queueFlags;
++   const bool use_restart = draw->indexed && pipeline->primitive_restart;
+    if ((draw->indexed && !pipeline->capture) ||
+-       (source && (!dev->vertex_indirect_pipeline || (draw->indexed && pipeline->primitive_restart))) ||
++       (source && !dev->vertex_indirect_pipeline) ||
+        !render->can_restart_rendering || !cmd->builder.in_render_pass ||
+        cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || cmd->builder.is_simultaneous ||
+        !(queue_flags & VK_QUEUE_COMPUTE_BIT) || (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) ||
+@@ -1763,7 +1774,7 @@
+    struct vn_vertex_indirect_control indirect;
+    bool reuse_in_recording;
+    const VkResult result = source ?
+-      vn_vertex_replay_prepare_indirect(cmd, draw, &indirect, &job, &reuse_in_recording) :
++      vn_vertex_replay_prepare_indirect(cmd, draw, &indirect, &restart, &job, &reuse_in_recording) :
+       vn_vertex_replay_prepare(cmd, draw, &restart, &job, &reuse_in_recording);
+    if (result != VK_SUCCESS) {
+       vk_command_buffer_set_error(&cmd->base.vk, result);
+@@ -1793,13 +1804,18 @@
+    }
+    const uint32_t capture_words = vn_vertex_replay_capture_words(pipeline, draw);
+    if (capture_words) {
+-      if (draw->restart_indices)
+-         vn_cmd_prepare_restart_indices(handle, cmd, draw, first_index, &restart, job);
++      VkDeviceSize capture_command = commands_offset;
++      if (use_restart) {
++         const uint32_t max_vertices = source ? indirect.max_records : draw->vertex_count;
++         const VkDeviceSize restart_dispatch = source ?
++            commands_offset + offsetof(struct vn_vertex_indirect_commands, restart_dispatch) : 0;
++         vn_cmd_prepare_restart_indices(handle, cmd, draw, first_index, &restart, job,
++                                         max_vertices, commands_offset, restart_dispatch);
++         capture_command = vn_vertex_restart_byte_offset(restart.indirect);
++      }
+       const VkDeviceSize vertices = source ? indirect.max_records : (VkDeviceSize)draw->vertex_count * draw->instance_count;
+       const VkDeviceSize offset = source ? indirect.capture_base * sizeof(uint32_t) :
+          sizeof(*draw) + vertices * pipeline->words_per_vertex * sizeof(uint32_t);
+-      const VkDeviceSize capture_command = source ? commands_offset :
+-         draw->restart_indices ? vn_vertex_restart_byte_offset(restart.indirect) : 0;
+       vn_cmd_capture_vertex_records(handle, cmd, draw, first_index, pipeline->capture, job->buffer, offset,
+                                     vertices * capture_words * sizeof(uint32_t), capture_command);
+    }
+@@ -1836,18 +1852,23 @@
+    VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &render->rendering);
+    VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                   pipeline->layout, pipeline->internal_set, 1, &job->set, 0, NULL);
+-   if (source) {
+-      VN_CMD_ENQUEUE(vkCmdDrawIndirect, handle, job->buffer,
+-                     commands_offset + offsetof(struct vn_vertex_indirect_commands, draw), 1, sizeof(VkDrawIndirectCommand));
+-   } else if (draw->restart_indices) {
++   if (use_restart) {
+       VN_CMD_ENQUEUE(vkCmdBindIndexBuffer, handle, job->buffer, vn_vertex_restart_byte_offset(restart.replay),
+                      VK_INDEX_TYPE_UINT32);
+-      VN_CMD_ENQUEUE(vkCmdDrawIndexed, handle, draw->vertex_count, draw->instance_count, 0, 0, draw->first_instance);
++      if (source)
++         VN_CMD_ENQUEUE(vkCmdDrawIndexedIndirect, handle, job->buffer,
++                        commands_offset + offsetof(struct vn_vertex_indirect_commands, draw_indexed),
++                        1, sizeof(VkDrawIndexedIndirectCommand));
++      else
++         VN_CMD_ENQUEUE(vkCmdDrawIndexed, handle, draw->vertex_count, draw->instance_count, 0, 0, draw->first_instance);
+       const struct vn_vertex_replay_index *app = &cmd->vertex_replay.index;
+       if (app->sized)
+          VN_CMD_ENQUEUE(vkCmdBindIndexBuffer2, handle, app->buffer, app->offset, app->size, app->type);
+       else
+          VN_CMD_ENQUEUE(vkCmdBindIndexBuffer, handle, app->buffer, app->offset, app->type);
++   } else if (source) {
++      VN_CMD_ENQUEUE(vkCmdDrawIndirect, handle, job->buffer,
++                     commands_offset + offsetof(struct vn_vertex_indirect_commands, draw), 1, sizeof(VkDrawIndirectCommand));
+    } else {
+       VN_CMD_ENQUEUE(vkCmdDraw, handle, draw->vertex_count, draw->instance_count,
+                      draw->indexed ? 0 : draw->first_vertex, draw->first_instance);

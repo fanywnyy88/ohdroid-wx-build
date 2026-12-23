@@ -1,0 +1,111 @@
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -37,6 +37,7 @@
+    { "mem_budget", VN_DEBUG_MEM_BUDGET },
+    { "bcn_transfer", VN_DEBUG_BCN_TRANSFER },
+    { "bcn_decode", VN_DEBUG_BCN_DECODE },
++   { "d3d9_trial", VN_DEBUG_D3D9_TRIAL },
+    { NULL, 0 },
+    /* clang-format on */
+ };
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -129,6 +129,7 @@
+    VN_DEBUG_MEM_BUDGET = 1ull << 11,
+    VN_DEBUG_BCN_TRANSFER = 1ull << 12,
+    VN_DEBUG_BCN_DECODE = 1ull << 13,
++   VN_DEBUG_D3D9_TRIAL = 1ull << 14,
+ };
+
+ enum vn_perf {
+diff --git a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/vn_physical_device.h
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -72,6 +72,8 @@
+     * version we can use internally.
+     */
+    uint32_t renderer_version;
++   bool renderer_texture_compression_bc;
++   bool renderer_multi_viewport;
+
+    /* For maintenance7 layered api properties. */
+    struct vn_layered_api_properties layered_properties;
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -423,6 +423,16 @@
+
+    struct vk_features *feats = &physical_dev->base.vk.supported_features;
+    vk_set_physical_device_features(feats, &feats2);
++   physical_dev->renderer_texture_compression_bc = feats->textureCompressionBC;
++   physical_dev->renderer_multi_viewport = feats->multiViewport;
++
++   /* Diagnostic only. The upstream D3D9 client requests multiViewport
++    * at device creation but emits single-viewport draws.
++    */
++   if (VN_DEBUG(D3D9_TRIAL) && VN_DEBUG(BCN_DECODE)) {
++      feats->multiViewport = true;
++      feats->textureCompressionBC = true;
++   }
+
+    /* Enable features for extensions natively implemented in Venus driver.
+     * See vn_physical_device_get_native_extensions.
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -471,6 +471,14 @@
+                                                &device_max_deviation);
+ }
+
++static void
++vn_d3d9_trial_mask_host_features(const struct vn_physical_device *physical_dev,
++                                VkPhysicalDeviceFeatures *features)
++{
++   features->textureCompressionBC &= physical_dev->renderer_texture_compression_bc;
++   features->multiViewport &= physical_dev->renderer_multi_viewport;
++}
++
+ static VkResult
+ vn_device_init(struct vn_device *dev,
+                struct vn_physical_device *physical_dev,
+@@ -482,6 +490,9 @@
+       vn_physical_device_to_handle(physical_dev);
+    VkDevice dev_handle = vn_device_to_handle(dev);
+    VkDeviceCreateInfo local_create_info;
++   VkDeviceCreateInfo trial_create_info;
++   VkPhysicalDeviceFeatures2 trial_features2;
++   VkPhysicalDeviceFeatures trial_features;
+    VkResult result;
+
+    dev->base.vk.get_timestamp = vn_get_timestamp;
+@@ -490,6 +501,28 @@
+    dev->device_mask = 1;
+    dev->renderer = instance->renderer;
+    dev->primary_ring = instance->ring.ring;
++
++   if (VN_DEBUG(D3D9_TRIAL) && VN_DEBUG(BCN_DECODE)) {
++      const VkPhysicalDeviceFeatures2 *features2 = vk_find_struct_const(
++         create_info->pNext, PHYSICAL_DEVICE_FEATURES_2);
++      trial_create_info = *create_info;
++      if (features2) {
++         /* DXVK puts Features2 first. Keep the rest of its chain intact. */
++         if (features2 != create_info->pNext)
++            return VK_ERROR_FEATURE_NOT_PRESENT;
++         trial_features2 = *features2;
++         vn_d3d9_trial_mask_host_features(physical_dev, &trial_features2.features);
++         trial_create_info.pNext = &trial_features2;
++      } else if (create_info->pEnabledFeatures) {
++         trial_features = *create_info->pEnabledFeatures;
++         vn_d3d9_trial_mask_host_features(physical_dev, &trial_features);
++         trial_create_info.pEnabledFeatures = &trial_features;
++      }
++      vn_log(instance, "WINETONG_VENUS_D3D9_TRIAL rendererBC=%u rendererMultiViewport=%u",
++             physical_dev->renderer_texture_compression_bc,
++             physical_dev->renderer_multi_viewport);
++      create_info = &trial_create_info;
++   }
+
+    create_info =
+       vn_device_fix_create_info(dev, create_info, alloc, &local_create_info);

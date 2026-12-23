@@ -1,0 +1,225 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -95,6 +95,7 @@
+   'vn_bcn.c',
+   'vn_blend.c',
+   'vn_blend_render.c',
++  'vn_xfb_position.c',
+   'vn_buffer.c',
+   'vn_command_buffer.c',
+   'vn_common.c',
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -39,6 +39,7 @@
+    { "bcn_decode", VN_DEBUG_BCN_DECODE },
+    { "d3d9_trial", VN_DEBUG_D3D9_TRIAL },
+    { "blend_pipeline", VN_DEBUG_BLEND_PIPELINE },
++   { "xfb_position", VN_DEBUG_XFB_POSITION },
+    { NULL, 0 },
+    /* clang-format on */
+ };
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -131,6 +131,7 @@
+    VN_DEBUG_BCN_DECODE = 1ull << 13,
+    VN_DEBUG_D3D9_TRIAL = 1ull << 14,
+    VN_DEBUG_BLEND_PIPELINE = 1ull << 15,
++   VN_DEBUG_XFB_POSITION = 1ull << 16,
+ };
+
+ enum vn_perf {
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -12,6 +12,7 @@
+
+ #include "vn_blend.h"
+ #include "vn_blend_render.h"
++#include "vn_xfb_position.h"
+
+ #include "venus-protocol/vn_protocol_driver_pipeline.h"
+ #include "venus-protocol/vn_protocol_driver_pipeline_cache.h"
+@@ -245,6 +246,13 @@
+    VkRenderingInputAttachmentIndexInfo *riai_infos;
+ };
+
++static bool
++vn_xfb_position_enabled(const struct vn_device *dev)
++{
++   return VN_DEBUG(XFB_POSITION) &&
++      !strcmp(dev->physical_device->base.vk.properties.deviceName, "Virtio-GPU Venus (Maleoon 920)");
++}
++
+ /* shader module commands */
+
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -257,7 +265,8 @@
+    const VkAllocationCallbacks *alloc =
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+
+-   const size_t code_size = VN_DEBUG(BLEND_PIPELINE) ? pCreateInfo->codeSize : 0;
++   const bool save_code = VN_DEBUG(BLEND_PIPELINE) || vn_xfb_position_enabled(dev);
++   const size_t code_size = save_code ? pCreateInfo->codeSize : 0;
+    if (code_size > SIZE_MAX - sizeof(struct vn_shader_module))
+       return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+@@ -1912,6 +1921,146 @@
+    return result;
+ }
+
++struct vn_xfb_pipeline_link {
++   struct vn_xfb_pipeline_link *next;
++   VkShaderModule module;
++   VkShaderModuleCreateInfo code;
++   VkPipelineShaderStageCreateInfo stages[];
++};
++
++static VkShaderModuleCreateInfo
++vn_xfb_stage_code(const VkPipelineShaderStageCreateInfo *stage)
++{
++   const struct vn_shader_module *module = vn_shader_module_from_handle(stage->module);
++   if (module) {
++      return (VkShaderModuleCreateInfo) { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++         .pCode = module->code, .codeSize = module->code_size };
++   }
++
++   const VkShaderModuleCreateInfo *inline_code = vk_find_struct_const(
++      stage->pNext, SHADER_MODULE_CREATE_INFO);
++   return inline_code ? *inline_code : (VkShaderModuleCreateInfo) { 0 };
++}
++
++static VkResult
++vn_link_xfb_pipeline(struct vn_device *dev, const VkAllocationCallbacks *alloc,
++                     const VkGraphicsPipelineCreateInfo *info,
++                     struct vn_xfb_pipeline_link **out)
++{
++   struct vn_graphics_pipeline_library_state gpl = { 0 };
++   vn_graphics_pipeline_library_state_update(info, vn_pipeline_create_flags2(info->pNext, info->flags), &gpl);
++   if (!gpl.pre_raster_shaders)
++      return VK_NOT_READY;
++
++   const VkPipelineShaderStageCreateInfo *vertex = NULL, *tes = NULL, *geometry = NULL;
++   for (uint32_t i = 0; i < info->stageCount; ++i) {
++      const VkPipelineShaderStageCreateInfo *stage = &info->pStages[i];
++      if (stage->stage == VK_SHADER_STAGE_VERTEX_BIT)
++         vertex = stage;
++      else if (stage->stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
++         tes = stage;
++      else if (stage->stage == VK_SHADER_STAGE_GEOMETRY_BIT)
++         geometry = stage;
++   }
++   const VkPipelineShaderStageCreateInfo *producer = tes ? tes : vertex;
++   if (!producer || !geometry)
++      return VK_NOT_READY;
++
++   const VkShaderModuleCreateInfo *inline_code = vk_find_struct_const(
++      geometry->pNext, SHADER_MODULE_CREATE_INFO);
++   if (inline_code && (geometry->pNext != inline_code || inline_code->pNext))
++      return VK_NOT_READY;
++
++   const VkShaderModuleCreateInfo producer_code = vn_xfb_stage_code(producer);
++   const VkShaderModuleCreateInfo geometry_code = vn_xfb_stage_code(geometry);
++   const uint32_t location_limit = dev->physical_device->base.vk.properties.maxGeometryInputComponents / 4;
++   VkShaderModuleCreateInfo linked;
++   uint32_t location;
++   VkResult result = vn_xfb_link_position(&producer_code, producer->stage, producer->pName,
++                                         &geometry_code, geometry->pName, location_limit,
++                                         &linked, &location);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const size_t stages_size = info->stageCount * sizeof(*info->pStages);
++   struct vn_xfb_pipeline_link *link = vk_zalloc(alloc, sizeof(*link) + stages_size,
++                                                  VN_DEFAULT_ALIGN, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   if (!link) {
++      free((void *)linked.pCode);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   link->code = linked;
++   memcpy(link->stages, info->pStages, stages_size);
++   VkPipelineShaderStageCreateInfo *stage = &link->stages[geometry - info->pStages];
++   if (!geometry->module) {
++      stage->pNext = &link->code;
++   } else {
++      result = vn_CreateShaderModule(vn_device_to_handle(dev), &link->code, alloc, &link->module);
++      if (result != VK_SUCCESS) {
++         free((void *)link->code.pCode);
++         vk_free(alloc, link);
++         return result;
++      }
++      stage->module = link->module;
++      if (inline_code)
++         stage->pNext = NULL;
++   }
++   vn_log(dev->instance, "xfb position linked from stage=0x%x location=%u", producer->stage, location);
++   *out = link;
++   return VK_SUCCESS;
++}
++
++static VkResult
++vn_create_xfb_graphics_pipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
++                                 const VkGraphicsPipelineCreateInfo *infos,
++                                 const VkAllocationCallbacks *allocator, VkPipeline *pipelines)
++{
++   struct vn_device *dev = vn_device_from_handle(device);
++   const VkAllocationCallbacks *alloc = allocator ? allocator : &dev->base.vk.alloc;
++   VkGraphicsPipelineCreateInfo *linked_infos = NULL;
++   struct vn_xfb_pipeline_link *links = NULL;
++   VkResult result = VK_SUCCESS;
++
++   for (uint32_t i = 0; i < count; ++i) {
++      struct vn_xfb_pipeline_link *link = NULL;
++      result = vn_link_xfb_pipeline(dev, alloc, &infos[i], &link);
++      if (result == VK_NOT_READY)
++         continue;
++      if (result != VK_SUCCESS)
++         break;
++
++      link->next = links;
++      links = link;
++      if (!linked_infos) {
++         linked_infos = vk_alloc(alloc, count * sizeof(*infos), VN_DEFAULT_ALIGN,
++                                 VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++         if (!linked_infos) {
++            result = VK_ERROR_OUT_OF_HOST_MEMORY;
++            break;
++         }
++         memcpy(linked_infos, infos, count * sizeof(*infos));
++      }
++      linked_infos[i].pStages = link->stages;
++   }
++   if (result == VK_SUCCESS || result == VK_NOT_READY) {
++      /* Temporary modules must remain alive until pipeline creation completes. */
++      result = vn_create_graphics_pipelines(device, cache, count, linked_infos ? linked_infos : infos,
++                                            allocator, pipelines, links != NULL);
++   } else {
++      memset(pipelines, 0, count * sizeof(*pipelines));
++   }
++
++   while (links) {
++      struct vn_xfb_pipeline_link *link = links;
++      links = link->next;
++      vn_DestroyShaderModule(device, link->module, alloc);
++      free((void *)link->code.pCode);
++      vk_free(alloc, link);
++   }
++   vk_free(alloc, linked_infos);
++   return result;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_CreateGraphicsPipelines(VkDevice device,
+                            VkPipelineCache pipelineCache,
+@@ -1931,6 +2080,9 @@
+          return vn_create_dual_source_trial(device, pipelineCache, pCreateInfos, pAllocator, pPipelines);
+       }
+    }
++   if (vn_xfb_position_enabled(vn_device_from_handle(device)))
++      return vn_create_xfb_graphics_pipelines(device, pipelineCache, createInfoCount,
++                                              pCreateInfos, pAllocator, pPipelines);
+    return vn_create_graphics_pipelines(device, pipelineCache, createInfoCount, pCreateInfos,
+                                        pAllocator, pPipelines, false);
+ }

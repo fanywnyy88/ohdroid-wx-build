@@ -1,0 +1,253 @@
+diff --git a/src/virtio/venus-protocol/vn_protocol_driver_command_buffer.h b/src/virtio/venus-protocol/vn_protocol_driver_command_buffer.h
+index ca4593b..12899d0 100644
+--- a/src/virtio/venus-protocol/vn_protocol_driver_command_buffer.h
++++ b/src/virtio/venus-protocol/vn_protocol_driver_command_buffer.h
+@@ -4738,8 +4738,8 @@
+     cmd_size += vn_sizeof_uint32_t(&drawCount);
+     if (pVertexInfo) {
+         cmd_size += vn_sizeof_array_size(drawCount);
+-        for (uint32_t i = 0; i < drawCount; i++)
+-            cmd_size += vn_sizeof_VkMultiDrawInfoEXT(&pVertexInfo[i]);
++        const VkMultiDrawInfoEXT info = { 0 };
++        cmd_size += (size_t)drawCount * vn_sizeof_VkMultiDrawInfoEXT(&info);
+     } else {
+         cmd_size += vn_sizeof_array_size(0);
+     }
+@@ -4761,8 +4761,11 @@
+     vn_encode_uint32_t(enc, &drawCount);
+     if (pVertexInfo) {
+         vn_encode_array_size(enc, drawCount);
+-        for (uint32_t i = 0; i < drawCount; i++)
+-            vn_encode_VkMultiDrawInfoEXT(enc, (void *)pVertexInfo + stride * i);
++        for (uint32_t i = 0; i < drawCount; i++) {
++            const VkMultiDrawInfoEXT *vertex =
++                (const void *)((const uint8_t *)pVertexInfo + (size_t)stride * i);
++            vn_encode_VkMultiDrawInfoEXT(enc, vertex);
++        }
+     } else {
+         vn_encode_array_size(enc, 0);
+     }
+@@ -4811,8 +4814,8 @@
+     cmd_size += vn_sizeof_uint32_t(&drawCount);
+     if (pIndexInfo) {
+         cmd_size += vn_sizeof_array_size(drawCount);
+-        for (uint32_t i = 0; i < drawCount; i++)
+-            cmd_size += vn_sizeof_VkMultiDrawIndexedInfoEXT(&pIndexInfo[i]);
++        const VkMultiDrawIndexedInfoEXT info = { 0 };
++        cmd_size += (size_t)drawCount * vn_sizeof_VkMultiDrawIndexedInfoEXT(&info);
+     } else {
+         cmd_size += vn_sizeof_array_size(0);
+     }
+@@ -4837,8 +4840,16 @@
+     vn_encode_uint32_t(enc, &drawCount);
+     if (pIndexInfo) {
+         vn_encode_array_size(enc, drawCount);
+-        for (uint32_t i = 0; i < drawCount; i++)
+-            vn_encode_VkMultiDrawIndexedInfoEXT(enc, (void *)pIndexInfo + stride * i);
++        for (uint32_t i = 0; i < drawCount; i++) {
++            const VkMultiDrawIndexedInfoEXT *index =
++                (const void *)((const uint8_t *)pIndexInfo + (size_t)stride * i);
++            const VkMultiDrawIndexedInfoEXT info = {
++                .firstIndex = index->firstIndex,
++                .indexCount = index->indexCount,
++                .vertexOffset = pVertexOffset ? *pVertexOffset : index->vertexOffset,
++            };
++            vn_encode_VkMultiDrawIndexedInfoEXT(enc, &info);
++        }
+     } else {
+         vn_encode_array_size(enc, 0);
+     }
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index 56830c4..37e768c 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -14,6 +14,7 @@
+ #include "venus-protocol/vn_protocol_driver_command_pool.h"
+ #include "vk_cmd_enqueue_entrypoints.h"
+ #include "vk_synchronization.h"
++#include "vk_util.h"
+
+ #include "vn_bcn.h"
+ #include "vn_buffer.h"
+@@ -916,6 +917,8 @@
+    case VK_CMD_DRAW_INDEXED:
+    case VK_CMD_DRAW_INDIRECT:
+    case VK_CMD_DRAW_INDEXED_INDIRECT:
++   case VK_CMD_DRAW_MULTI_EXT:
++   case VK_CMD_DRAW_MULTI_INDEXED_EXT:
+    case VK_CMD_CLEAR_ATTACHMENTS:
+    case VK_CMD_SET_VIEWPORT:
+    case VK_CMD_SET_VIEWPORT_WITH_COUNT:
+@@ -1104,6 +1107,8 @@
+       case VK_CMD_DRAW_INDEXED:
+       case VK_CMD_DRAW_INDIRECT:
+       case VK_CMD_DRAW_INDEXED_INDIRECT:
++      case VK_CMD_DRAW_MULTI_EXT:
++      case VK_CMD_DRAW_MULTI_INDEXED_EXT:
+          if (transformed_blend)
+             goto native;
+          break;
+@@ -5733,6 +5738,23 @@
+    VN_CMD_ENQUEUE(vkCmdEndConditionalRenderingEXT, commandBuffer);
+ }
+
++static bool
++vn_cmd_replay_direct_multidraw(const struct vn_command_buffer *cmd, uint32_t draw_count)
++{
++   const struct vn_command_buffer_builder *builder = &cmd->builder;
++   const struct vn_pipeline *pipeline = builder->assembly_pipeline;
++
++   /* Individual draws always see DrawIndex zero. Preserve the original
++    * batch whenever that change could affect the vertex shader.
++    */
++   return (builder->statistics_mask & ~VN_QUERY_STATISTICS_COMPUTE) &&
++          !builder->statistics_unavailable && pipeline && pipeline->assembly.valid &&
++          !pipeline->assembly.has_tessellation &&
++          (draw_count == 1 || pipeline->assembly.vertex_without_draw_index) &&
++          !cmd->blend.pipeline && !cmd->xfb.active && !cmd->xfb.native_active &&
++          !cmd->xfb.conditional;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
+                    uint32_t drawCount,
+@@ -5741,6 +5763,21 @@
+                    uint32_t firstInstance,
+                    uint32_t stride)
+ {
++   if (!drawCount || !instanceCount)
++      return;
++
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   if (vn_cmd_replay_direct_multidraw(cmd, drawCount)) {
++      uint32_t i = 0;
++      vk_foreach_multi_draw(draw, i, pVertexInfo, drawCount, stride) {
++         vn_CmdDraw(commandBuffer, draw->vertexCount, instanceCount,
++                    draw->firstVertex, firstInstance);
++         if (vk_command_buffer_get_record_result(&cmd->base.vk) != VK_SUCCESS)
++            break;
++      }
++      return;
++   }
++
+    if (vn_cmd_reject_untracked_draw(commandBuffer))
+       return;
+    VN_CMD_DRAW(vkCmdDrawMultiEXT, commandBuffer, drawCount, pVertexInfo,
+@@ -5756,6 +5793,22 @@
+                           uint32_t stride,
+                           const int32_t *pVertexOffset)
+ {
++   if (!drawCount || !instanceCount)
++      return;
++
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   if (vn_cmd_replay_direct_multidraw(cmd, drawCount)) {
++      uint32_t i = 0;
++      vk_foreach_multi_draw_indexed(draw, i, pIndexInfo, drawCount, stride) {
++         const int32_t vertex_offset = pVertexOffset ? *pVertexOffset : draw->vertexOffset;
++         vn_CmdDrawIndexed(commandBuffer, draw->indexCount, instanceCount,
++                           draw->firstIndex, vertex_offset, firstInstance);
++         if (vk_command_buffer_get_record_result(&cmd->base.vk) != VK_SUCCESS)
++            break;
++      }
++      return;
++   }
++
+    if (vn_cmd_reject_untracked_draw(commandBuffer))
+       return;
+    VN_CMD_DRAW(vkCmdDrawMultiIndexedEXT, commandBuffer, drawCount,
+diff --git a/src/vulkan/runtime/vk_cmd_enqueue.c b/src/vulkan/runtime/vk_cmd_enqueue.c
+index 92c01c1..e5e08a5 100644
+--- a/src/vulkan/runtime/vk_cmd_enqueue.c
++++ b/src/vulkan/runtime/vk_cmd_enqueue.c
+@@ -281,14 +281,16 @@
+ {
+    VK_FROM_HANDLE(vk_command_buffer, cmd_buffer, commandBuffer);
+
++   if (!drawCount || !instanceCount)
++      return;
++
+    struct vk_cmd_queue_entry *cmd =
+       vk_zalloc(cmd_buffer->cmd_queue.alloc, sizeof(*cmd), 8,
+                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!cmd)
+-      return;
++      goto out_of_memory;
+
+    cmd->type = VK_CMD_DRAW_MULTI_EXT;
+-   list_addtail(&cmd->cmd_link, &cmd_buffer->cmd_queue.cmds);
+
+    cmd->u.draw_multi_ext.draw_count = drawCount;
+    if (pVertexInfo) {
+@@ -297,6 +299,10 @@
+          vk_zalloc(cmd_buffer->cmd_queue.alloc,
+                    sizeof(*cmd->u.draw_multi_ext.vertex_info) * drawCount, 8,
+                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (!cmd->u.draw_multi_ext.vertex_info) {
++         vk_free(cmd_buffer->cmd_queue.alloc, cmd);
++         goto out_of_memory;
++      }
+
+       vk_foreach_multi_draw(draw, i, pVertexInfo, drawCount, stride) {
+          memcpy(&cmd->u.draw_multi_ext.vertex_info[i], draw,
+@@ -306,6 +312,11 @@
+    cmd->u.draw_multi_ext.instance_count = instanceCount;
+    cmd->u.draw_multi_ext.first_instance = firstInstance;
+    cmd->u.draw_multi_ext.stride = sizeof(*cmd->u.draw_multi_ext.vertex_info);
++   list_addtail(&cmd->cmd_link, &cmd_buffer->cmd_queue.cmds);
++   return;
++
++out_of_memory:
++   vk_command_buffer_set_error(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -319,14 +330,16 @@
+ {
+    VK_FROM_HANDLE(vk_command_buffer, cmd_buffer, commandBuffer);
+
++   if (!drawCount || !instanceCount)
++      return;
++
+    struct vk_cmd_queue_entry *cmd =
+       vk_zalloc(cmd_buffer->cmd_queue.alloc, sizeof(*cmd), 8,
+                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!cmd)
+-      return;
++      goto out_of_memory;
+
+    cmd->type = VK_CMD_DRAW_MULTI_INDEXED_EXT;
+-   list_addtail(&cmd->cmd_link, &cmd_buffer->cmd_queue.cmds);
+
+    cmd->u.draw_multi_indexed_ext.draw_count = drawCount;
+
+@@ -336,6 +349,8 @@
+          vk_zalloc(cmd_buffer->cmd_queue.alloc,
+                    sizeof(*cmd->u.draw_multi_indexed_ext.index_info) * drawCount, 8,
+                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (!cmd->u.draw_multi_indexed_ext.index_info)
++         goto free_command;
+
+       vk_foreach_multi_draw_indexed(draw, i, pIndexInfo, drawCount, stride) {
+          cmd->u.draw_multi_indexed_ext.index_info[i].firstIndex = draw->firstIndex;
+@@ -355,9 +370,20 @@
+                    sizeof(*cmd->u.draw_multi_indexed_ext.vertex_offset), 8,
+                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+
++      if (!cmd->u.draw_multi_indexed_ext.vertex_offset) {
++         vk_free(cmd_buffer->cmd_queue.alloc, cmd->u.draw_multi_indexed_ext.index_info);
++         goto free_command;
++      }
+       memcpy(cmd->u.draw_multi_indexed_ext.vertex_offset, pVertexOffset,
+              sizeof(*cmd->u.draw_multi_indexed_ext.vertex_offset));
+    }
++   list_addtail(&cmd->cmd_link, &cmd_buffer->cmd_queue.cmds);
++   return;
++
++free_command:
++   vk_free(cmd_buffer->cmd_queue.alloc, cmd);
++out_of_memory:
++   vk_command_buffer_set_error(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+ }
+
+ static void

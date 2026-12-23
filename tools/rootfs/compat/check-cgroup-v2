@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -eu
+
+if [ "$#" -eq 0 ]; then
+    test "$(findmnt -n -o FSTYPE /sys/fs/cgroup)" = cgroup2
+    controllers=$(cat /sys/fs/cgroup/cgroup.controllers)
+    printf 'UML_CGROUP_CONTROLLERS=%s\n' "$controllers"
+    for controller in cpu io memory pids; do
+        case " $controllers " in
+            *" $controller "*) ;;
+            *) printf 'UML_CGROUP_MISSING=%s\n' "$controller"; exit 1 ;;
+        esac
+    done
+    exec systemd-run --wait --pipe --quiet --collect \
+        -p CPUQuota=50% -p CPUQuotaPeriodSec=100ms -p IOAccounting=yes \
+        -p MemoryMax=64M -p TasksMax=4 /bin/sh "$(realpath "$0")" --service
+fi
+
+test "$#" -eq 1 && test "$1" = --service
+group=$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup)
+test -n "$group" && test "$group" != /
+control="/sys/fs/cgroup$group"
+grep -Fx '50000 100000' "$control/cpu.max"
+grep -Fx 67108864 "$control/memory.max"
+grep -Fx 4 "$control/pids.max"
+
+file=$(mktemp /root/.uml-cgroup-io.XXXXXX)
+trap 'rm -f -- "$file"' EXIT
+dd if=/dev/zero of="$file" bs=4096 count=32 oflag=direct,dsync status=none
+awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^wbytes=/) bytes += substr($i, 8) }
+     END { printf "UML_CGROUP_IO_WBYTES=%d\n", bytes; exit bytes < 131072 }' "$control/io.stat"
+printf '%s\n' UML_CGROUP_V2=pass

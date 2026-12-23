@@ -1,0 +1,97 @@
+diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
+index 5fe8606..49ea7a8 100644
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -1075,6 +1075,10 @@ vn_queue_submit(struct vn_queue_submission *submit)
+    return VK_SUCCESS;
+ }
+
++static VkResult
++vn_queue_submit_2_to_1(struct vn_device *dev, VkQueue queue,
++                       const VkSubmitInfo2 *submit, VkFence fence);
++
+ #include "vn_ordered_submit.inc"
+
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -1088,19 +1092,17 @@ vn_QueueSubmit(VkQueue queue,
+    vn_tls_set_async_pipeline_create();
+    struct vn_queue *vn_queue = vn_queue_from_handle(queue);
+    vn_wsi_flush(vn_queue);
++   if (VN_DEBUG(ORDERED_SUBMIT) && (VN_DEBUG(ORDERED_RECORD) || vn_queue->ordered_submit)) {
++      bool handled;
++      const VkResult result = vn_ordered_submit_legacy(vn_queue, submitCount, pSubmits, fence, &handled);
++      if (handled)
++         return result;
++   }
++
+    VkResult result = vn_ordered_submit_drain(vn_queue);
+    if (result != VK_SUCCESS)
+       return result;
+
+-   if (VN_DEBUG(ORDERED_RECORD)) {
+-      for (uint32_t i = 0; i < submitCount; i++) {
+-         for (uint32_t j = 0; j < pSubmits[i].commandBufferCount; j++) {
+-            if (vn_command_buffer_from_handle(pSubmits[i].pCommandBuffers[j])->builder.ordered_split)
+-               return VK_ERROR_FEATURE_NOT_PRESENT;
+-         }
+-      }
+-   }
+-
+    struct vn_queue_submission submit = {
+       .batch_type = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+       .queue_handle = queue,
+@@ -1137,7 +1139,14 @@ vn_queue_submit_2_to_1(struct vn_device *dev,
+                submit->signalSemaphoreInfoCount);
+    STACK_ARRAY(uint32_t, _signal_dev_indices,
+                submit->signalSemaphoreInfoCount);
+-   STACK_ARRAY(uint64_t, _signal_values, submit->waitSemaphoreInfoCount);
++   STACK_ARRAY(uint64_t, _signal_values, submit->signalSemaphoreInfoCount);
++
++   if (!_wait_sem_handles || !_wait_stages || !_wait_dev_indices || !_wait_values ||
++       !_cmd_handles || !_cmd_dev_indices || !_signal_sem_handles || !_signal_dev_indices ||
++       !_signal_values) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto out;
++   }
+
+    if (submit->flags & VK_SUBMIT_PROTECTED_BIT) {
+       _protected = (VkProtectedSubmitInfo){
+@@ -1149,11 +1158,12 @@ vn_queue_submit_2_to_1(struct vn_device *dev,
+    }
+
+    if (dev->device_mask > 1) {
+-      for (uint32_t i = 0; i < submit->waitSemaphoreInfoCount; i++) {
++      for (uint32_t i = 0; i < submit->waitSemaphoreInfoCount; i++)
+          _wait_dev_indices[i] = submit->pWaitSemaphoreInfos[i].deviceIndex;
++      for (uint32_t i = 0; i < submit->commandBufferInfoCount; i++)
+          _cmd_dev_indices[i] = submit->pCommandBufferInfos[i].deviceMask;
+-         _signal_dev_indices[i] = submit->pWaitSemaphoreInfos[i].deviceIndex;
+-      }
++      for (uint32_t i = 0; i < submit->signalSemaphoreInfoCount; i++)
++         _signal_dev_indices[i] = submit->pSignalSemaphoreInfos[i].deviceIndex;
+       _group = (VkDeviceGroupSubmitInfo){
+          .sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO,
+          .pNext = pnext,
+@@ -1230,6 +1240,7 @@ vn_queue_submit_2_to_1(struct vn_device *dev,
+       .fence_handle = fence_handle,
+    });
+
++out:
+    STACK_ARRAY_FINISH(_wait_sem_handles);
+    STACK_ARRAY_FINISH(_wait_stages);
+    STACK_ARRAY_FINISH(_wait_dev_indices);
+@@ -1280,11 +1291,12 @@ vn_QueueSubmit2(VkQueue _queue,
+
+       if (vn_ordered_submit_supported(queue, submitCount, pSubmits, fence)) {
+          if (!recorded && pSubmits->commandBufferInfoCount >= 2 &&
+-             pSubmits->waitSemaphoreInfoCount && pSubmits->signalSemaphoreInfoCount)
++             pSubmits->waitSemaphoreInfoCount && pSubmits->signalSemaphoreInfoCount &&
++             vn_ordered_signals_end_batch(pSubmits))
+             prefix_command_count = 1;
+          if (prefix_command_count || queue->ordered_submit)
+             return vn_ordered_submit_enqueue(queue, pSubmits, fence,
+-                                             prefix_command_count, recorded);
++                                             prefix_command_count, recorded, false);
+       } else if (recorded) {
+          return VK_ERROR_FEATURE_NOT_PRESENT;
+       }

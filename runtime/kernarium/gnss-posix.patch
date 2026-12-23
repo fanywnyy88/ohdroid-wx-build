@@ -1,0 +1,24 @@
+diff --git a/darwin/device/gnss/endpoint.hpp b/darwin/device/gnss/endpoint.hpp
+index ed96ec7fd85757ed975310d4c981ba958b19c0b6..6cfe9b71ac9fde954ff785f5e7a289981866bbe3 100644
+--- a/darwin/device/gnss/endpoint.hpp
++++ b/darwin/device/gnss/endpoint.hpp
+@@ -88,7 +88,7 @@ public:
+ 
+     /* The device's side. Every call below belongs to its thread. */
+ 
+-    /* A kqueue the transport polls: the epoch timer and the host's reports. */
++    /* One pollable descriptor for the epoch timer and the host's reports. */
+     [[nodiscard]] int eventDescriptor() const noexcept
+     {
+         return queue_.get();
+@@ -130,6 +130,10 @@ private:
+     };
+ 
+     uml::gpu::UniqueDescriptor queue_;
++    /* The two sources the descriptor polls: a report from the host and the
++     * epoch timer. */
++    uml::gpu::UniqueDescriptor report_;
++    uml::gpu::UniqueDescriptor timer_;
+     mutable std::mutex mutex_;
+     Clocks clocks_;
+     std::unique_ptr<FixSource> source_;

@@ -1,0 +1,10 @@
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -173,6 +173,7 @@
+   'vn_xfb_vertex.c',
+   'vn_int64.c',
+   'vn_tess_isoline.c',
++  'vn_tess_lower.c',
+   'vn_geometry_clip.c',
+   'vn_viewport.c',
+   'vn_viewport_lower.c',

@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Minimal native module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Minimal native entry ability"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "UML Minimal"
+    }
+  ]
+}

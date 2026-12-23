@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="app.hackeris.ohdroid.setupbranding"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="37" android:targetSdkVersion="37" />
+    <application android:hasCode="false" />
+    <overlay android:targetPackage="org.lineageos.setupwizard"
+        android:resourcesMap="@xml/branding"
+        android:isStatic="true"
+        android:priority="999" />
+</manifest>

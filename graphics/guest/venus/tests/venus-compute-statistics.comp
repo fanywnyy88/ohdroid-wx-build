@@ -1,0 +1,35 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#version 450
+
+#ifdef PRODUCE_ARGS
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 1, std430) buffer Indirect {
+    uvec4 commands[];
+} indirect_args;
+
+void main()
+{
+    indirect_args.commands[1] = uvec4(2, 1, 3, 0);
+    indirect_args.commands[2] = uvec4(0, 7, 7, 0);
+    indirect_args.commands[3] = uvec4(1, 1, 2, 0);
+}
+#else
+#ifdef VARIABLE_LOCAL_SIZE
+layout(local_size_x_id = 7, local_size_y = 2, local_size_z = 1) in;
+#else
+layout(local_size_x = 2, local_size_y = 3, local_size_z = 1) in;
+#endif
+
+layout(set = 0, binding = 0, std430) buffer Count {
+    uint total;
+} count;
+
+layout(push_constant) uniform Parameters {
+    uint increment;
+} parameters;
+
+void main()
+{
+    atomicAdd(count.total, parameters.increment);
+}
+#endif

@@ -1,0 +1,322 @@
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -44,6 +44,7 @@
+    { "xfb_streams", VN_DEBUG_XFB_STREAMS },
+    { "xfb_indirect", VN_DEBUG_XFB_INDIRECT },
+    { "ordered_submit", VN_DEBUG_ORDERED_SUBMIT },
++   { "ordered_record", VN_DEBUG_ORDERED_RECORD },
+    { "null_index", VN_DEBUG_NULL_INDEX },
+    { "load_none", VN_DEBUG_LOAD_NONE },
+    { "compute_statistics", VN_DEBUG_COMPUTE_STATISTICS },
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -148,6 +148,7 @@
+    VN_DEBUG_CLIPPING_INPUT = 1ull << 30,
+    VN_DEBUG_CLIPPING_OUTPUT = 1ull << 31,
+    VN_DEBUG_ORDERED_SUBMIT = 1ull << 32,
++   VN_DEBUG_ORDERED_RECORD = 1ull << 33,
+ };
+
+ enum vn_perf {
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -47,29 +47,48 @@
+ vn_cmd_xfb_flush_native_queries(VkCommandBuffer handle);
+ static void
+ vn_cmd_xfb_restart_rendering(VkCommandBuffer handle, const struct vn_xfb_capture *capture);
++static struct vn_command_buffer *
++vn_ordered_record_shadow(struct vn_command_buffer *cmd,
++                         VkCommandTypeEXT opcode, bool track_state);
++static void
++vn_ordered_record_flush_query(VkCommandBuffer handle);
+ static void
+ vn_cmd_xfb_before_transfer(VkCommandBuffer handle);
+ static void
+ vn_cmd_xfb_publish_transfer(VkCommandBuffer handle);
+
+-#define VN_CMD_EMIT_RAW(cmd_name, commandBuffer, track_state, ...)               \
+-   do {                                                                      \
+-      struct vn_command_buffer *_cmd =                                       \
+-         vn_command_buffer_from_handle(commandBuffer);                       \
+-      const size_t _cmd_size =                                               \
+-         vn_sizeof_##cmd_name(commandBuffer, ##__VA_ARGS__);                 \
+-                                                                             \
+-      if (likely(vn_cs_encoder_reserve(&_cmd->cs, _cmd_size))) {             \
+-         const void *_start = _cmd->cs.cur;                                  \
+-         vn_encode_##cmd_name(&_cmd->cs, 0, commandBuffer, ##__VA_ARGS__);   \
+-         if (track_state)                                                    \
+-            vn_bcn_save_state(_cmd, _start, _cmd->cs.cur - _start);           \
+-      } else {                                                               \
+-         _cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INVALID;         \
+-      }                                                                      \
+-                                                                             \
+-      if (unlikely(VN_PERF(NO_CMD_BATCHING)))                                \
+-         vn_cmd_submit(_cmd);                                                \
++#define VN_CMD_EMIT_RAW(cmd_name, commandBuffer, track_state, ...)             \
++   do {                                                                        \
++      struct vn_command_buffer *_cmd =                                         \
++         vn_command_buffer_from_handle(commandBuffer);                         \
++      const VkCommandBuffer _target = _cmd->builder.ordered_split              \
++         ? _cmd->ordered_suffix : commandBuffer;                               \
++      const size_t _cmd_size =                                                 \
++         vn_sizeof_##cmd_name(_target, ##__VA_ARGS__);                         \
++                                                                               \
++      if (likely(vn_cs_encoder_reserve(&_cmd->cs, _cmd_size))) {               \
++         const void *_start = _cmd->cs.cur;                                    \
++         vn_encode_##cmd_name(&_cmd->cs, 0, _target, ##__VA_ARGS__);           \
++         if (track_state)                                                      \
++            vn_bcn_save_state(_cmd, _start, _cmd->cs.cur - _start);            \
++         if (unlikely(_cmd->builder.ordered_record)) {                         \
++            struct vn_command_buffer *_shadow = vn_ordered_record_shadow(      \
++               _cmd, VK_COMMAND_TYPE_##cmd_name##_EXT, track_state);           \
++            if (_shadow) {                                                     \
++               if (vn_cs_encoder_reserve(&_shadow->cs, _cmd_size))             \
++                  vn_encode_##cmd_name(&_shadow->cs, 0, _cmd->ordered_suffix,  \
++                                       ##__VA_ARGS__);                         \
++               else                                                            \
++                  vk_command_buffer_set_error(&_cmd->base.vk,                  \
++                                              VK_ERROR_OUT_OF_HOST_MEMORY);    \
++            }                                                                  \
++         }                                                                     \
++      } else {                                                                 \
++         _cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INVALID;           \
++      }                                                                        \
++                                                                               \
++      if (unlikely(VN_PERF(NO_CMD_BATCHING)))                                  \
++         vn_cmd_submit(_cmd);                                                  \
+    } while (0)
+
+ static void
+@@ -96,6 +115,8 @@
+ #define VN_CMD_EMIT(cmd_name, commandBuffer, track_state, ...)               \
+    do {                                                                      \
+       vn_cmd_flush_xfb_order(commandBuffer);                                  \
++      if (unlikely(vn_command_buffer_from_handle(commandBuffer)->builder.ordered_query_pool))       \
++         vn_ordered_record_flush_query(commandBuffer);                                              \
+       VN_CMD_EMIT_RAW(cmd_name, commandBuffer, track_state, ##__VA_ARGS__);    \
+    } while (0)
+
+@@ -860,6 +881,11 @@
+                             &cmd->builder.pending_statistics, head)
+       vk_free(&cmd->base.vk.pool->alloc, entry);
+    vn_bcn_cmd_reset(cmd);
++   if (release_resources && cmd->ordered_indirect) {
++      struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++      vn_feedback_buffer_destroy(dev, cmd->ordered_indirect, &cmd->base.vk.pool->alloc);
++      cmd->ordered_indirect = NULL;
++   }
+    vn_cs_encoder_reset(&cmd->cs);
+
+    cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INITIAL;
+@@ -1041,6 +1067,8 @@
+       if (!cmd)
+          continue;
+
++      if (cmd->ordered_suffix)
++         vn_FreeCommandBuffers(device, commandPool, 1, &cmd->ordered_suffix);
+       vn_cmd_reset(cmd, true);
+       vn_cs_encoder_fini(&cmd->cs);
+       vn_command_buffer_base_fini(&cmd->base);
+@@ -1060,6 +1088,8 @@
+    vn_cmd_reset(cmd, flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
+
+    vn_async_vkResetCommandBuffer(dev->primary_ring, commandBuffer, flags);
++   if (cmd->ordered_suffix)
++      return vn_ResetCommandBuffer(cmd->ordered_suffix, flags);
+
+    return VK_SUCCESS;
+ }
+@@ -1193,6 +1223,11 @@
+    }
+    cmd->builder.is_simultaneous =
+       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
++   cmd->builder.ordered_record = VN_DEBUG(ORDERED_RECORD) && VN_DEBUG(ORDERED_SUBMIT) &&
++      dev->has_sync2 && !cmd->ordered_internal && !pBeginInfo->pNext &&
++      !dev->bcn && !dev->vertex_replay && !dev->xfb && !dev->blend && !dev->viewport_remap &&
++      !dev->compute_statistics && cmd->base.vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++      !(pBeginInfo->flags & ~VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+
+    vn_encode_vkBeginCommandBuffer(&cmd->cs, 0, commandBuffer, pBeginInfo);
+
+@@ -1254,6 +1289,8 @@
+    vn_cs_encoder_reset(&cmd->cs);
+ }
+
++#include "vn_ordered_record.inc"
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_EndCommandBuffer(VkCommandBuffer commandBuffer)
+ {
+@@ -1281,19 +1318,23 @@
+    if (cmd->base.vk.state != MESA_VK_COMMAND_BUFFER_STATE_RECORDING)
+       return vn_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+-   cmd_size = vn_sizeof_vkEndCommandBuffer(commandBuffer);
++   const VkCommandBuffer target = cmd->builder.ordered_split
++      ? cmd->ordered_suffix : commandBuffer;
++   cmd_size = vn_sizeof_vkEndCommandBuffer(target);
+    if (!vn_cs_encoder_reserve(&cmd->cs, cmd_size)) {
+       cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INVALID;
+       return vn_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+
+-   vn_encode_vkEndCommandBuffer(&cmd->cs, 0, commandBuffer);
++   vn_encode_vkEndCommandBuffer(&cmd->cs, 0, target);
+
+    vn_cmd_submit(cmd);
+    if (cmd->base.vk.state == MESA_VK_COMMAND_BUFFER_STATE_INVALID)
+       return vn_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+    cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
++   if (cmd->builder.ordered_split)
++      vn_command_buffer_from_handle(target)->base.vk.state = cmd->base.vk.state;
+
+    return VK_SUCCESS;
+ }
+@@ -2197,7 +2238,8 @@
+    cmd->builder.xfb_suspending = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
+
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+-   cmd->xfb.can_restart_rendering = (dev->xfb || dev->vertex_replay || dev->compute_statistics || dev->xfb_byte_count_pipeline) &&
++   cmd->xfb.can_restart_rendering = (dev->xfb || dev->vertex_replay ||
++      dev->compute_statistics || dev->xfb_byte_count_pipeline || cmd->builder.ordered_record) &&
+       vn_xfb_prepare_rendering(&cmd->xfb, pRenderingInfo);
+    VN_CMD_ENQUEUE(vkCmdBeginRendering, commandBuffer, pRenderingInfo);
+ }
+@@ -2718,6 +2760,8 @@
+                           uint32_t drawCount,
+                           uint32_t stride)
+ {
++   if (VN_DEBUG(ORDERED_RECORD))
++      vn_ordered_record_split(commandBuffer, buffer, offset, drawCount);
+    const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = drawCount,
+       .stride = stride, .indexed = true };
+    if (!vn_cmd_prepare_fragment_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer)))
+@@ -3496,7 +3540,14 @@
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return;
+    }
+-   ++cmd->blend.active_queries;
++   if (++cmd->blend.active_queries == 1 && cmd->builder.ordered_record &&
++       !cmd->builder.ordered_split && cmd->xfb.can_restart_rendering &&
++       vn_query_pool_from_handle(queryPool)->type == VK_QUERY_TYPE_OCCLUSION) {
++      cmd->builder.ordered_query_pool = queryPool;
++      cmd->builder.ordered_query = query;
++      cmd->builder.ordered_query_flags = flags;
++      return;
++   }
+    VN_CMD_ENQUEUE(vkCmdBeginQuery, commandBuffer, queryPool, query, flags);
+ }
+
+@@ -3523,6 +3574,8 @@
+                     bool copy)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(cmd_handle);
++   if (cmd->builder.ordered_split)
++      cmd = vn_command_buffer_from_handle(cmd->ordered_suffix);
+    struct vn_command_pool *cmd_pool = vn_cmd_pool(cmd);
+    struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+    struct vn_query_pool *query_pool = vn_query_pool_from_handle(pool_handle);
+@@ -3819,6 +3872,7 @@
+    if (cmd->blend.active_queries)
+       --cmd->blend.active_queries;
+
++   vn_ordered_record_flush_query(handle);
+    vn_cmd_flush_xfb_order(handle);
+    if (xfb->active && !stream &&
+        vn_query_pool_from_handle(pool)->type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+@@ -4059,6 +4113,7 @@
+    VN_CMD_ENQUEUE(vkCmdExecuteCommands, commandBuffer, commandBufferCount,
+                   pCommandBuffers);
+
++   primary_cmd->builder.ordered_record = false;
+    primary_cmd->builder.local_invocations = 0;
+    primary_cmd->builder.assembly_pipeline = NULL;
+    primary_cmd->builder.statistics_fragment_bound = false;
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -101,6 +101,12 @@
+    struct list_head xfb_native_results;
+    bool xfb_suspending;
+    struct vn_xfb_order xfb_order;
++   bool ordered_record;
++   bool ordered_shadow_begun;
++   bool ordered_split;
++   VkQueryPool ordered_query_pool;
++   uint32_t ordered_query;
++   VkQueryControlFlags ordered_query_flags;
+ };
+
+ struct vn_query_feedback_cmd;
+@@ -127,6 +133,10 @@
+    struct vn_command_buffer_builder builder;
+
+    struct vn_query_feedback_cmd *linked_qfb_cmd;
++
++   VkCommandBuffer ordered_suffix;
++   struct vn_feedback_buffer *ordered_indirect;
++   bool ordered_internal;
+ };
+ VK_DEFINE_HANDLE_CASTS(vn_command_buffer,
+                        base.vk.base,
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -1092,6 +1092,15 @@
+    if (result != VK_SUCCESS)
+       return result;
+
++   if (VN_DEBUG(ORDERED_RECORD)) {
++      for (uint32_t i = 0; i < submitCount; i++) {
++         for (uint32_t j = 0; j < pSubmits[i].commandBufferCount; j++) {
++            if (vn_command_buffer_from_handle(pSubmits[i].pCommandBuffers[j])->builder.ordered_split)
++               return VK_ERROR_FEATURE_NOT_PRESENT;
++         }
++      }
++   }
++
+    struct vn_queue_submission submit = {
+       .batch_type = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+       .queue_handle = queue,
+@@ -1251,16 +1260,33 @@
+    vn_wsi_flush(queue);
+
+    if (VN_DEBUG(ORDERED_SUBMIT) && dev->has_sync2) {
++      const struct vn_command_buffer *recorded = NULL;
++      uint32_t prefix_command_count = 0;
++      if (VN_DEBUG(ORDERED_RECORD)) {
++         for (uint32_t i = 0; i < submitCount; i++) {
++            const VkSubmitInfo2 *batch = &pSubmits[i];
++            for (uint32_t j = 0; j < batch->commandBufferInfoCount; j++) {
++               const struct vn_command_buffer *cmd =
++                  vn_command_buffer_from_handle(batch->pCommandBufferInfos[j].commandBuffer);
++               if (!cmd->builder.ordered_split)
++                  continue;
++               if (recorded || submitCount != 1)
++                  return VK_ERROR_FEATURE_NOT_PRESENT;
++               recorded = cmd;
++               prefix_command_count = j + 1;
++            }
++         }
++      }
++
+       if (vn_ordered_submit_supported(queue, submitCount, pSubmits, fence)) {
+-         /* The controlled probe provides the command buffer boundary and a
+-          * timeline wait in front of it. Other submissions on this queue
+-          * must be published only after the deferred suffix.
+-          */
+-         const bool split = pSubmits->commandBufferInfoCount >= 2 &&
+-                            pSubmits->waitSemaphoreInfoCount &&
+-                            pSubmits->signalSemaphoreInfoCount;
+-         if (split || queue->ordered_submit)
+-            return vn_ordered_submit_enqueue(queue, pSubmits, fence, split);
++         if (!recorded && pSubmits->commandBufferInfoCount >= 2 &&
++             pSubmits->waitSemaphoreInfoCount && pSubmits->signalSemaphoreInfoCount)
++            prefix_command_count = 1;
++         if (prefix_command_count || queue->ordered_submit)
++            return vn_ordered_submit_enqueue(queue, pSubmits, fence,
++                                             prefix_command_count, recorded);
++      } else if (recorded) {
++         return VK_ERROR_FEATURE_NOT_PRESENT;
+       }
+       result = vn_ordered_submit_drain(queue);
+       if (result != VK_SUCCESS)

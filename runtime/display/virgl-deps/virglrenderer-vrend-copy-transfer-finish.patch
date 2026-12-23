@@ -1,0 +1,19 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -10859,6 +10859,16 @@
+
+       if (need_temp)
+          free(data);
++
++      /* A copy transfer writes into a texture that draws queued ahead of it
++       * may still be sampling. GL orders the upload before any later draw,
++       * but the OHOS GLES driver can execute the following draw against the
++       * pre-upload texture: a failure frame sampled one freshly uploaded glyph
++       * cell and missed its same-submit neighbour, while the atlas held both
++       * afterwards. The guest marks these transfers synchronized; finish the
++       * upload before returning so the next draw cannot race it. */
++      if (info->synchronized)
++         glFinish();
+    }
+    return 0;
+ }

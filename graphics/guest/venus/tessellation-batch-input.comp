@@ -1,0 +1,46 @@
+/* SPDX-License-Identifier: MIT */
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VN_TESS_GLSL
+#include "vn_tess_batch_layout.h"
+
+/* The control kernel consumes one vec4 per input control point. The
+ * application vertex format for this pipeline is R32G32B32_SFLOAT.
+ */
+layout(local_size_x = VN_TESS_FIXTURE_CONTROL_POINTS) in;
+layout(set = 0, binding = 0, std430) buffer TessellationData {
+    vec4 points[];
+} tessellation;
+layout(set = 0, binding = 2, std430) readonly buffer DrawInput {
+    uint arguments[5];
+    uint dispatch[3];
+    uint indices[VN_TESS_INPUT_INDICES / 2];
+    uint vertices[];
+} input_data;
+layout(push_constant) uniform Parameters {
+    uint flush_denorm;
+} params;
+
+float load_component(uint component)
+{
+    uint bits = input_data.vertices[component];
+    if (params.flush_denorm != 0 && (bits & 0x7f800000u) == 0)
+        bits &= 0x80000000u;
+    return uintBitsToFloat(bits);
+}
+
+void main()
+{
+    const uint lane = gl_LocalInvocationIndex;
+    const uint patch_index = gl_WorkGroupID.x;
+    const uint patches_per_instance = input_data.arguments[0] / VN_TESS_FIXTURE_CONTROL_POINTS;
+    const uint index = input_data.arguments[2] + (patch_index % patches_per_instance) * VN_TESS_FIXTURE_CONTROL_POINTS + lane;
+    const uint index_pair = input_data.indices[index / 2];
+    const uint vertex = ((index_pair >> ((index % 2) * 16)) & 0xffffu) + input_data.arguments[3];
+    const uint component = vertex * 3;
+    tessellation.points[patch_index * VN_TESS_FIXTURE_CONTROL_POINTS + lane] = vec4(
+        load_component(component),
+        load_component(component + 1),
+        load_component(component + 2),
+        0.0);
+}

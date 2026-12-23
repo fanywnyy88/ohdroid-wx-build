@@ -1,0 +1,21 @@
+# Kernarium 538de0dddaa0af5779bfbf7bb8e12e0938c3389a tests/integration/ltp/verified-tests.tsv
+# scenario test essential-kconfig
+syscalls fork01 -
+syscalls clone301 PID_NS
+syscalls wait401 -
+syscalls rt_sigaction01 -
+syscalls mmap01 MMU
+syscalls mmap04 MMU
+syscalls mremap01 MMU
+syscalls mprotect01 MMU
+syscalls futex_wait01 FUTEX
+syscalls futex_wait03 FUTEX
+syscalls timerfd01 TIMERFD
+syscalls pipe01 -
+syscalls socketpair01 UNIX
+syscalls epoll_wait01 EPOLL
+syscalls memfd_create01 MEMFD_CREATE
+syscalls shmat02 SYSVIPC
+syscalls openat01 -
+syscalls rename01 BLK_DEV_LOOP
+syscalls ftruncate01 -

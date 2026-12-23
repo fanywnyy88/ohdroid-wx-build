@@ -1,0 +1,134 @@
+diff --git a/src/bcn_layer.cpp b/src/bcn_layer.cpp
+index fdd7cc5..c4fbc13 100644
+--- a/src/bcn_layer.cpp
++++ b/src/bcn_layer.cpp
+@@ -8 +8 @@
+-#include <cmath>
++#include <algorithm>
+@@ -209 +209,2 @@ BCnLayer_DestroyInstance(VkInstance instance,
+-	VkLayerInstanceDispatchTable table = instanceDispatch[GetKey(instance)];
++	const auto key = GetKey(instance);
++	VkLayerInstanceDispatchTable table = instanceDispatch[key];
+@@ -211,2 +212,2 @@ BCnLayer_DestroyInstance(VkInstance instance,
+-	instanceMap.erase(GetKey(instance));
+-	instanceDispatch.erase(GetKey(instance));
++	instanceMap.erase(key);
++	instanceDispatch.erase(key);
+@@ -267,0 +269,39 @@ BCnLayer_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
++static void get_emulated_image_limits(const VkPhysicalDeviceLimits& limits,
++                                     VkImageType type, VkImageTiling tiling,
++                                     VkImageCreateFlags flags, VkImageFormatProperties& properties)
++{
++    switch (type) {
++        case VK_IMAGE_TYPE_1D:
++            properties.maxExtent = { limits.maxImageDimension1D, 1, 1 };
++            break;
++        case VK_IMAGE_TYPE_2D: {
++            const uint32_t size = (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)
++                ? limits.maxImageDimensionCube : limits.maxImageDimension2D;
++            properties.maxExtent = { size, size, 1 };
++            break;
++        }
++        case VK_IMAGE_TYPE_3D:
++            properties.maxExtent = { limits.maxImageDimension3D,
++                                     limits.maxImageDimension3D,
++                                     limits.maxImageDimension3D };
++            break;
++        default:
++            // The loader only supplies valid VkImageType enumerators.
++            properties.maxExtent = {};
++            break;
++    }
++
++    properties.maxMipLevels = 1;
++    if (tiling == VK_IMAGE_TILING_OPTIMAL && !(flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)) {
++        auto extent = std::max(properties.maxExtent.width,
++                              std::max(properties.maxExtent.height, properties.maxExtent.depth));
++        for (; extent > 1; extent >>= 1)
++            ++properties.maxMipLevels;
++    }
++
++    properties.maxArrayLayers = (tiling == VK_IMAGE_TILING_LINEAR || type == VK_IMAGE_TYPE_3D)
++        ? 1 : limits.maxImageArrayLayers;
++    properties.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
++    properties.maxResourceSize = 562949953421312;
++}
++
+@@ -307,36 +347 @@ BCnLayer_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice physicalDevice,
+-   			if (type & VK_IMAGE_TYPE_1D) {
+-   				pImageFormatProperties->maxExtent.width = props2.properties.limits.maxImageDimension1D;
+-   			    pImageFormatProperties->maxExtent.height = 1;
+-   			    pImageFormatProperties->maxExtent.depth = 1;
+-   			}
+-   			if (type & VK_IMAGE_TYPE_2D) {
+-   				if (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) {
+-   			    	pImageFormatProperties->maxExtent.width = props2.properties.limits.maxImageDimensionCube;
+-   			        pImageFormatProperties->maxExtent.height = props2.properties.limits.maxImageDimensionCube;
+-   			    }
+-   			    else {
+-   			    	pImageFormatProperties->maxExtent.width = props2.properties.limits.maxImageDimension2D;
+-   			        pImageFormatProperties->maxExtent.height = props2.properties.limits.maxImageDimension2D;
+-   			    }
+-   			    pImageFormatProperties->maxExtent.depth = 1;
+-   			}
+-   			if (type & VK_IMAGE_TYPE_3D) {
+-   			         pImageFormatProperties->maxExtent.width = props2.properties.limits.maxImageDimension3D;
+-   			         pImageFormatProperties->maxExtent.height = props2.properties.limits.maxImageDimension3D;
+-   			         pImageFormatProperties->maxExtent.depth = props2.properties.limits.maxImageDimension3D;
+-   			}
+-   			if (tiling & VK_IMAGE_TILING_LINEAR ||
+-   			    tiling & VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+-   			    flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)
+-   				pImageFormatProperties->maxMipLevels = 1;
+-   			else
+-   				pImageFormatProperties->maxMipLevels = log2(pImageFormatProperties->maxExtent.width > pImageFormatProperties->maxExtent.height ? pImageFormatProperties->maxExtent.width :  pImageFormatProperties->maxExtent.height);
+-
+-   			if (tiling & VK_IMAGE_TILING_LINEAR ||
+-   			    ((tiling & VK_IMAGE_TILING_OPTIMAL) && type & VK_IMAGE_TYPE_3D))
+-   				pImageFormatProperties->maxArrayLayers = 1;
+-   			else
+-   			    pImageFormatProperties->maxArrayLayers = props2.properties.limits.maxImageArrayLayers;
+-
+-   			pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+-   			pImageFormatProperties->maxResourceSize = 562949953421312;
++            get_emulated_image_limits(props2.properties.limits, type, tiling, flags, *pImageFormatProperties);
+@@ -387,36 +392,3 @@ BCnLayer_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice
+-   			if (pImageFormatInfo->type & VK_IMAGE_TYPE_1D) {
+-   				pImageFormatProperties->imageFormatProperties.maxExtent.width = props2.properties.limits.maxImageDimension1D;
+-   				pImageFormatProperties->imageFormatProperties.maxExtent.height = 1;
+-   				pImageFormatProperties->imageFormatProperties.maxExtent.depth = 1;
+-   			}
+-   			if (pImageFormatInfo->type & VK_IMAGE_TYPE_2D) {
+-   				if (pImageFormatInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) {
+-   			    	pImageFormatProperties->imageFormatProperties.maxExtent.width = props2.properties.limits.maxImageDimensionCube;
+-   			        pImageFormatProperties->imageFormatProperties.maxExtent.height = props2.properties.limits.maxImageDimensionCube;
+-   			    }
+-   			    else {
+-   			        pImageFormatProperties->imageFormatProperties.maxExtent.width = props2.properties.limits.maxImageDimension2D;
+-   			        pImageFormatProperties->imageFormatProperties.maxExtent.height = props2.properties.limits.maxImageDimension2D;
+-   			    }
+-   			    pImageFormatProperties->imageFormatProperties.maxExtent.depth = 1;
+-   			}
+-   			if (pImageFormatInfo->type & VK_IMAGE_TYPE_3D) {
+-   				pImageFormatProperties->imageFormatProperties.maxExtent.width = props2.properties.limits.maxImageDimension3D;
+-   			    pImageFormatProperties->imageFormatProperties.maxExtent.height = props2.properties.limits.maxImageDimension3D;
+-   			    pImageFormatProperties->imageFormatProperties.maxExtent.depth = props2.properties.limits.maxImageDimension3D;
+-   			}
+-   			if (pImageFormatInfo->tiling & VK_IMAGE_TILING_LINEAR ||
+-   			    pImageFormatInfo->tiling & VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+-   			    pImageFormatInfo->flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)
+-   				pImageFormatProperties->imageFormatProperties.maxMipLevels = 1;
+-   			else
+-   			    pImageFormatProperties->imageFormatProperties.maxMipLevels = log2(pImageFormatProperties->imageFormatProperties.maxExtent.width > pImageFormatProperties->imageFormatProperties.maxExtent.height ? pImageFormatProperties->imageFormatProperties.maxExtent.width :  pImageFormatProperties->imageFormatProperties.maxExtent.height);
+-
+-   			if (pImageFormatInfo->tiling & VK_IMAGE_TILING_LINEAR ||
+-   			    ((pImageFormatInfo->tiling & VK_IMAGE_TILING_OPTIMAL) && pImageFormatInfo->type & VK_IMAGE_TYPE_3D))
+-   				pImageFormatProperties->imageFormatProperties.maxArrayLayers = 1;
+-   			else
+-   				pImageFormatProperties->imageFormatProperties.maxArrayLayers = props2.properties.limits.maxImageArrayLayers;
+-
+-   			pImageFormatProperties->imageFormatProperties.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+-   			pImageFormatProperties->imageFormatProperties.maxResourceSize = 562949953421312;
++            get_emulated_image_limits(props2.properties.limits, pImageFormatInfo->type,
++                                     pImageFormatInfo->tiling, pImageFormatInfo->flags,
++                                     pImageFormatProperties->imageFormatProperties);

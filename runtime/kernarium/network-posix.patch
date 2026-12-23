@@ -1,0 +1,663 @@
+diff --git a/darwin/device/network/slirp/dns_frames.cpp b/darwin/device/network/slirp/dns_frames.cpp
+index af1e6cef3e711118c8531a5e87b3b4791784dc91..bebabc776553c1759b71391ada1c1c2b9f338272 100644
+--- a/darwin/device/network/slirp/dns_frames.cpp
++++ b/darwin/device/network/slirp/dns_frames.cpp
+@@ -125,8 +125,8 @@ std::vector<std::uint8_t> ip_frame(const Endpoints &endpoints,
+ 				   std::uint16_t identification)
+ {
+ 	std::vector<std::uint8_t> frame(ethernet_header + 20 + transport_length);
+-	std::ranges::copy(endpoints.guest_mac, frame.begin());
+-	std::ranges::copy(slirp_mac, frame.begin() + 6);
++	std::copy(endpoints.guest_mac.begin(), endpoints.guest_mac.end(), frame.begin());
++	std::copy(slirp_mac.begin(), slirp_mac.end(), frame.begin() + 6);
+ 	write16(frame, 12, ethertype_ipv4);
+ 	auto *ip = frame.data() + ethernet_header;
+ 	ip[0] = 0x45;
+@@ -136,8 +136,8 @@ std::vector<std::uint8_t> ip_frame(const Endpoints &endpoints,
+ 	write16(frame, ethernet_header + 6, 0x4000); /* DF */
+ 	ip[8] = 64;
+ 	ip[9] = protocol;
+-	std::ranges::copy(endpoints.server_address, ip + 12);
+-	std::ranges::copy(endpoints.guest_address, ip + 16);
++	std::copy(endpoints.server_address.begin(), endpoints.server_address.end(), ip + 12);
++	std::copy(endpoints.guest_address.begin(), endpoints.guest_address.end(), ip + 16);
+ 	write16(frame, ethernet_header + 10,
+ 		fold(sum16({ip, 20}, 0)));
+ 	return frame;
+@@ -351,7 +351,7 @@ std::vector<std::uint8_t> udp_reply_frame(const Endpoints &endpoints,
+ 	write16(frame, udp, endpoints.server_port);
+ 	write16(frame, udp + 2, endpoints.guest_port);
+ 	write16(frame, udp + 4, static_cast<std::uint16_t>(8 + payload.size()));
+-	std::ranges::copy(payload, frame.begin() + udp + 8);
++	std::copy(payload.begin(), payload.end(), frame.begin() + udp + 8);
+ 	std::uint16_t checksum = transport_checksum(
+ 		endpoints.server_address, endpoints.guest_address, protocol_udp,
+ 		{frame.data() + udp, 8 + payload.size()});
+@@ -397,7 +397,7 @@ std::vector<std::uint8_t> icmp_unreachable_frame(const Classified &datagram,
+ 	const std::size_t icmp = ethernet_header + 20;
+ 	frame[icmp] = icmp_destination_unreachable;
+ 	frame[icmp + 1] = icmp_port_unreachable;
+-	std::ranges::copy(datagram.quote, frame.begin() + icmp + 8);
++	std::copy(datagram.quote.begin(), datagram.quote.end(), frame.begin() + icmp + 8);
+ 	write16(frame, icmp + 2,
+ 		fold(sum16({frame.data() + icmp, length}, 0)));
+ 	return frame;
+diff --git a/darwin/device/network/slirp/dns_resolver.cpp b/darwin/device/network/slirp/dns_resolver.cpp
+index 48451050980d210cc0d45e442924a59cf618b21c..0587c096339a8f3c13ff34d695360ca85e323330 100644
+--- a/darwin/device/network/slirp/dns_resolver.cpp
++++ b/darwin/device/network/slirp/dns_resolver.cpp
+@@ -407,8 +407,8 @@ void HostResolver::handle(std::optional<dns::Endpoints> datagram,
+ 	}
+ 	/* A stub that retransmits from the same socket asks once. */
+ 	if (datagram) {
+-		const auto duplicate = std::ranges::any_of(
+-			pending_, [&](const auto &pending) {
++		const auto duplicate = std::any_of(
++			pending_.begin(), pending_.end(), [&](const auto &pending) {
+ 				return pending->datagram &&
+ 					pending->datagram->guest_port ==
+ 						datagram->guest_port &&
+diff --git a/darwin/device/network/slirp/event_loop.cpp b/darwin/device/network/slirp/event_loop.cpp
+index c9f2e08a9b4229e27210cc87f7c0643df52ef49c..25e65296203c2103c9ad22acd83ced725c85cfa8 100644
+--- a/darwin/device/network/slirp/event_loop.cpp
++++ b/darwin/device/network/slirp/event_loop.cpp
+@@ -99,8 +99,8 @@ void SlirpProvider::timer_free_callback(void *timer, void *opaque) noexcept
+ 	auto *emulator = from_opaque(opaque);
+ 	if (emulator == nullptr)
+ 		return;
+-	const auto match = std::ranges::find_if(
+-		emulator->timers_, [timer](const auto &candidate) {
++	const auto match = std::find_if(
++		emulator->timers_.begin(), emulator->timers_.end(), [timer](const auto &candidate) {
+ 			return candidate.get() == timer;
+ 		});
+ 	if (match != emulator->timers_.end())
+@@ -140,9 +140,13 @@ void SlirpProvider::register_poll_socket(
+ 	 * adb server dropping its transport while the guest restarts is enough to
+ 	 * kill the process. The signal's disposition belongs to whoever runs the
+ 	 * guest, so the socket says it wants EPIPE instead. */
++#ifdef SO_NOSIGPIPE
+ 	const int enabled = 1;
+ 	(void)setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled,
+ 			 sizeof(enabled));
++#else
++	(void)descriptor;
++#endif
+ }
+ 
+ void SlirpProvider::unregister_poll_socket(
+@@ -204,8 +208,8 @@ void SlirpProvider::handle_expired_timers() noexcept
+ {
+ 	for (;;) {
+ 		const auto now_ms = monotonic_nanoseconds() / 1'000'000;
+-		const auto match = std::ranges::find_if(
+-			timers_, [now_ms](const auto &timer) {
++		const auto match = std::find_if(
++			timers_.begin(), timers_.end(), [now_ms](const auto &timer) {
+ 				return timer->expires_ms >= 0 &&
+ 					timer->expires_ms <= now_ms;
+ 			});
+@@ -366,13 +370,13 @@ void SlirpProvider::reset_flows_on_lost_addresses() noexcept
+ 		address_reset_hold_.reported(true, true, host_clock_now());
+ }
+ 
+-void SlirpProvider::event_loop(std::stop_token stop_token) noexcept
++void SlirpProvider::event_loop() noexcept
+ {
+ 	PollState state{.provider = this};
+ 	/* The wake pipe keeps index 0, which SLiRP is never handed. Clearing
+ 	 * keeps the capacity, so the wake entry never allocates after this. */
+ 	state.descriptors.reserve(64);
+-	while (!stop_token.stop_requested()) {
++	while (!stopping_.load(std::memory_order_acquire)) {
+ 		process_forward_requests();
+ 		std::uint32_t timeout = 1000;
+ #if UML_SLIRP_TESTING
+@@ -399,7 +403,7 @@ void SlirpProvider::event_loop(std::stop_token stop_token) noexcept
+ 				      buffer.size()) > 0)
+ 				;
+ 		}
+-		if (stop_token.stop_requested())
++		if (stopping_.load(std::memory_order_acquire))
+ 			break;
+ 		{
+ 			/* Revocation and the use of pending events share a commit
+diff --git a/darwin/device/network/slirp/frame_queue.cpp b/darwin/device/network/slirp/frame_queue.cpp
+index fdeaebc6f63bcd6b93a160bca85ec9ba8c19e822..4aec7fa94a8c9ff449adce67b5bc4a88122c3881 100644
+--- a/darwin/device/network/slirp/frame_queue.cpp
++++ b/darwin/device/network/slirp/frame_queue.cpp
+@@ -59,7 +59,7 @@ slirp_ssize_t SlirpProvider::enqueue_received(
+ 		return 0;
+ 	auto &destination = receive_ring_[receive_head_];
+ 	destination.length = frame.size();
+-	std::ranges::copy(frame, destination.data.begin());
++	std::copy(frame.begin(), frame.end(), destination.data.begin());
+ 	receive_head_ = next;
+ 	if (receive_pipe_[1].get() >= 0) {
+ 		const std::byte value{1};
+@@ -81,7 +81,7 @@ void SlirpProvider::process_transmit_queue() noexcept
+ 				return;
+ 			const auto &source = transmit_ring_[transmit_tail_];
+ 			length = source.length;
+-			std::ranges::copy_n(source.data.begin(), length,
++			std::copy_n(source.data.begin(), length,
+ 					   frame.begin());
+ 			transmit_tail_ = (transmit_tail_ + 1) % ring_size;
+ 			if (transmit_space_waiters_ != 0)
+@@ -200,11 +200,15 @@ bool SlirpProvider::answer_locally(std::span<const std::byte> frame) noexcept
+ 	case dns::FrameAction::pass:
+ 		return false;
+ 	case dns::FrameAction::query:
++#ifdef __OHOS__
++		return false;
++#else
+ 		try {
+ 			resolver_.submit(classified.endpoints, classified.payload);
+ 		} catch (...) {
+ 		}
+ 		return true;
++#endif
+ 	case dns::FrameAction::reset:
+ 		try {
+ 			const auto reset = dns::tcp_reset_frame(
+@@ -265,7 +269,7 @@ int SlirpProvider::read(std::span<std::byte> buffer)
+ 		length = source.length;
+ 		if (length > buffer.size())
+ 			return -EMSGSIZE;
+-		std::ranges::copy_n(source.data.begin(), length, buffer.begin());
++		std::copy_n(source.data.begin(), length, buffer.begin());
+ 		receive_tail_ = (receive_tail_ + 1) % ring_size;
+ 		/* stop() drains this notification channel under receive_mutex_. Keep
+ 		 * dequeue and notification consumption in one ownership interval so
+@@ -322,7 +326,7 @@ int SlirpProvider::write(std::span<const std::byte> frame)
+ 		const auto next = (transmit_head_ + 1) % ring_size;
+ 		auto &destination = transmit_ring_[transmit_head_];
+ 		destination.length = frame.size();
+-		std::ranges::copy(frame, destination.data.begin());
++		std::copy(frame.begin(), frame.end(), destination.data.begin());
+ 		transmit_head_ = next;
+ 		wake();
+ 	}
+diff --git a/darwin/device/network/slirp/host_addresses.cpp b/darwin/device/network/slirp/host_addresses.cpp
+index 4d1f42f9e23096a9ac724945e276079a8a0949d9..3454dbef9054458a2728bef06bb4ea20e2d2350a 100644
+--- a/darwin/device/network/slirp/host_addresses.cpp
++++ b/darwin/device/network/slirp/host_addresses.cpp
+@@ -38,16 +38,17 @@ void HostAddresses::assign_ipv4(std::vector<std::uint32_t> assigned,
+ 		std::erase_if(addresses, [](std::uint32_t address) {
+ 			return address == 0 || address == 0xffffffffU;
+ 		});
+-		std::ranges::sort(addresses);
+-		addresses.erase(std::ranges::unique(addresses).begin(),
++		std::sort(addresses.begin(), addresses.end());
++		addresses.erase(std::unique(addresses.begin(), addresses.end()),
+ 				addresses.end());
+ 	};
+ 	tidy(assigned);
+ 	tidy(broadcast);
+ 	std::vector<std::uint32_t> all;
+ 	all.reserve(assigned.size() + broadcast.size());
+-	std::ranges::merge(assigned, broadcast, std::back_inserter(all));
+-	all.erase(std::ranges::unique(all).begin(), all.end());
++	std::merge(assigned.begin(), assigned.end(), broadcast.begin(),
++		broadcast.end(), std::back_inserter(all));
++	all.erase(std::unique(all.begin(), all.end()), all.end());
+ 	ipv4_ = std::move(all);
+ 	assigned_ = std::move(assigned);
+ }
+@@ -69,19 +70,20 @@ bool HostAddresses::contains(const HostIpv4 &address) const noexcept
+ 		return value != 0 && value != 0xffffffffU &&
+ 			(value & 0xf0000000U) != 0xe0000000U;
+ 	}
+-	return std::ranges::binary_search(ipv4_, ipv4_value(address));
++	return std::binary_search(ipv4_.begin(), ipv4_.end(), ipv4_value(address));
+ }
+ 
+ bool HostAddresses::assigned(const HostIpv4 &address) const noexcept
+ {
+ 	if (all_)
+ 		return contains(address);
+-	return std::ranges::binary_search(assigned_, ipv4_value(address));
++	return std::binary_search(assigned_.begin(), assigned_.end(), ipv4_value(address));
+ }
+ 
+ bool HostAddresses::lost_since(const HostAddresses &earlier) const noexcept
+ {
+-	return !std::ranges::includes(assigned_, earlier.assigned_);
++	return !std::includes(assigned_.begin(), assigned_.end(),
++		earlier.assigned_.begin(), earlier.assigned_.end());
+ }
+ 
+ HostAddresses host_addresses_from(const ifaddrs *list)
+diff --git a/darwin/device/network/slirp/network_counters.cpp b/darwin/device/network/slirp/network_counters.cpp
+index 69b966434411a851343e247c663ffc56183d1a73..50f311e48db44c8b55b8ad230dcbcd1e62d39c48 100644
+--- a/darwin/device/network/slirp/network_counters.cpp
++++ b/darwin/device/network/slirp/network_counters.cpp
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "network_counters.hpp"
+ 
++#ifndef __OHOS__
+ #include <dns_sd.h>
++#endif
+ 
+ #include <algorithm>
+ #include <optional>
+@@ -93,6 +95,7 @@ std::uint8_t dhcp_type(std::span<const std::uint8_t> bootp)
+ 
+ } // namespace
+ 
++#ifndef __OHOS__
+ DnsOutcome classify_dns_error(std::int32_t error) noexcept
+ {
+ 	switch (error) {
+@@ -110,6 +113,8 @@ DnsOutcome classify_dns_error(std::int32_t error) noexcept
+ 	}
+ }
+ 
++#endif
++
+ void NetworkCounters::dns(DnsOutcome outcome) noexcept
+ {
+ 	switch (outcome) {
+@@ -183,8 +188,8 @@ void TrafficObserver::connection_attempt(
+ 		}
+ 	/* A full table gives up its oldest attempt: one no answer reached. */
+ 	if (slot == nullptr)
+-		slot = &*std::ranges::min_element(
+-			pending_, [](const Pending &left, const Pending &right) {
++		slot = &*std::min_element(
++			pending_.begin(), pending_.end(), [](const Pending &left, const Pending &right) {
+ 				return left.first_seen < right.first_seen;
+ 			});
+ 	*slot = {destination, destination_port, source_port, now, true};
+diff --git a/darwin/device/network/slirp/port_forwards.cpp b/darwin/device/network/slirp/port_forwards.cpp
+index 3c53ccb0a71a195cec906e62d97c4ab71de87ef7..64d2aa90e8c02c745c57d47a870782dffbb35efd 100644
+--- a/darwin/device/network/slirp/port_forwards.cpp
++++ b/darwin/device/network/slirp/port_forwards.cpp
+@@ -19,9 +19,12 @@ namespace uml::network {
+ namespace {
+ 
+ constexpr auto request_wait = std::chrono::seconds{2};
+-/* Darwin's TCP_CONNECTION_INFO reports TCPS_LISTEN as 1. The iOS SDK
+- * publishes the query but omits the TCP state constants. */
++/* Darwin's TCP_CONNECTION_INFO uses a different numbering from TCP_INFO. */
++#ifdef __APPLE__
+ constexpr int tcp_listen_state = 1;
++#else
++constexpr int tcp_listen_state = TCP_LISTEN;
++#endif
+ constexpr std::array<uint8_t, 2> protocols{
+ 	UML_PORT_FORWARD_TCP, UML_PORT_FORWARD_UDP};
+ 
+@@ -45,16 +48,22 @@ bool valid_forward(const uml_port_forward &forward)
+ template<typename Records>
+ auto find_record(Records &records, uint64_t id)
+ {
+-	return std::ranges::find_if(records, [=](const auto &record) {
++	return std::find_if(records.begin(), records.end(), [=](const auto &record) {
+ 		return record.state.forward.id == id;
+ 	});
+ }
+ 
+ int tcp_state(int descriptor) noexcept
+ {
++#ifdef __APPLE__
+ 	tcp_connection_info info{};
++	constexpr int info_option = TCP_CONNECTION_INFO;
++#else
++	tcp_info info{};
++	constexpr int info_option = TCP_INFO;
++#endif
+ 	socklen_t size = sizeof(info);
+-	if (::getsockopt(descriptor, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &size) < 0)
++	if (::getsockopt(descriptor, IPPROTO_TCP, info_option, &info, &size) < 0)
+ 		return -1;
+ 	return info.tcpi_state;
+ }
+@@ -68,7 +77,9 @@ int probe_address(in_addr address, uint16_t port) noexcept
+ 	if (::setsockopt(probe.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0)
+ 		return errno;
+ 	sockaddr_in local{};
++#ifdef __APPLE__
+ 	local.sin_len = sizeof(local);
++#endif
+ 	local.sin_family = AF_INET;
+ 	local.sin_addr = address;
+ 	local.sin_port = htons(port);
+@@ -181,7 +192,7 @@ void SlirpProvider::commit_app_udp_forward(uml_port_forward_state &state,
+ {
+ 	if (!state.listening || (state.forward.protocols & UML_PORT_FORWARD_UDP) == 0)
+ 		return;
+-	const auto udp = std::ranges::find_if(listeners_, [&](const Listener &listener) {
++	const auto udp = std::find_if(listeners_.begin(), listeners_.end(), [&](const Listener &listener) {
+ 		return listener.owner == state.forward.id &&
+ 			listener.protocol == UML_PORT_FORWARD_UDP &&
+ 			(!provisional_only || listener.provisional);
+@@ -205,7 +216,7 @@ void SlirpProvider::install_environment_forwards() noexcept
+ 		listener.host_port = forward.host_port;
+ 		listener.guest_port = forward.guest_port;
+ 		listener.protocol = forward.udp ? UML_PORT_FORWARD_UDP : UML_PORT_FORWARD_TCP;
+-		if (std::ranges::any_of(listeners_, [&](const Listener &active) {
++		if (std::any_of(listeners_.begin(), listeners_.end(), [&](const Listener &active) {
+ 			    return active.owner == 0 && active.host.s_addr == listener.host.s_addr &&
+ 				    active.host_port == listener.host_port &&
+ 				    active.protocol == listener.protocol;
+@@ -234,7 +245,7 @@ void SlirpProvider::remove_app_listeners(uint64_t owner) noexcept
+ 
+ bool SlirpProvider::app_listener(slirp_os_socket descriptor) const noexcept
+ {
+-	return std::ranges::any_of(listeners_, [=](const Listener &listener) {
++	return std::any_of(listeners_.begin(), listeners_.end(), [=](const Listener &listener) {
+ 		return listener.owner != 0 && listener.descriptor == descriptor;
+ 	});
+ }
+@@ -533,7 +544,7 @@ uml_port_forward_state SlirpProvider::bind_forward(const uml_port_forward &forwa
+ 			return result;
+ 		}
+ 		const bool udp = protocol == UML_PORT_FORWARD_UDP;
+-		if (std::ranges::any_of(forwards_, [&](const HostForward &entry) {
++		if (std::any_of(forwards_.begin(), forwards_.end(), [&](const HostForward &entry) {
+ 			    return entry.udp == udp &&
+ 				    (entry.host_port == forward.host_port ||
+ 				     (udp && entry.guest_port == forward.guest_port));
+@@ -774,7 +785,7 @@ void SlirpProvider::process_forward_requests() noexcept
+ 			std::erase_if(forward_requests_, [](const auto &entry) {
+ 				return entry.second.abandoned;
+ 			});
+-			auto next = std::ranges::find_if(forward_requests_, [](const auto &entry) {
++			auto next = std::find_if(forward_requests_.begin(), forward_requests_.end(), [](const auto &entry) {
+ 				return !entry.second.settled;
+ 			});
+ 			if (next == forward_requests_.end())
+@@ -820,7 +831,7 @@ void SlirpProvider::retire_poll_failures(PollState &state) noexcept
+ 	for (auto &descriptor : state.descriptors) {
+ 		if ((descriptor.revents & (POLLNVAL | POLLERR)) == 0)
+ 			continue;
+-		const auto found = std::ranges::find_if(listeners_, [&](const Listener &entry) {
++		const auto found = std::find_if(listeners_.begin(), listeners_.end(), [&](const Listener &entry) {
+ 			return entry.descriptor == descriptor.fd;
+ 		});
+ 		if (found == listeners_.end())
+@@ -840,7 +851,7 @@ void SlirpProvider::retire_poll_failures(PollState &state) noexcept
+ 		}
+ 		/* Zero the other half's poll result as well. */
+ 		for (auto &slot : state.descriptors) {
+-			if (std::ranges::any_of(listeners_, [&](const Listener &entry) {
++			if (std::any_of(listeners_.begin(), listeners_.end(), [&](const Listener &entry) {
+ 				    return entry.owner == failed.owner && entry.descriptor == slot.fd;
+ 			    }))
+ 				slot.revents = 0;
+@@ -928,7 +939,7 @@ bool SlirpProvider::wait_for_forward_request_for_testing() noexcept
+ {
+ 	std::unique_lock lock{forward_mutex_};
+ 	return forward_condition_.wait_for(lock, request_wait, [&] {
+-		return std::ranges::any_of(forward_requests_, [](const auto &entry) {
++		return std::any_of(forward_requests_.begin(), forward_requests_.end(), [](const auto &entry) {
+ 			return !entry.second.settled;
+ 		});
+ 	});
+@@ -963,7 +974,7 @@ std::optional<in_addr> SlirpProvider::app_bind_address_for_testing(uint64_t owne
+ 	std::lock_guard lock{transmit_pause_mutex_};
+ 	if (!transmit_pause_reached_for_testing_ || !transmit_pause_requested_for_testing_)
+ 		return std::nullopt;
+-	const auto listener = std::ranges::find_if(listeners_, [=](const Listener &entry) {
++	const auto listener = std::find_if(listeners_.begin(), listeners_.end(), [=](const Listener &entry) {
+ 		return entry.owner == owner;
+ 	});
+ 	if (listener == listeners_.end())
+@@ -983,7 +994,7 @@ bool SlirpProvider::wait_app_listener_readable_for_testing(
+ 	if (!transmit_pause_reached_for_testing_ || !transmit_pause_requested_for_testing_ ||
+ 	    owner == 0 || timeout_ms < 0)
+ 		return false;
+-	const auto listener = std::ranges::find_if(listeners_, [=](const Listener &entry) {
++	const auto listener = std::find_if(listeners_.begin(), listeners_.end(), [=](const Listener &entry) {
+ 		return entry.owner == owner && entry.protocol == UML_PORT_FORWARD_UDP &&
+ 			!entry.provisional;
+ 	});
+@@ -998,7 +1009,7 @@ bool SlirpProvider::replace_app_listener_for_testing(uint64_t owner, bool close_
+ 	std::lock_guard lock{transmit_pause_mutex_};
+ 	if (!transmit_pause_reached_for_testing_ || !transmit_pause_requested_for_testing_)
+ 		return false;
+-	const auto listener = std::ranges::find_if(listeners_, [=](const Listener &entry) {
++	const auto listener = std::find_if(listeners_.begin(), listeners_.end(), [=](const Listener &entry) {
+ 		return entry.owner == owner;
+ 	});
+ 	if (listener == listeners_.end())
+diff --git a/darwin/device/network/slirp/provider.cpp b/darwin/device/network/slirp/provider.cpp
+index ed3865c432a5cef3009295bc2c66405d4c1edf44..febc26322fac364a6b157b44c2d200d98cfd4e50 100644
+--- a/darwin/device/network/slirp/provider.cpp
++++ b/darwin/device/network/slirp/provider.cpp
+@@ -2,7 +2,9 @@
+ #include "provider.hpp"
+ #include "uml_slirp_net.h"
+ #include "platform/guest_timer_mask.hpp"
++#ifndef __OHOS__
+ #include "socket_paths.hpp"
++#endif
+ 
+ #include <arpa/inet.h>
+ #include <cerrno>
+@@ -69,6 +71,7 @@ bool ensure_pipe(std::array<UniqueDescriptor, 2> &result) noexcept
+ 	return create_pipe(result);
+ }
+ 
++#ifndef __OHOS__
+ /* Where SLiRP's guest forward may reach the resolver for DNS over TCP, in
+  * order: the application's temporary directory as $TMPDIR names it, Darwin's
+  * per-user one, then /tmp. A Unix socket path must fit sun_path (103 bytes
+@@ -87,7 +90,7 @@ std::vector<std::string> dns_stream_paths()
+ 			directory.push_back('/');
+ 		auto path = directory + name;
+ 		if (path.size() < sizeof(sockaddr_un::sun_path) &&
+-		    std::ranges::find(paths, path) == paths.end())
++		    std::find(paths.begin(), paths.end(), path) == paths.end())
+ 			paths.push_back(std::move(path));
+ 	};
+ 	if (const char *temporary = std::getenv("TMPDIR"); temporary != nullptr)
+@@ -97,6 +100,8 @@ std::vector<std::string> dns_stream_paths()
+ 	return paths;
+ }
+ 
++#endif
++
+ void drain_pipe(UniqueDescriptor &descriptor) noexcept
+ {
+ 	std::array<std::byte, 64> buffer{};
+@@ -165,11 +170,13 @@ int SlirpProvider::open(std::span<unsigned char, 6> mac,
+ #if UML_SLIRP_TESTING
+ 		config.disable_host_loopback = !guest_loopback_for_testing_;
+ #endif
++#ifndef __OHOS__
+ 		/* SLiRP's DNS proxy sends a guest's queries to the host's first
+ 		 * configured server, usually a local-network router. The
+ 		 * provider answers the name server itself (answer_locally and
+ 		 * HostResolver), so SLiRP never addresses that server. */
+ 		config.disable_dns = true;
++#endif
+ 		/* The attempts of a link that ended wait for no answer. */
+ 		observer_.reset();
+ 		(void)inet_pton(AF_INET, network_address, &config.vnetwork);
+@@ -201,6 +208,7 @@ int SlirpProvider::open(std::span<unsigned char, 6> mac,
+ 			 */
+ 			const uml::platform::ScopedGuestTimerBlock timer_block(
+ 				"blocking the UML timer around the SLiRP worker");
++#ifndef __OHOS__
+ #if UML_SLIRP_TESTING
+ 			resolver_.set_interface_for_testing(
+ 				dns_interface_for_testing_);
+@@ -251,6 +259,11 @@ int SlirpProvider::open(std::span<unsigned char, 6> mac,
+ 			}
+ #if UML_SLIRP_TESTING
+ 			install_guest_forwards_for_testing();
++#endif
++#else
++			/* SLiRP proxies port 53 to the default OHOS network DNS. */
++			name_server_stream_ = true;
++			gateway_stream_ = true;
+ #endif
+ 			/* A SYN to a name server whose forward carries DNS is
+ 			 * answered by SLiRP itself: no connection attempt. */
+@@ -304,9 +317,7 @@ int SlirpProvider::open(std::span<unsigned char, 6> mac,
+ 				forward_running_ = true;
+ 				forward_gate_pending_ = true;
+ 				try {
+-					worker_ = std::jthread{[this](std::stop_token stop_token) {
+-						event_loop(stop_token);
+-					}};
++					worker_ = std::thread{[this] { event_loop(); }};
+ 				} catch (...) {
+ 					forward_running_ = false;
+ 					throw;
+@@ -319,28 +330,30 @@ int SlirpProvider::open(std::span<unsigned char, 6> mac,
+ 			 * and keeps reporting, so that a later open() starts the
+ 			 * resolver again. */
+ 			path_state_.set_observer(nullptr, nullptr);
++#ifndef __OHOS__
+ 			resolver_.stop();
++#endif
+ 			slirp_.reset();
+ 			listeners_.clear();
+ 			return -EIO;
+ 		}
+ 		started_.store(true, std::memory_order_release);
+ 	}
+-	std::ranges::copy(mac_, mac.begin());
++	std::copy(mac_.begin(), mac_.end(), mac.begin());
+ 	mtu = 1500;
+ 	return 0;
+ }
+ 
+ int SlirpProvider::set_mac(std::span<const unsigned char, 6> mac)
+ {
+-	const bool zero = std::ranges::all_of(
+-		mac, [](unsigned char byte) { return byte == 0; });
++	const bool zero = std::all_of(
++		mac.begin(), mac.end(), [](unsigned char byte) { return byte == 0; });
+ 	if ((mac[0] & 0x01U) != 0 || zero ||
+ 	    std::equal(router_mac_prefix.begin(), router_mac_prefix.end(),
+ 		       mac.begin()))
+ 		return -EINVAL;
+ 	std::lock_guard lock{start_mutex_};
+-	std::ranges::copy(mac, mac_.begin());
++	std::copy(mac.begin(), mac.end(), mac_.begin());
+ 	return 0;
+ }
+ 
+@@ -354,7 +367,7 @@ int SlirpProvider::add_forward(const HostForward &forward)
+ 	 * a forward joins only the next instance open() creates. */
+ 	if (started_.load(std::memory_order_acquire))
+ 		return -EBUSY;
+-	if (forward.udp && std::ranges::any_of(forwards_, [&](const auto &saved) {
++	if (forward.udp && std::any_of(forwards_.begin(), forwards_.end(), [&](const auto &saved) {
+ 		    return saved.udp && saved.guest_port == forward.guest_port;
+ 	    })) {
+ 		std::fprintf(stderr, "Darwin user network: duplicate UDP guest port (errno %d)\n",
+@@ -383,7 +396,6 @@ void SlirpProvider::stop() noexcept
+ 	started_.store(false, std::memory_order_release);
+ 	stopping_.store(true, std::memory_order_release);
+ 	finish_forward_requests();
+-	worker_.request_stop();
+ #if UML_SLIRP_TESTING
+ 	{
+ 		std::lock_guard pause_lock{transmit_pause_mutex_};
+@@ -401,9 +413,11 @@ void SlirpProvider::stop() noexcept
+ 	transmit_space_.notify_all();
+ 	if (worker_.joinable())
+ 		worker_.join();
++#ifndef __OHOS__
+ 	/* The resolver delivers into the receive ring from its own thread;
+ 	 * once it is joined nothing can refill the ring cleared below. */
+ 	resolver_.stop();
++#endif
+ 	/* No report wakes a loop that is gone; the one in flight finishes first. */
+ 	path_state_.set_observer(nullptr, nullptr);
+ 	/* A monitor that works keeps the state current across the stop. With
+diff --git a/darwin/device/network/slirp/provider.hpp b/darwin/device/network/slirp/provider.hpp
+index d38403ed94e31264e298bf4e85300bb040a8bb5f..2c19c6f9f63bcb92b1f26e20740d6be6515fb04d 100644
+--- a/darwin/device/network/slirp/provider.hpp
++++ b/darwin/device/network/slirp/provider.hpp
+@@ -3,7 +3,10 @@
+ 
+ #include "uml_darwin_network.h"
+ #include "address_reset.hpp"
++#include "dns_frames.hpp"
++#ifndef __OHOS__
+ #include "dns_resolver.hpp"
++#endif
+ #include "host_addresses.hpp"
+ #include "network_counters.hpp"
+ #include "platform/descriptor.hpp"
+@@ -26,7 +29,6 @@
+ #include <map>
+ #include <optional>
+ #include <span>
+-#include <stop_token>
+ #include <string>
+ #include <string_view>
+ #include <thread>
+@@ -517,7 +519,7 @@ private:
+ 	void notify_receive_cleanup_for_testing() noexcept;
+ 	void install_guest_forwards_for_testing() noexcept;
+ #endif
+-	void event_loop(std::stop_token stop_token) noexcept;
++	void event_loop() noexcept;
+ 	[[nodiscard]] std::uint32_t timer_timeout(
+ 		std::uint32_t timeout) const noexcept;
+ 	void handle_expired_timers() noexcept;
+@@ -586,7 +588,9 @@ private:
+ 	std::optional<HostAddresses> address_reset_table_;
+ 	std::uint64_t path_reports_seen_{};
+ 	std::uint64_t path_outages_seen_{};
++#ifndef __OHOS__
+ 	HostResolver resolver_;
++#endif
+ 	std::uint16_t next_identification_{1};
+ 	/* Where SLiRP's guest forward carries DNS over TCP to the resolver;
+ 	 * set by open() before the worker exists. */
+@@ -600,7 +604,7 @@ private:
+ 	/* After a failed read: when to try again. */
+ 	std::chrono::steady_clock::time_point host_address_retry_at_{};
+ 	bool host_addresses_distrust_logged_{};
+-	std::jthread worker_;
++	std::thread worker_;
+ 	std::atomic_bool started_{false};
+ 	std::atomic_bool stopping_{true};
+ #if UML_SLIRP_TESTING
+diff --git a/darwin/platform/descriptor.hpp b/darwin/platform/descriptor.hpp
+index 1f49caecc4da7c9099507317d1d4d6cd43584207..6cbed0f57a63dc38039dbb1b378d279e85f40ffc 100644
+--- a/darwin/platform/descriptor.hpp
++++ b/darwin/platform/descriptor.hpp
+@@ -77,12 +77,17 @@ struct DescriptorFlags final {
+         flags.closeOnExec ? ::fcntl(descriptor, F_GETFD) : 0;
+     const int statusFlags =
+         flags.nonblocking ? ::fcntl(descriptor, F_GETFL) : 0;
+-    return descriptorFlags >= 0 && statusFlags >= 0 &&
++    const bool configured = descriptorFlags >= 0 && statusFlags >= 0 &&
+         (!flags.closeOnExec ||
+          ::fcntl(descriptor, F_SETFD, descriptorFlags | FD_CLOEXEC) == 0) &&
+         (!flags.nonblocking ||
+-         ::fcntl(descriptor, F_SETFL, statusFlags | O_NONBLOCK) == 0) &&
++         ::fcntl(descriptor, F_SETFL, statusFlags | O_NONBLOCK) == 0);
++#ifdef F_SETNOSIGPIPE
++    return configured &&
+         (!flags.noSigpipe || ::fcntl(descriptor, F_SETNOSIGPIPE, 1) == 0);
++#else
++    return configured;
++#endif
+ }
+ 
+ /* configureDescriptor(), throwing "configuring <what> failed: <error>". */
+@@ -145,8 +150,12 @@ public:
+     [[nodiscard]] bool notify() const noexcept
+     {
+         constexpr std::uint8_t ready = 1;
++        int flags = MSG_DONTWAIT;
++#ifdef MSG_NOSIGNAL
++        flags |= MSG_NOSIGNAL;
++#endif
+         for (;;) {
+-            if (::send(write_.get(), &ready, sizeof(ready), MSG_DONTWAIT) >= 0)
++            if (::send(write_.get(), &ready, sizeof(ready), flags) >= 0)
+                 return true;
+             if (errno != EINTR)
+                 return errno == EAGAIN || errno == EWOULDBLOCK;

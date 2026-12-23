@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+export PATH=/bin
+
+run_probe()
+{
+    mount -t proc proc /proc && mount -t sysfs sysfs /sys &&
+        mount -t tmpfs -o mode=1777 tmpfs /tmp || return 2
+    machine=$(uname -m) || return 2
+    online=$(cat /sys/devices/system/cpu/online) || return 2
+    printf 'UML_KERNARIUM_ARM_MEMORY_ENV=%s,%s\n' "$machine" "$online"
+    printf 'UML_KERNARIUM_ARM_MEMORY_READY\n'
+    IFS= read -r probe || return 2
+    case "$probe" in
+        tlb_runs) limit=300; expected=0-1 ;;
+        uaccess_userfaultfd|write_only_mapping) limit=120; expected=0-1 ;;
+        uaccess_fork_cow|uaccess_fork_isolation) limit=120; expected=0-3 ;;
+        *) return 2 ;;
+    esac
+    [ "$machine" = aarch64 ] && [ "$online" = "$expected" ] || return 2
+    status=0
+    LD_LIBRARY_PATH=/lib timeout -k 5 "$limit" "/opt/kernarium/$probe" </dev/null || status=$?
+    printf 'UML_KERNARIUM_ARM_MEMORY_EXIT=%s,%s\n' "$probe" "$status"
+    return "$status"
+}
+
+status=0
+run_probe || status=$?
+printf 'UML_KERNARIUM_ARM_MEMORY_INIT_EXIT=%s\n' "$status"
+while :; do sleep 30; done

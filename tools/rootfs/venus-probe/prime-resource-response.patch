@@ -1,0 +1,24 @@
+--- a/drivers/gpu/drm/virtio/virtgpu_vq.c
++++ b/drivers/gpu/drm/virtio/virtgpu_vq.c
+@@ -223,0 +224,19 @@
++/* Print the completed transport response from the existing host worker. */
++static void report_prime_resource(struct virtio_gpu_vbuffer *entry,
++				  const struct virtio_gpu_ctrl_hdr *response)
++{
++	const struct virtio_gpu_ctrl_hdr *cmd = virtio_gpu_vbuf_ctrl_hdr(entry);
++	u32 type = le32_to_cpu(cmd->type);
++
++	switch (type) {
++	case VIRTIO_GPU_CMD_RESOURCE_CREATE_3D:
++	case VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB:
++	case VIRTIO_GPU_CMD_RESOURCE_UNREF:
++		/* These three commands put resource_id just after the header. */
++		pr_info("UML_GPU_RESOURCE_RESPONSE seq=%u command=0x%x resource=%u response=0x%x\n",
++			entry->seqno, type, le32_to_cpup((const __le32 *)(cmd + 1)),
++			le32_to_cpu(response->type));
++		break;
++	}
++}
++
+@@ -273,0 +293 @@
++		report_prime_resource(entry, resp);

@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Fri, 20 Nov 2026 00:05:53 +0800
+Subject: [PATCH] um: reserve the complete OHOS ELF image before mapping RAM
+
+---
+ arch/um/kernel/dyn.lds.S | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/arch/um/kernel/dyn.lds.S b/arch/um/kernel/dyn.lds.S
+index 23e86cfa55d06ce40e487075a9a80e8f3c8bcdc4..22880f0c68fb0f73348b5e80762f6c5ad3df8a6c 100644
+--- a/arch/um/kernel/dyn.lds.S
++++ b/arch/um/kernel/dyn.lds.S
+@@ -183,13 +183,22 @@ SECTIONS
+    . = ALIGN(32 / 8);
+   . = ALIGN(32 / 8);
+   }
+-   __bss_stop = .;
++  __bss_stop = .;
++#ifdef UML_HOST_OHOS
++  /*
++   * Kbuild strips .modinfo but llvm-objcopy can leave its PT_LOAD range.
++   * Reserve that range with the image before mapping the first RAM alias.
++   */
++  MODINFO
++#endif
+   _end = .;
+   PROVIDE (end = .);
+ 
+   STABS_DEBUG
+   DWARF_DEBUG
++#ifndef UML_HOST_OHOS
+   MODINFO
++#endif
+   ELF_DETAILS
+ 
+   DISCARDS

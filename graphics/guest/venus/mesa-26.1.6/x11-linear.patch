@@ -1,0 +1,241 @@
+Mesa 26.1.6 (ffa422e53d59a4938b38abd5c3fc319555da31dd)
+https://gitlab.freedesktop.org/mesa/mesa/-/tree/ffa422e53d59a4938b38abd5c3fc319555da31dd
+
+Match platform DRM nodes and use linear Venus images when DRI3 and
+the Vulkan renderer can share them without explicit modifiers.
+
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index e325199..114d77a 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -2817,11 +2817,16 @@ vn_GetPhysicalDeviceImageFormatProperties2(
+          external_info->handleType !=
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
+
+-      /* venus doesn't support legacy tiling for scanout purpose */
++      /* For legacy scanout, let the renderer answer the internal WSI query
++       * for an explicitly linear, exportable image.
++       */
++      const bool linear_scanout = wsi_info && wsi_info->scanout &&
++         pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR;
+       if (renderer_handle_type ==
+              VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
+           pImageFormatInfo->tiling !=
+-             VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++             VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
++          !linear_scanout) {
+          return vn_error(physical_dev->instance,
+                          VK_ERROR_FORMAT_NOT_SUPPORTED);
+       }
+@@ -2841,9 +2846,8 @@ vn_GetPhysicalDeviceImageFormatProperties2(
+     * ANV rejects the bit for external+nonlinear images that don't have WSI
+     * info chained.
+     */
+-   if (wsi_info && physical_dev->renderer_driver_id ==
++   if (wsi_info && !external_info && physical_dev->renderer_driver_id ==
+                       VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA) {
+-      assert(!external_info);
+       local_info.format = *pImageFormatInfo;
+       local_info.format.flags &= ~VK_IMAGE_CREATE_ALIAS_BIT;
+       pImageFormatInfo = &local_info.format;
+diff --git a/src/vulkan/wsi/wsi_common_drm.c b/src/vulkan/wsi/wsi_common_drm.c
+index 5c862bb..8b3da6e 100644
+--- a/src/vulkan/wsi/wsi_common_drm.c
++++ b/src/vulkan/wsi/wsi_common_drm.c
+@@ -42,8 +42,16 @@
+ #include <unistd.h>
+ #include <stdlib.h>
+ #include <stdio.h>
++#include <sys/stat.h>
+ #include <xf86drm.h>
+
++#ifdef MAJOR_IN_MKDEV
++#include <sys/mkdev.h>
++#endif
++#ifdef MAJOR_IN_SYSMACROS
++#include <sys/sysmacros.h>
++#endif
++
+ static VkResult
+ wsi_dma_buf_export_sync_file(int dma_buf_fd, int *sync_file_fd)
+ {
+@@ -535,6 +543,22 @@ wsi_device_matches_drm_fd(VkPhysicalDevice physicalDevice, int drm_fd)
+
+    bool match = false;
+    switch (fd_device->bustype) {
++   case DRM_BUS_PLATFORM: {
++      struct stat st;
++      if (!pdevice->supported_extensions.EXT_physical_device_drm ||
++          fstat(drm_fd, &st) || !S_ISCHR(st.st_mode))
++         break;
++
++      const VkPhysicalDeviceDrmPropertiesEXT *drm = &wsi->drm_info;
++      const unsigned node_major = major(st.st_rdev);
++      const unsigned node_minor = minor(st.st_rdev);
++      match = (drm->hasPrimary && drm->primaryMajor == node_major &&
++               drm->primaryMinor == node_minor) ||
++              (drm->hasRender && drm->renderMajor == node_major &&
++               drm->renderMinor == node_minor);
++      break;
++   }
++
+    case DRM_BUS_PCI:
+       match = wsi->pci_bus_info.pciDomain == fd_device->businfo.pci->domain &&
+               wsi->pci_bus_info.pciBus == fd_device->businfo.pci->bus &&
+@@ -899,7 +923,8 @@ wsi_drm_image_needs_buffer_blit(const struct wsi_device *wsi,
+    if (!params->same_gpu)
+       return true;
+
+-   if (params->num_modifier_lists > 0 || wsi->supports_scanout)
++   if (params->num_modifier_lists > 0 || wsi->supports_scanout ||
++       params->supports_implicit_linear)
+       return false;
+
+    return true;
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 0b90eac..87049d9 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -65,6 +65,7 @@ struct wsi_drm_image_params {
+    struct wsi_base_image_params base;
+
+    bool same_gpu;
++   bool supports_implicit_linear;
+    /* See wsi_image_info.explicit_sync. */
+    bool explicit_sync;
+
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+index facfb34..7690072 100644
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -147,16 +147,16 @@ wsi_dri3_open(xcb_connection_t *conn,
+  */
+ static bool
+ wsi_x11_check_dri3_compatible(const struct wsi_device *wsi_dev,
+-                              xcb_connection_t *conn)
++                              xcb_connection_t *conn,
++                              xcb_window_t root,
++                              bool *has_device)
+ {
+-   xcb_screen_iterator_t screen_iter =
+-      xcb_setup_roots_iterator(xcb_get_setup(conn));
+-   xcb_screen_t *screen = screen_iter.data;
+-
+    /* Open the DRI3 device from the X server. If we do not retrieve one we
+     * assume our local device is compatible.
+     */
+-   int dri3_fd = wsi_dri3_open(conn, screen->root, None);
++   int dri3_fd = wsi_dri3_open(conn, root, None);
++   if (has_device)
++      *has_device = dri3_fd != -1;
+    if (dri3_fd == -1)
+       return true;
+
+@@ -166,6 +166,59 @@ wsi_x11_check_dri3_compatible(const struct wsi_device *wsi_dev,
+
+    return match;
+ }
++
++static bool
++wsi_x11_supports_implicit_linear(const struct wsi_device *wsi,
++                                 const VkSwapchainCreateInfoKHR *info)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, wsi->pdevice);
++
++   /* Venus can create a linear scanout image for DRI3 PixmapFromBuffer if
++    * the renderer supports exporting that image as a DMA-BUF.
++    */
++   if (pdevice->properties.driverID != VK_DRIVER_ID_MESA_VENUS ||
++       info->imageSharingMode != VK_SHARING_MODE_EXCLUSIVE ||
++       (info->flags & (VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR |
++                       VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR)))
++      return false;
++
++   const struct wsi_image_create_info scanout = {
++      .sType = VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA,
++      .scanout = true,
++   };
++   const VkPhysicalDeviceExternalImageFormatInfo external = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++      .pNext = &scanout,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++   };
++   const VkPhysicalDeviceImageFormatInfo2 query = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
++      .pNext = &external,
++      .format = info->imageFormat,
++      .type = VK_IMAGE_TYPE_2D,
++      .tiling = VK_IMAGE_TILING_LINEAR,
++      .usage = info->imageUsage,
++      .flags = VK_IMAGE_CREATE_ALIAS_BIT,
++   };
++   VkExternalImageFormatProperties external_props = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
++   };
++   VkImageFormatProperties2 properties = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
++      .pNext = &external_props,
++   };
++   if (wsi->GetPhysicalDeviceImageFormatProperties2(wsi->pdevice, &query,
++                                                     &properties) != VK_SUCCESS)
++      return false;
++
++   const VkImageFormatProperties *image = &properties.imageFormatProperties;
++   const VkExternalMemoryProperties *memory = &external_props.externalMemoryProperties;
++   return (memory->externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
++          (memory->compatibleHandleTypes & external.handleType) &&
++          info->imageExtent.width <= image->maxExtent.width &&
++          info->imageExtent.height <= image->maxExtent.height &&
++          info->imageArrayLayers <= image->maxArrayLayers;
++}
+ #endif
+
+ static bool
+@@ -2408,11 +2461,12 @@ wsi_x11_swapchain_query_dri3_modifiers_changed(struct x11_swapchain *chain)
+    if (geometry == NULL)
+       return false;
+    uint32_t bit_depth = geometry->depth;
++   const xcb_window_t root = geometry->root;
+    free(geometry);
+
+    drm_image_params = (struct wsi_drm_image_params){
+       .base.image_type = WSI_IMAGE_TYPE_DRM,
+-      .same_gpu = wsi_x11_check_dri3_compatible(wsi_device, chain->conn),
++      .same_gpu = wsi_x11_check_dri3_compatible(wsi_device, chain->conn, root, NULL),
+       .explicit_sync = chain->base.image_info.explicit_sync,
+    };
+
+@@ -2623,6 +2677,9 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    const uint32_t bit_depth = geometry->depth;
+    const uint16_t cur_width = geometry->width;
+    const uint16_t cur_height = geometry->height;
++#ifdef HAVE_X11_DRM
++   const xcb_window_t root = geometry->root;
++#endif
+    free(geometry);
+
+    /* Allocate the actual swapchain. The size depends on image count. */
+@@ -2689,9 +2746,11 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+       image_params = &cpu_image_params.base;
+    } else {
+ #ifdef HAVE_X11_DRM
++      bool has_dri3_device;
+       drm_image_params = (struct wsi_drm_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_DRM,
+-         .same_gpu = wsi_x11_check_dri3_compatible(wsi_device, conn),
++         .same_gpu = wsi_x11_check_dri3_compatible(wsi_device, conn, root,
++                                                  &has_dri3_device),
+          .explicit_sync =
+ #ifdef HAVE_DRI3_EXPLICIT_SYNC
+             wsi_conn->has_dri3_explicit_sync &&
+@@ -2711,6 +2770,10 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+
+          wsi_x11_recompute_dri3_modifier_hash(&chain->dri3_modifier_hash, &drm_image_params);
+       }
++      drm_image_params.supports_implicit_linear =
++         !wsi_device->supports_scanout && has_dri3_device &&
++         drm_image_params.same_gpu && !drm_image_params.num_modifier_lists &&
++         wsi_x11_supports_implicit_linear(wsi_device, pCreateInfo);
+       image_params = &drm_image_params.base;
+ #else
+       UNREACHABLE("X11 DRM support missing!");

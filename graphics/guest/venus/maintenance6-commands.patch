@@ -1,0 +1,112 @@
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1482,15 +1482,56 @@
+                dynamicOffsetCount, pDynamicOffsets);
+ }
+
++/* A descriptor command with stage flags affects whole pipeline bind points.
++ * Keep extensions in the pNext chain and unknown stages on the native path.
++ */
++static uint32_t
++vn_cmd_maintenance6_bind_points(VkShaderStageFlags stages,
++                                VkPipelineBindPoint bind_points[3])
++{
++   const VkShaderStageFlags graphics =
++      VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_TASK_BIT_EXT |
++      VK_SHADER_STAGE_MESH_BIT_EXT;
++   const VkShaderStageFlags ray_tracing =
++      VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR |
++      VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
++      VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CALLABLE_BIT_KHR;
++   if (stages & ~(graphics | VK_SHADER_STAGE_COMPUTE_BIT | ray_tracing))
++      return 0;
++
++   uint32_t count = 0;
++   if (stages & graphics)
++      bind_points[count++] = VK_PIPELINE_BIND_POINT_GRAPHICS;
++   if (stages & VK_SHADER_STAGE_COMPUTE_BIT)
++      bind_points[count++] = VK_PIPELINE_BIND_POINT_COMPUTE;
++   if (stages & ray_tracing)
++      bind_points[count++] = VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR;
++   return count;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdBindDescriptorSets2(
+    VkCommandBuffer commandBuffer,
+    const VkBindDescriptorSetsInfo *pBindDescriptorSetsInfo)
+ {
++   const VkBindDescriptorSetsInfo *info = pBindDescriptorSetsInfo;
++   if (!info->pNext && info->layout) {
++      VkPipelineBindPoint bind_points[3];
++      const uint32_t count =
++         vn_cmd_maintenance6_bind_points(info->stageFlags, bind_points);
++      if (count) {
++         for (uint32_t i = 0; i < count; i++)
++            vn_CmdBindDescriptorSets(commandBuffer, bind_points[i], info->layout,
++                                     info->firstSet, info->descriptorSetCount,
++                                     info->pDescriptorSets, info->dynamicOffsetCount,
++                                     info->pDynamicOffsets);
++         return;
++      }
++   }
++
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+    if (dev->vertex_replay && (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)) {
+-      const VkBindDescriptorSetsInfo *info = pBindDescriptorSetsInfo;
+       vn_vertex_replay_bind_sets(&cmd->vertex_replay, info->layout, info->firstSet, info->descriptorSetCount,
+                                  info->dynamicOffsetCount || info->pNext ? NULL : info->pDescriptorSets);
+    }
+@@ -2995,7 +3036,14 @@
+ vn_CmdPushConstants2(VkCommandBuffer commandBuffer,
+                      const VkPushConstantsInfo *pPushConstantsInfo)
+ {
+-   VN_CMD_EMIT(vkCmdPushConstants2, commandBuffer, true, pPushConstantsInfo);
++   const VkPushConstantsInfo *info = pPushConstantsInfo;
++   if (!info->pNext && info->layout) {
++      vn_CmdPushConstants(commandBuffer, info->layout, info->stageFlags,
++                         info->offset, info->size, info->pValues);
++      return;
++   }
++
++   VN_CMD_EMIT(vkCmdPushConstants2, commandBuffer, true, info);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -3808,6 +3856,20 @@
+ vn_CmdPushDescriptorSet2(VkCommandBuffer commandBuffer,
+                          const VkPushDescriptorSetInfo *pPushDescriptorSetInfo)
+ {
++   const VkPushDescriptorSetInfo *input = pPushDescriptorSetInfo;
++   if (!input->pNext && input->layout) {
++      VkPipelineBindPoint bind_points[3];
++      const uint32_t count =
++         vn_cmd_maintenance6_bind_points(input->stageFlags, bind_points);
++      if (count) {
++         for (uint32_t i = 0; i < count; i++)
++            vn_CmdPushDescriptorSet(commandBuffer, bind_points[i], input->layout,
++                                    input->set, input->descriptorWriteCount,
++                                    input->pDescriptorWrites);
++         return;
++      }
++   }
++
+    const uint32_t write_count = pPushDescriptorSetInfo->descriptorWriteCount;
+    const VkWriteDescriptorSet *desc_writes =
+       pPushDescriptorSetInfo->pDescriptorWrites;
+@@ -3878,6 +3940,13 @@
+                                      const VkPushDescriptorSetWithTemplateInfo
+                                         *pPushDescriptorSetWithTemplateInfo)
+ {
++   const VkPushDescriptorSetWithTemplateInfo *input = pPushDescriptorSetWithTemplateInfo;
++   if (!input->pNext && input->layout) {
++      vn_CmdPushDescriptorSetWithTemplate(commandBuffer, input->descriptorUpdateTemplate,
++                                         input->layout, input->set, input->pData);
++      return;
++   }
++
+    struct vn_descriptor_update_template *templ =
+       vn_descriptor_update_template_from_handle(
+          pPushDescriptorSetWithTemplateInfo->descriptorUpdateTemplate);

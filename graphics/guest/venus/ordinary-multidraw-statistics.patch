@@ -1,0 +1,74 @@
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -2449,8 +2449,17 @@
+    for (uint32_t i = 0; i < count; i++) {
+       struct vn_vertex_replay_draw draw = { .indexed = indexed };
+       const struct vn_vertex_indirect_source source = { buffer, offset + (VkDeviceSize)i * stride, i };
+-      if (!vn_cmd_replay_vertex_draw(handle, &draw, 0, &source))
+-         return false;
++      if (!vn_cmd_replay_vertex_draw(handle, &draw, 0, &source)) {
++         if (!i)
++            return false;
++         /* Earlier draws have been recorded. Only the remaining draws
++          * may fall back, and the optional replay excludes DrawIndex use. */
++         if (indexed)
++            VN_CMD_DRAW(vkCmdDrawIndexedIndirect, handle, buffer, source.offset, count - i, stride);
++         else
++            VN_CMD_DRAW(vkCmdDrawIndirect, handle, buffer, source.offset, count - i, stride);
++         return true;
++      }
+       if (vk_command_buffer_get_record_result(&cmd->base.vk) != VK_SUCCESS)
+          break;
+    }
+@@ -2869,3 +2878,14 @@
++static bool
++vn_cmd_prepare_indirect_statistics(VkCommandBuffer handle, const struct vn_xfb_indirect_draw *draw)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   const struct vn_pipeline *pipeline = cmd->builder.assembly_pipeline;
++   /* A native overflow fallback runs one draw and resets DrawIndex. */
++   const bool can_split = pipeline && pipeline->assembly.vertex_without_draw_index;
++   return vn_cmd_prepare_draw_statistics(handle, cmd, draw->count == 1 || can_split) &&
++          vn_cmd_capture_assembly(handle, draw);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdDrawIndirect(VkCommandBuffer commandBuffer,
+                    VkBuffer buffer,
+@@ -2879,11 +2899,7 @@
+       return;
+ #endif
+    const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = drawCount, .stride = stride };
+-   if (!drawCount)
+-      return;
+-   if (!vn_cmd_prepare_draw_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer), drawCount == 1))
+-      return;
+-   if (!vn_cmd_capture_assembly(commandBuffer, &draw))
++   if (!drawCount || !vn_cmd_prepare_indirect_statistics(commandBuffer, &draw))
+       return;
+    if (vn_cmd_replay_vertex_indirect(commandBuffer, buffer, offset, drawCount, stride, false))
+       return;
+@@ -2905,11 +2921,7 @@
+       return;
+    const struct vn_xfb_indirect_draw draw = { .buffer = buffer, .offset = offset, .count = drawCount,
+       .stride = stride, .indexed = true };
+-   if (!drawCount)
+-      return;
+-   if (!vn_cmd_prepare_draw_statistics(commandBuffer, vn_command_buffer_from_handle(commandBuffer), drawCount == 1))
+-      return;
+-   if (!vn_cmd_capture_assembly(commandBuffer, &draw))
++   if (!drawCount || !vn_cmd_prepare_indirect_statistics(commandBuffer, &draw))
+       return;
+    if (vn_cmd_replay_vertex_indirect(commandBuffer, buffer, offset, drawCount, stride, true))
+       return;
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -3744,7 +3744,7 @@
+       if (depth_convention && depth_convention->negativeOneToOne)
+          assembly->clipping_flags |= VN_CLIPPING_NEGATIVE_ONE_TO_ONE;
+    }
+-   if (geometry && VN_DEBUG(INDIRECT_DRAWS))
++   if (VN_DEBUG(COMPUTE_STATISTICS) || (geometry && VN_DEBUG(INDIRECT_DRAWS)))
+       assembly->vertex_without_draw_index = vn_vertex_without_draw_index(vertex);
+    if (geometry) {
+       const struct vn_shader_module *module = vn_shader_module_from_handle(geometry->module);

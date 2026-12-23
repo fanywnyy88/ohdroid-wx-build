@@ -1,0 +1,90 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -82,6 +82,14 @@
+              '-mfmt=c', '-c', '@INPUT@', '-o', '@OUTPUT@'],
+ )
+
++blend_transfer_unorm = custom_target(
++  'venus_blend_transfer_unorm',
++  input : 'blend-transfer.comp',
++  output : 'vn_blend_transfer_unorm.spv.h',
++  command : [bcn_glslc, '--target-env=vulkan1.1', '-O', '-DSTORAGE_FORMAT=rgba8',
++             '-mfmt=c', '-c', '@INPUT@', '-o', '@OUTPUT@'],
++)
++
+ libvn_files = files(
+   'vn_acceleration_structure.c',
+   'vn_bcn.c',
+@@ -107,7 +115,7 @@
+   'vn_ring.c',
+   'vn_renderer_internal.c',
+   'vn_renderer_util.c',
+-) + [bcn_shaders, blend_transfer, blend_transfer_f32]
++) + [bcn_shaders, blend_transfer, blend_transfer_f32, blend_transfer_unorm]
+
+ vn_incs = [
+   inc_include,
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -1798,6 +1798,14 @@
+       case VK_DYNAMIC_STATE_DEPTH_BIAS:
+       case VK_DYNAMIC_STATE_DEPTH_BOUNDS:
+       case VK_DYNAMIC_STATE_BLEND_CONSTANTS:
++      case VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE:
++      case VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE:
++      case VK_DYNAMIC_STATE_DEPTH_COMPARE_OP:
++      case VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE:
++      case VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE:
++      case VK_DYNAMIC_STATE_STENCIL_OP:
++      case VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK:
++      case VK_DYNAMIC_STATE_STENCIL_WRITE_MASK:
+       case VK_DYNAMIC_STATE_STENCIL_REFERENCE:
+       case VK_DYNAMIC_STATE_CULL_MODE:
+       case VK_DYNAMIC_STATE_FRONT_FACE:
+@@ -1829,10 +1837,10 @@
+    if (!formats || info->pNext != formats || info->renderPass ||
+        formats->colorAttachmentCount != 1 ||
+        !vn_blend_render_supports_format(dev, formats->pColorAttachmentFormats[0]) ||
+-       formats->depthAttachmentFormat != VK_FORMAT_UNDEFINED ||
+-       formats->stencilAttachmentFormat != VK_FORMAT_UNDEFINED || formats->viewMask ||
++       formats->viewMask ||
+        info->stageCount != 2 || info->flags || !vn_blend_supports_dynamic_state(info->pDynamicState) ||
+        !info->pMultisampleState || info->pMultisampleState->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT ||
++       info->pMultisampleState->alphaToCoverageEnable || info->pMultisampleState->alphaToOneEnable ||
+        blend->logicOpEnable || blend->attachmentCount != 1 ||
+        blend->pAttachments[0].colorBlendOp != VK_BLEND_OP_ADD ||
+        blend->pAttachments[0].alphaBlendOp != VK_BLEND_OP_ADD) {
+@@ -1860,8 +1868,9 @@
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    VkShaderModuleCreateInfo shader;
++   const bool unorm = formats->pColorAttachmentFormats[0] == VK_FORMAT_R8G8B8A8_UNORM;
+    VkResult result = vn_blend_lower_fragment(code, size / sizeof(uint32_t), stage->pName,
+-                                              blend->pAttachments, &shader);
++                                             blend->pAttachments, unorm, &shader);
+    if (result != VK_SUCCESS) {
+       vn_log(dev->instance, "dual-source shader could not be lowered: %d", result);
+       return result;
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -964,6 +964,17 @@
+    view->blend_storage = img->blend_storage &&
+       vn_blend_view_storage(pCreateInfo, img->base.vk.format);
+
++   /* Keep driver-private storage usage out of inherited application views. */
++   VkImageViewUsageCreateInfo host_usage = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO };
++   if (img->blend_storage && !(img->base.vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
++       !vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_USAGE_CREATE_INFO)) {
++      host_usage.usage = img->base.vk.usage;
++      host_usage.pNext = pCreateInfo->pNext;
++      local_info = *pCreateInfo;
++      local_info.pNext = &host_usage;
++      pCreateInfo = &local_info;
++   }
++
+    VkImageView view_handle = vn_image_view_to_handle(view);
+    vn_async_vkCreateImageView(dev->primary_ring, device, pCreateInfo, NULL,
+                               &view_handle);

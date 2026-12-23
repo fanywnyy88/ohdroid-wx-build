@@ -1,0 +1,111 @@
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index df9c089..b78c62b 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -818,12 +818,12 @@ vn_cmd_destroy_depth_copy_buffers(struct vn_command_buffer *cmd)
+ }
+
+ static void
+-vn_cmd_reset(struct vn_command_buffer *cmd)
++vn_cmd_reset(struct vn_command_buffer *cmd, bool release_resources)
+ {
+    struct vn_command_pool *cmd_pool = vn_cmd_pool(cmd);
+
+    vn_xfb_capture_reset(cmd);
+-   vn_vertex_replay_cmd_reset(cmd);
++   vn_vertex_replay_cmd_reset(cmd, release_resources);
+    vn_cmd_destroy_depth_copy_buffers(cmd);
+    vn_viewport_command_reset(cmd);
+    vn_blend_command_reset(cmd);
+@@ -887,7 +887,7 @@ vn_ResetCommandPool(VkDevice device,
+    list_for_each_entry_safe(struct vk_command_buffer, cmd_vk,
+                             &pool->base.vk.command_buffers, pool_link) {
+       struct vn_command_buffer *cmd = vn_cmd_from_vk(cmd_vk);
+-      vn_cmd_reset(cmd);
++      vn_cmd_reset(cmd, flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT);
+    }
+
+    if (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) {
+@@ -914,6 +914,13 @@ vn_TrimCommandPool(VkDevice device,
+    VN_TRACE_FUNC();
+    struct vn_device *dev = vn_device_from_handle(device);
+
++   struct vn_command_pool *pool = vn_command_pool_from_handle(commandPool);
++   list_for_each_entry(struct vk_command_buffer, cmd_vk,
++                       &pool->base.vk.command_buffers, pool_link) {
++      if (cmd_vk->state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL)
++         vn_vertex_replay_cmd_reset(vn_cmd_from_vk(cmd_vk), true);
++   }
++
+    vn_async_vkTrimCommandPool(dev->primary_ring, device, commandPool, flags);
+ }
+
+@@ -923,7 +930,7 @@ static void
+ vn_cmd_destroy(struct vk_command_buffer *cmd_vk)
+ {
+    struct vn_command_buffer *cmd = vn_cmd_from_vk(cmd_vk);
+-   vn_cmd_reset(cmd);
++   vn_cmd_reset(cmd, true);
+    vn_cs_encoder_fini(&cmd->cs);
+    vn_command_buffer_base_fini(&cmd->base);
+    vk_free(&cmd_vk->pool->alloc, cmd);
+@@ -1000,7 +1007,7 @@ vn_FreeCommandBuffers(VkDevice device,
+       if (!cmd)
+          continue;
+
+-      vn_cmd_reset(cmd);
++      vn_cmd_reset(cmd, true);
+       vn_cs_encoder_fini(&cmd->cs);
+       vn_command_buffer_base_fini(&cmd->base);
+       vk_free(alloc, cmd);
+@@ -1016,7 +1023,7 @@ vn_ResetCommandBuffer(VkCommandBuffer commandBuffer,
+       vn_command_buffer_from_handle(commandBuffer);
+    struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+
+-   vn_cmd_reset(cmd);
++   vn_cmd_reset(cmd, flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
+
+    vn_async_vkResetCommandBuffer(dev->primary_ring, commandBuffer, flags);
+
+@@ -1139,7 +1146,7 @@ vn_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+    size_t cmd_size;
+
+    /* reset regardless of VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT */
+-   vn_cmd_reset(cmd);
++   vn_cmd_reset(cmd, false);
+
+    struct vn_command_buffer_begin_info local_begin_info;
+    pBeginInfo =
+@@ -1617,7 +1624,8 @@ vn_cmd_replay_vertex_draw(VkCommandBuffer handle, const struct vn_vertex_replay_
+    }
+
+    struct vn_vertex_replay_job *job;
+-   const VkResult result = vn_vertex_replay_prepare(cmd, draw, &job);
++   bool reuse_in_recording;
++   const VkResult result = vn_vertex_replay_prepare(cmd, draw, &job, &reuse_in_recording);
+    if (result != VK_SUCCESS) {
+       vk_command_buffer_set_error(&cmd->base.vk, result);
+       return;
+@@ -1626,6 +1634,22 @@ vn_cmd_replay_vertex_draw(VkCommandBuffer handle, const struct vn_vertex_replay_
+       return;
+
+    VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
++   if (reuse_in_recording) {
++      /* Wait for the previous draw's metadata reads before rewriting the header.
++       * The barrier after the update also orders reuse of the vertex records. */
++      const VkBufferMemoryBarrier reuse = {
++         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++         .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
++         .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++         .buffer = job->buffer, .size = sizeof(*draw),
++      };
++      VN_CMD_ENQUEUE(vkCmdPipelineBarrier, handle,
++                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
++                        VK_PIPELINE_STAGE_TRANSFER_BIT,
++                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &reuse, 0, NULL);
++   }
+    VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, job->buffer, 0, sizeof(*draw), draw);
+    VkMemoryBarrier barrier = {
+       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,

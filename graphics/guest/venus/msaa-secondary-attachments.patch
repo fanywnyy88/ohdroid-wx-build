@@ -1,0 +1,274 @@
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index 8d77147..6e1c38a 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1521,9 +1521,7 @@ vn_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+             cmd->builder.defer_secondary = VN_DEBUG(MSAA_SECONDARY_REPLAY) &&
+                dev->compute_statistics && dev->vertex_replay &&
+                cmd->builder.secondary_statistics && !inheritance_rendering_info->viewMask &&
+-               inheritance_rendering_info->colorAttachmentCount == 1 &&
+-               inheritance_rendering_info->depthAttachmentFormat == VK_FORMAT_UNDEFINED &&
+-               inheritance_rendering_info->stencilAttachmentFormat == VK_FORMAT_UNDEFINED;
++               inheritance_rendering_info->colorAttachmentCount <= ARRAY_SIZE(cmd->builder.deferred_rendering.colors);
+          }
+       }
+    }
+@@ -2654,16 +2652,101 @@ vn_cmd_begin_rendering_native(VkCommandBuffer commandBuffer,
+    VN_CMD_ENQUEUE(vkCmdBeginRendering, commandBuffer, pRenderingInfo);
+ }
+
++static bool
++vn_cmd_secondary_attachment(const VkRenderingAttachmentInfo *attachment,
++                             VkImageAspectFlagBits aspect, VkSampleCountFlagBits *samples)
++{
++   if (!attachment)
++      return true;
++   if (attachment->pNext)
++      return false;
++   if (!attachment->imageView)
++      return true;
++
++   switch (attachment->imageLayout) {
++   case VK_IMAGE_LAYOUT_GENERAL:
++   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
++   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
++   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
++   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
++   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
++   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
++   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
++   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
++   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
++   case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
++   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
++      break;
++   default:
++      return false;
++   }
++   if (attachment->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
++       attachment->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
++       attachment->loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
++       attachment->loadOp != VK_ATTACHMENT_LOAD_OP_NONE)
++      return false;
++
++   const bool color = aspect == VK_IMAGE_ASPECT_COLOR_BIT;
++   const bool read_only = !color && vk_image_layout_is_read_only(attachment->imageLayout, aspect);
++   if (attachment->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
++       attachment->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE &&
++       !(read_only && attachment->storeOp == VK_ATTACHMENT_STORE_OP_NONE &&
++         (attachment->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
++          attachment->loadOp == VK_ATTACHMENT_LOAD_OP_NONE)))
++      return false;
++
++   /* Only fixed-function resolves can be postponed to the final rendering instance. */
++   switch (attachment->resolveMode) {
++   case VK_RESOLVE_MODE_NONE:
++   case VK_RESOLVE_MODE_AVERAGE_BIT:
++   case VK_RESOLVE_MODE_SAMPLE_ZERO_BIT:
++   case VK_RESOLVE_MODE_MIN_BIT:
++   case VK_RESOLVE_MODE_MAX_BIT:
++      break;
++   default:
++      return false;
++   }
++
++   const struct vn_image_view *view = vn_image_view_from_handle(attachment->imageView);
++   const struct vk_image *image = &view->image->base.vk;
++   if ((color && view->blend_storage) || image->samples == VK_SAMPLE_COUNT_1_BIT ||
++       (*samples && *samples != image->samples) ||
++       (image->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
++      return false;
++   *samples = image->samples;
++   return true;
++}
++
++static void
++vn_cmd_copy_secondary_rendering(struct vn_secondary_rendering *copy, const VkRenderingInfo *source)
++{
++   copy->info = *source;
++   if (source->colorAttachmentCount) {
++      memcpy(copy->colors, source->pColorAttachments, source->colorAttachmentCount * sizeof(copy->colors[0]));
++      copy->info.pColorAttachments = copy->colors;
++   } else
++      copy->info.pColorAttachments = NULL;
++   if (source->pDepthAttachment) {
++      copy->depth = *source->pDepthAttachment;
++      copy->info.pDepthAttachment = &copy->depth;
++   }
++   if (source->pStencilAttachment) {
++      copy->stencil = *source->pStencilAttachment;
++      copy->info.pStencilAttachment = &copy->stencil;
++   }
++}
++
+ static bool
+ vn_cmd_defer_secondary_rendering(struct vn_command_buffer *cmd,
+                                  const VkRenderingInfo *info)
+ {
++   struct vn_command_buffer_builder *builder = &cmd->builder;
+    if (!VN_DEBUG(MSAA_SECONDARY_REPLAY) ||
+-       cmd->builder.is_simultaneous || cmd->builder.statistics_pool ||
++       builder->is_simultaneous || builder->statistics_pool ||
+        (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) ||
+        info->flags != VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT ||
+-       info->pNext || info->viewMask || info->layerCount != 1 ||
+-       info->colorAttachmentCount != 1 || info->pDepthAttachment || info->pStencilAttachment)
++       info->pNext || info->viewMask ||
++       info->colorAttachmentCount > ARRAY_SIZE(builder->deferred_rendering.colors))
+       return false;
+
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.base.device);
+@@ -2671,34 +2754,18 @@ vn_cmd_defer_secondary_rendering(struct vn_command_buffer *cmd,
+        dev->base.vk.enabled_features.nestedCommandBuffer)
+       return false;
+
+-   const VkRenderingAttachmentInfo *color = info->pColorAttachments;
+-   if (color->pNext || !color->imageView ||
+-       (color->imageLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+-        color->imageLayout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL &&
+-        color->imageLayout != VK_IMAGE_LAYOUT_GENERAL) ||
+-       (color->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+-        color->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+-        color->loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) ||
+-       (color->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+-        color->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) ||
+-       (color->resolveMode != VK_RESOLVE_MODE_NONE &&
+-        color->resolveMode != VK_RESOLVE_MODE_AVERAGE_BIT))
+-      return false;
+-
+-   const struct vn_image_view *view = vn_image_view_from_handle(color->imageView);
+-   const struct vk_image *image = &view->image->base.vk;
+-   /* The internal passes clear CONTENTS_SECONDARY_COMMAND_BUFFERS. Keep
+-    * targets eligible for blend writeback on the original rendering path.
+-    */
+-   if (view->blend_storage || image->samples == VK_SAMPLE_COUNT_1_BIT ||
+-       (image->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
++   VkSampleCountFlagBits samples = 0;
++   for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
++      if (!vn_cmd_secondary_attachment(&info->pColorAttachments[i], VK_IMAGE_ASPECT_COLOR_BIT, &samples))
++         return false;
++   }
++   if (!vn_cmd_secondary_attachment(info->pDepthAttachment, VK_IMAGE_ASPECT_DEPTH_BIT, &samples) ||
++       !vn_cmd_secondary_attachment(info->pStencilAttachment, VK_IMAGE_ASPECT_STENCIL_BIT, &samples) ||
++       !samples)
+       return false;
+
+-   struct vn_command_buffer_builder *builder = &cmd->builder;
++   vn_cmd_copy_secondary_rendering(&builder->deferred_rendering, info);
+    builder->defer_rendering = true;
+-   builder->deferred_color = *color;
+-   builder->deferred_rendering = *info;
+-   builder->deferred_rendering.pColorAttachments = &builder->deferred_color;
+    return true;
+ }
+
+@@ -2706,7 +2773,39 @@ static void
+ vn_cmd_begin_deferred_native(VkCommandBuffer handle, struct vn_command_buffer *cmd)
+ {
+    cmd->builder.defer_rendering = false;
+-   vn_cmd_begin_rendering_native(handle, &cmd->builder.deferred_rendering);
++   vn_cmd_begin_rendering_native(handle, &cmd->builder.deferred_rendering.info);
++}
++
++static void
++vn_cmd_secondary_attachment_phase(VkRenderingAttachmentInfo *attachment, bool final)
++{
++   if (!attachment->imageView)
++      return;
++   if (final) {
++      if (attachment->loadOp != VK_ATTACHMENT_LOAD_OP_NONE ||
++          attachment->storeOp != VK_ATTACHMENT_STORE_OP_NONE)
++         attachment->loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
++      return;
++   }
++   attachment->resolveMode = VK_RESOLVE_MODE_NONE;
++   attachment->resolveImageView = VK_NULL_HANDLE;
++   attachment->resolveImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++   if (attachment->storeOp != VK_ATTACHMENT_STORE_OP_NONE)
++      attachment->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++}
++
++static void
++vn_cmd_secondary_rendering_phase(struct vn_secondary_rendering *phase,
++                                 const VkRenderingInfo *source, bool final)
++{
++   vn_cmd_copy_secondary_rendering(phase, source);
++   phase->info.flags = 0;
++   for (uint32_t i = 0; i < source->colorAttachmentCount; i++)
++      vn_cmd_secondary_attachment_phase(&phase->colors[i], final);
++   if (source->pDepthAttachment)
++      vn_cmd_secondary_attachment_phase(&phase->depth, final);
++   if (source->pStencilAttachment)
++      vn_cmd_secondary_attachment_phase(&phase->stencil, final);
+ }
+
+ static void
+@@ -2720,29 +2819,23 @@ vn_cmd_replay_secondary_rendering(VkCommandBuffer handle, struct vn_command_buff
+    /* Load or clear once, then preserve samples across the internal replay
+     * cuts. The final pass below is the only one with the application's resolve.
+     */
+-   VkRenderingAttachmentInfo color = builder->deferred_color;
+-   color.resolveMode = VK_RESOLVE_MODE_NONE;
+-   color.resolveImageView = VK_NULL_HANDLE;
+-   color.resolveImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+-   color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+-   VkRenderingInfo info = builder->deferred_rendering;
+-   info.flags = 0;
+-   info.pColorAttachments = &color;
++   const VkRenderingInfo *original = &builder->deferred_rendering.info;
++   struct vn_secondary_rendering phase;
++   vn_cmd_secondary_rendering_phase(&phase, original, false);
+
+    vn_cmd_invalidate_secondary_state(cmd);
+-   vn_cmd_begin_rendering_native(handle, &info);
++   vn_cmd_begin_rendering_native(handle, &phase.info);
+    vn_cmd_replay_queue(cmd, vn_command_buffer_from_handle(secondary));
+
+    VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
+    vn_cmd_end_rendering(cmd);
+-   vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+-                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+-                               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+-                               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+-
+-   color = builder->deferred_color;
+-   color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+-   vn_cmd_begin_rendering_native(handle, &info);
++   if (cmd->xfb.attachment_stages)
++      vn_cmd_vertex_replay_barrier(handle, cmd->xfb.attachment_stages, cmd->xfb.attachment_stages,
++                                  cmd->xfb.attachment_writes,
++                                  cmd->xfb.attachment_reads | cmd->xfb.attachment_writes);
++
++   vn_cmd_secondary_rendering_phase(&phase, original, true);
++   vn_cmd_begin_rendering_native(handle, &phase.info);
+    vn_cmd_invalidate_secondary_state(cmd);
+ }
+
+diff --git a/src/virtio/vulkan/vn_command_buffer.h b/src/virtio/vulkan/vn_command_buffer.h
+index bae69da..baba0ae 100644
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -80,6 +80,13 @@ struct vn_ordered_query_scope {
+
+ void vn_cmd_secondary_replay_init(struct vn_device *dev);
+
++struct vn_secondary_rendering {
++   VkRenderingInfo info;
++   VkRenderingAttachmentInfo colors[MESA_VK_MAX_COLOR_ATTACHMENTS];
++   VkRenderingAttachmentInfo depth;
++   VkRenderingAttachmentInfo stencil;
++};
++
+ struct vn_command_buffer_builder {
+    /* track the active legacy render pass */
+    const struct vn_render_pass *render_pass;
+@@ -100,8 +107,7 @@ struct vn_command_buffer_builder {
+    bool replay_secondary;
+    /* Inputs for the deferred primary rendering contain no borrowed arrays. */
+    bool defer_rendering;
+-   VkRenderingInfo deferred_rendering;
+-   VkRenderingAttachmentInfo deferred_color;
++   struct vn_secondary_rendering deferred_rendering;
+    VkCommandBuffer deferred_secondary;
+    VkQueryPool statistics_pool;
+    uint32_t statistics_index;

@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Thu, 19 Nov 2026 20:58:50 +0800
+Subject: [PATCH] um: keep OHOS BSS outside the RELRO pages
+
+---
+ arch/um/kernel/dyn.lds.S | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/arch/um/kernel/dyn.lds.S b/arch/um/kernel/dyn.lds.S
+index 21cb40a672f97440f555af3df2fbcaa7113997a0..23e86cfa55d06ce40e487075a9a80e8f3c8bcdc4 100644
+--- a/arch/um/kernel/dyn.lds.S
++++ b/arch/um/kernel/dyn.lds.S
+@@ -168,6 +168,10 @@ SECTIONS
+   .got            : { *(.got.plt) *(.got) }
+   _edata = .;
+   PROVIDE (edata = .);
++#ifdef UML_HOST_OHOS
++  /* Keep mutable BSS outside the pages sealed after ELF relocation. */
++  . = ALIGN(PAGE_SIZE);
++#endif
+   .bss            : {
+    __bss_start = .;
+    *(.dynbss)

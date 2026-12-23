@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Reviewed selection from Kernarium. The patch bodies stay in the pinned
+# Kernarium commit; this file fixes the order and content.
+revision=cd78628b3f52009833bd8ca50648be0bac635c8a
+upstream_series_tree=6fbfd60e9d1e7189ac97e1e5f1bf64416c58b742
+patch	d54e2429f4c6d0f260bc2833d503104321f5f68e	virgl-reference-count-the-shared-fence-table.patch
+patch	19f4dda6274d0ec858a31571816dfcf5ef0861fe	vrend-recognise-a-Mesa-host-driver-by-its-GL-vendor.patch
+patch	9fa3c23aac3e332fa56368e08a141cb7d16b5a50	vrend-back-coherent-buffers-with-shared-host-pages.patch
+patch	cb3812fa5174d736fea94419866c182939ff32bf	virgl-complete-a-query-a-guest-spins-on-without-a-fence.patch
+patch	e5abb49c099d1849fba71a0d24cebef9dd12e1d4	vrend-stop-a-context-error-from-stranding-the-guest.patch
+patch	40fac8db8a8b0a2b56c4a4c9c13f10c5246e07ab	vrend-require-EXT_texture_shadow_lod-only-for-a-real-bias-or-LOD.patch
+patch	aca792ec07c1e0aebd83645aa52a45208443c49c	vrend-do-not-export-a-fence-descriptor-a-host-only-emulates.patch
+patch	655eb032bcc584ae0c7dd3eb0a251c42edfaca8f	vrend-type-integer-attachments-and-attributes-on-a-core-profile.patch
+patch	7d6000f0aa0b3a3aa0e73127c2fec4a27d671a6f	vrend-copy-between-the-formats-of-one-GL-copy-view-class.patch
+patch	e1a1d4a5b92fd7f462fb2b06d623f50a2ba57167	vrend-keep-an-integer-result-integer-at-an-integer-destination.patch
+patch	ea951489aa5a62560a9666dd6ae939b2b8adcce0	vrend-convert-a-Z24X8-depth-by-width-not-by-scale.patch
+patch	e0ee27f14cb3806a30320388044f88a07f3d773f	vrend-recover-the-byte-offset-a-texture-buffer-view-was-given.patch
+patch	3c3b8364e3a7738eefb16ebe9c1ffb2921c182cf	vrend-read-a-texture-offset-at-the-type-its-register-has.patch
+patch	bc0f3876410584edbadb48fe99cd094b2689c1fd	vrend-write-a-sampler-s-texture-unit-once-not-on-every-bind.patch
+patch	3cf11e9cc01938124d25c87ffbf8e6837f87d06d	vrend-import-a-shared-memory-blob-where-nothing-can-build-a-texture-.patch
+patch	b507fc235a89830d224b72fa79a4da2c3dd69e7e	vrend-check-for-a-host-GL-error-once-per-command-buffer.patch
+patch	381d1b42853adee296785ce83773de909b405a19	vrend-bind-a-shader-s-buffers-from-the-lowest-one-it-declares.patch
+patch	cbf70514495b997fc14116bcbf10f0f36e84a9ed	vrend-let-a-release-build-emit-renderer-debug-output.patch
+patch	01c13b2b3df64ae590b0c588b67555675c490c4c	vrend-read-a-tessellation-control-shader-s-own-gl_PerVertex-output.patch
+patch	5bd1b65681795fffa7d1e92b0e51ffe0c9c92512	vrend-share-an-exported-texture-through-host-memory.patch
+patch	aeb8bc44fcd4d7f57f195fdddd43b2eb90aba028	u_thread-leave-the-synchronous-fault-signals-unblocked-on-driver-thr.patch
+patch	1c9733353fa607a80d055798dc51468bd642c580	vrend-emit-a-geometry-shader-s-own-clip-and-cull-distances.patch
+patch	011e9f1112662052340886250e9927842b31badd	vrend-resolve-an-indirect-atomic-counter-against-its-buffer.patch
+patch	85159510b0f324c7024c50dd148e3f7e9d92b248	vrend-offer-a-depth-format-only-where-the-host-stores-it.patch
+patch	48eee48136ff1b96c69f4d2b0e91664c8d74f322	vrend-give-an-unbound-shader-image-its-own-empty-image-unit.patch
+patch	14ff8e389b25bbff9106f301f2687d801684e981	vrend-cut-the-requested-box-out-of-a-whole-level-texture-readback.patch
+patch	a5e31b75ae7f7c8d787cd903b3c58a6ea96ac6fe	vrend-view-whole-cubes-when-a-cube-array-layer-face-needs-one.patch
+patch	ade2cb0bd7da81b79a058c0e322384cb6a630fe5	vrend-handle-unavailable-host-GL-contexts.patch
+patch	31393d4e9acc016b5f93677807c04d9bf27620d9	vrend-read-a-copy-transfer-back-into-the-staging-buffer-it-names.patch
+patch	75462a2b3584acadb9bb4c91682cbf57f7259c79	vrend-hand-the-guest-a-new-texture-zeroed.patch
+patch	6ff1d3679a1c9c8022405b0d8ecb1b2d30ee5abb	vrend-advertise-scanout-only-for-the-formats-a-display-presents.patch
+patch	029591146fc79592cd004eb4875e6210325166d1	vrend-ignore-a-plane-number-that-a-texture-cannot-honour.patch
+patch	1a47cb21f5cb6f0c40797945e6f828ae724a1ef1	vrend-offer-an-eight-bit-stencil-format-that-needs-no-depth-plane.patch
+patch	d9910d185f120b30748839a582eedea425d4dd28	vrend-release-external-EGL-bookkeeping-without-GBM.patch
+patch	dd686e7babe0a51371efa6cfbcb16ff57e2f40a0	vrend-report-the-storage-size-of-a-resource.patch
+patch	4e95aadd538a7a90d629ab5cc005e1d865914187	vrend-offer-ETC1-ETC2-EAC-and-ASTC-on-a-desktop-GL-host.patch
+patch	9df882f6e7558a9cb2efccad74a3093ba7048ad5	venus-ignore-the-bytes-a-guest-gives-a-pipeline-cache.patch
+replay_tree=5c735782b277a8055ad2cc57e36208569236fd9d47b9d74f3f3ab3198491f809

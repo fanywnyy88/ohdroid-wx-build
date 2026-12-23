@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MIT
+#version 450
+
+layout(local_size_x = 1) in;
+
+struct Draw {
+    uint first_primitive;
+    uint primitive_step;
+    uint count_slot;
+    uint draw_index;
+    uint tessellation;
+    uint geometry_invocations;
+    uint clipping_input;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer Parameters {
+    uvec4 values[64];
+    Draw draws[64];
+} parameters;
+
+layout(set = 0, binding = 1, std430) buffer Queries {
+    uint words[];
+} queries;
+
+layout(push_constant) uniform Query {
+    uint compute_word;
+    uint vertices_word;
+    uint primitives_word;
+    uint geometry_word;
+    uint clipping_word;
+    uint tcs_word;
+    uint count;
+    uint reduction;
+} query;
+
+const uint unused_word = ~0u;
+const uint reduce_restart = 1;
+const uint reduce_geometry_output = 2;
+const uint reduce_packed = 3;
+const uint reduce_range_query = 4;
+const uint copy_query = 5;
+const uint reduce_vertex_replay = 6;
+const uint reduce_vertex_replay_clipping = 7;
+
+uvec2 multiply(uvec2 value, uint factor)
+{
+    uint hi, lo;
+    umulExtended(value.x, factor, hi, lo);
+    return uvec2(lo, hi + value.y * factor);
+}
+
+uvec2 add(uvec2 a, uvec2 b)
+{
+    const uint low = a.x + b.x;
+    return uvec2(low, a.y + b.y + uint(low < a.x));
+}
+
+void accumulate(uint word, uvec2 value)
+{
+    if (word == unused_word)
+        return;
+    const uvec2 sum = add(uvec2(queries.words[word], queries.words[word + 1]), value);
+    queries.words[word] = sum.x;
+    queries.words[word + 1] = sum.y;
+}
+
+uint source_word(uint word)
+{
+    return parameters.values[word / 4][word % 4];
+}
+
+void copy_query_results()
+{
+    const uint result_64 = 0x1;
+    const uint with_availability = 0x4;
+    const uint partial = 0x8;
+    const uint flags = query.primitives_word;
+    const uint availability_word = query.compute_word + 2 * query.count;
+    const uint available = source_word(availability_word);
+    const uint step = (flags & result_64) != 0 ? 2 : 1;
+    if (available != 0 || (flags & partial) != 0) {
+        for (uint i = 0; i < query.count; ++i) {
+            const uint src = query.compute_word + 2 * i;
+            const uint dst = query.vertices_word + step * i;
+            const uint low = available != 0 ? source_word(src) : 0;
+            const uint high = available != 0 ? source_word(src + 1) : 0;
+            queries.words[dst] = step == 1 && query.geometry_word != 0 && high != 0
+               ? ~0u : low;
+            if (step == 2)
+                queries.words[dst + 1] = high;
+        }
+    }
+    if ((flags & with_availability) != 0) {
+        const uint dst = query.vertices_word + step * query.count;
+        queries.words[dst] = available;
+        if (step == 2)
+            queries.words[dst + 1] = 0;
+    }
+}
+
+void main()
+{
+    if (query.reduction == copy_query) {
+        copy_query_results();
+        return;
+    }
+    if (query.reduction == reduce_range_query) {
+        if (query.geometry_word != 0 &&
+            (parameters.values[1].x == 0 || parameters.values[1].y == 0))
+            return;
+        const uvec4 values = parameters.values[0];
+        if (query.primitives_word != 0) {
+            accumulate(query.vertices_word, values.xy);
+            if (query.count == 2)
+                accumulate(query.vertices_word + 2, values.zw);
+        } else if (any(notEqual(values.xy, uvec2(0)))) {
+            queries.words[query.vertices_word] = 1;
+        }
+        return;
+    }
+    if (query.reduction == reduce_packed) {
+        const uvec4 tail = parameters.values[query.count / 2];
+        const uint valid = (query.count % 2 == 0) ? tail.x : tail.z;
+        if (valid == 0) {
+            queries.words[query.clipping_word] = 0;
+            return;
+        }
+        for (uint i = 0; i < query.count; ++i) {
+            const uvec4 pair = parameters.values[i / 2];
+            accumulate(query.vertices_word + i * 2, i % 2 == 0 ? pair.xy : pair.zw);
+        }
+        return;
+    }
+    if (query.reduction == reduce_vertex_replay || query.reduction == reduce_vertex_replay_clipping) {
+        const bool count_clipping = query.reduction == reduce_vertex_replay_clipping;
+        uvec2 total = uvec2(0);
+        uvec2 clipping = uvec2(0);
+        uint overflow = 0;
+        for (uint i = 0; i < query.count; ++i) {
+            total = add(total, uvec2(parameters.values[i].x, 0));
+            overflow |= parameters.values[i].y;
+            if (count_clipping)
+                clipping = add(clipping, parameters.values[i].zw);
+        }
+        if (overflow != 0)
+            queries.words[query.clipping_word] = 0;
+        accumulate(query.vertices_word, total);
+        if (count_clipping)
+            accumulate(query.primitives_word, clipping);
+        return;
+    }
+    if (query.reduction == reduce_geometry_output) {
+        uvec2 total = uvec2(0);
+        for (uint i = 0; i < query.count; ++i)
+            total = add(total, parameters.values[i].zw);
+        accumulate(query.geometry_word, total);
+        accumulate(query.clipping_word, total);
+        return;
+    }
+    if (query.compute_word != unused_word) {
+        uvec2 total = uvec2(0);
+        for (uint i = 0; i < query.count; ++i) {
+            const uvec4 args = parameters.values[i];
+            const uvec2 invocations = multiply(uvec2(args.x, 0), args.y);
+            total = add(total, multiply(multiply(invocations, args.z), args.w));
+        }
+        accumulate(query.compute_word, total);
+        return;
+    }
+
+    uvec2 vertices = uvec2(0);
+    uvec2 assembled = uvec2(0);
+    uvec2 geometry = uvec2(0);
+    uvec2 clipping = uvec2(0);
+    uvec2 patches = uvec2(0);
+    for (uint i = 0; i < query.count; ++i) {
+        const Draw draw = parameters.draws[i];
+        if (draw.count_slot != unused_word && draw.draw_index >= parameters.values[draw.count_slot].w)
+            continue;
+        const uvec3 args = parameters.values[i].xyz;
+        vertices = add(vertices, multiply(uvec2(args.x, 0), args.y));
+        const uint primitives = query.reduction == reduce_restart ? args.z :
+            (args.x >= draw.first_primitive ? 1 + (args.x - draw.first_primitive) / draw.primitive_step : 0);
+        const uvec2 total = multiply(uvec2(primitives, 0), args.y);
+        assembled = add(assembled, total);
+        geometry = add(geometry, multiply(total, draw.geometry_invocations));
+        if (draw.clipping_input != 0)
+            clipping = add(clipping, total);
+        if (draw.tessellation != 0)
+            patches = add(patches, total);
+    }
+    accumulate(query.vertices_word, vertices);
+    accumulate(query.primitives_word, assembled);
+    accumulate(query.geometry_word, geometry);
+    accumulate(query.clipping_word, clipping);
+    accumulate(query.tcs_word, patches);
+}

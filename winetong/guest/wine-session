@@ -1,0 +1,356 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -eu
+
+export HOME=/home/winetong USER=winetong LOGNAME=winetong
+export WINEPREFIX="$HOME/.wine"
+# mscoree and mshtml stay enabled for applications: the product media ships
+# wine-mono and wine-gecko under /usr/share/wine, so Wine can install the
+# matching addon into the prefix from the local MSI instead of opening the
+# download dialog. Only the first-boot wineboot runs with mscoree disabled
+# (see below), so the prefix init does not pay for the Mono MSI; the add-ons
+# are installed on demand from Settings or lazily on first use.
+
+: "${DISPLAY:?Weston did not provide an XWayland display}"
+printf 'WINETONG_XWAYLAND_DISPLAY=%s\n' "$DISPLAY"
+# Match both the explorer session and independent launches from winetong_ctl.
+if [ -r /usr/local/libexec/uml-x11-ime-start ]; then
+    export UML_XIM_EDITOR_PORT=5203
+    . /usr/local/libexec/uml-x11-ime-start || :
+fi
+# Wine maps its Unix working directory to a Windows drive path. The winetong
+# user's Unix home is outside every drive (Z: is the download share, C: is
+# the prefix), so running from $HOME makes Wine fall back to C:\windows and
+# leaves the shell with a current directory that ShellExecute cannot restore.
+# Start from the prefix's C: drive instead; drive_c is created here on first
+# boot and wineboot populates it later.
+mkdir -p "$WINEPREFIX/drive_c"
+cd "$WINEPREFIX/drive_c"
+
+ctl_state=/run/winetong/ctl-state
+# Serialized with init's ctl-state writers through this lock file (created by
+# init, owned by winetong); locking is skipped when flock is absent.
+ctl_state_lock=/run/winetong/ctl-state.lock
+
+# Replaces only the wine_pid field of the control-state line written by init.
+record_wine_pid() {
+    state_weston=0
+    state_hostfs_c=0
+    state_hostfs_z=0
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>>"$ctl_state_lock"
+        flock 9
+    fi
+    state_line=$(cat "$ctl_state" 2>/dev/null || :)
+    for token in $state_line; do
+        case $token in
+            weston=*) state_weston=${token#weston=} ;;
+            hostfs_c=*) state_hostfs_c=${token#hostfs_c=} ;;
+            hostfs_z=*) state_hostfs_z=${token#hostfs_z=} ;;
+        esac
+    done
+    printf 'weston=%s hostfs_c=%s hostfs_z=%s wine_pid=%s\n' \
+        "$state_weston" "$state_hostfs_c" "$state_hostfs_z" "$1" > "$ctl_state"
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>&-
+    fi
+}
+
+have_z=0
+mkdir -p "$WINEPREFIX/dosdevices"
+if [ "${WINETONG_HOSTFS:-0}" = 1 ]; then
+    ln -sfn ../drive_c "$WINEPREFIX/dosdevices/c:"
+fi
+if [ "${WINETONG_HOSTFS_Z:-0}" = 1 ] || mountpoint -q /mnt/winetong-downloads; then
+    ln -sfn /mnt/winetong-downloads "$WINEPREFIX/dosdevices/z:"
+    have_z=1
+else
+    # wineboot maps Z: to the guest root by default. Never leave that mapping
+    # visible: a C-only session gets an empty private directory instead, so
+    # Explorer cannot browse the Linux rootfs.
+    empty_drive="$HOME/.local/share/winetong/empty-drive"
+    install -d -m 0700 "$empty_drive"
+    ln -sfn "$empty_drive" "$WINEPREFIX/dosdevices/z:"
+fi
+
+# A default desktop left by the previous session must not be visible to this
+# boot's early wine processes: they would open the "shell" desktop object
+# before explorer, and explorer's CreateDesktopW would then fail because the
+# object already exists, killing the session. Strip the value from the prefix
+# file before any wine process starts; it is re-added once the desktop is up.
+if [ -f "$WINEPREFIX/user.reg" ]; then
+    sed -i '/^"Desktop"="shell"$/d' "$WINEPREFIX/user.reg"
+fi
+
+wine --version
+
+# Initialization resumes from a marker: a prefix with system.reg or
+# .update-timestamp but no marker is not valid and re-runs wineboot --init.
+# A session killed mid-init leaves truncated registry files that make wine
+# treat the prefix as a broken 32-bit installation, so the rebuild first
+# drops those artifacts; drive_c keeps its mount and its contents (the
+# setup pass overwrites the partial copies).
+init_marker="$WINEPREFIX/.winetong-init-complete"
+if [ ! -f "$init_marker" ]; then
+    rm -f "$WINEPREFIX"/system.reg "$WINEPREFIX"/user.reg "$WINEPREFIX"/userdef.reg
+    rm -f "$WINEPREFIX"/.update-timestamp
+    rm -rf "$WINEPREFIX"/wineserver-*
+    init_rc=0
+    # wineboot registers mscoree while it builds the prefix, and that
+    # registration runs the wine-mono MSI (measured: a 230 MB tree under
+    # drive_c/windows/mono). Disabling mscoree for this one process keeps the
+    # first boot free of the Mono install; the fake-DLL registration still
+    # comes from wine.inf, and the add-on is installed later from Settings
+    # (install-mono.bat) or lazily on the first .NET use.
+    WINEDLLOVERRIDES=mscoree=d wineboot --init || init_rc=$?
+    if [ "$init_rc" -ne 0 ] ||
+        [ ! -r "$WINEPREFIX/drive_c/windows/system32/kernel32.dll" ] ||
+        [ ! -r "$WINEPREFIX/system.reg" ]; then
+        printf '%s\n' 'WINETONG_INIT_FAILED' >&2
+        exit 1
+    fi
+    touch "$init_marker"
+fi
+printf '%s\n' 'WINETONG_PREFIX_READY'
+
+# The built-in Notepad defaults to the bitmap System font in a fresh prefix.
+# Seed a font with Chinese glyphs when Notepad has no saved font preference.
+notepad_settings='HKCU\Software\Microsoft\Notepad'
+if [ -r /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc ] &&
+    ! wine reg query "$notepad_settings" /v lfFaceName >/dev/null 2>&1; then
+    wine reg add "$notepad_settings" /v lfFaceName /t REG_SZ /d 'WenQuanYi Zen Hei' /f >/dev/null ||
+        printf '%s\n' 'winetong: cannot set the default Notepad font' >&2
+fi
+
+# Settings installs the Wine add-ons on demand. The ctl service can only
+# launch regular files inside drive C, so each add-on gets a batch script
+# there; the MSIs stay at their standard /usr/share/wine paths and the
+# scripts reach them through the unix namespace (Z: is remapped away from
+# the rootfs). A run writes mono.ok/mono.failed (or gecko.*), which the app
+# reads to settle the Settings row even after a restart.
+addon_dir="$WINEPREFIX/drive_c/ProgramData/WineTong/addons"
+install -d -m 0755 "$addon_dir"
+write_addon_script() {
+    script=$1
+    msi=$2
+    name=$3
+    {
+        printf '%s\r\n' '@echo off'
+        printf '"C:\\windows\\system32\\msiexec.exe" /i "\\\\?\\unix%s" /qn\r\n' "$msi"
+        printf '%s\r\n' 'if errorlevel 1 goto fail'
+        printf 'echo ok > "C:\\ProgramData\\WineTong\\addons\\%s.ok"\r\n' "$name"
+        printf '%s\r\n' 'exit /b 0'
+        printf '%s\r\n' ':fail'
+        printf 'echo fail > "C:\\ProgramData\\WineTong\\addons\\%s.failed"\r\n' "$name"
+        printf '%s\r\n' 'exit /b 1'
+    } > "$addon_dir/$script"
+}
+mono_msi=
+for candidate in /usr/share/wine/mono/wine-mono-*-x86.msi; do
+    [ -f "$candidate" ] && { mono_msi=$candidate; break; }
+done
+if [ -n "$mono_msi" ]; then
+    write_addon_script install-mono.bat "$mono_msi" mono
+else
+    rm -f "$addon_dir/install-mono.bat"
+fi
+gecko64_msi=
+for candidate in /usr/share/wine/gecko/wine-gecko-*-x86_64.msi; do
+    [ -f "$candidate" ] && { gecko64_msi=$candidate; break; }
+done
+gecko32_msi=
+for candidate in /usr/share/wine/gecko/wine-gecko-*-x86.msi; do
+    [ -f "$candidate" ] && { gecko32_msi=$candidate; break; }
+done
+if [ -n "$gecko64_msi" ] && [ -n "$gecko32_msi" ]; then
+    {
+        printf '%s\r\n' '@echo off'
+        printf '"C:\\windows\\system32\\msiexec.exe" /i "\\\\?\\unix%s" /qn\r\n' "$gecko64_msi"
+        printf '%s\r\n' 'if errorlevel 1 goto fail'
+        printf '"C:\\windows\\system32\\msiexec.exe" /i "\\\\?\\unix%s" /qn\r\n' "$gecko32_msi"
+        printf '%s\r\n' 'if errorlevel 1 goto fail'
+        printf 'echo ok > "C:\\ProgramData\\WineTong\\addons\\gecko.ok"\r\n'
+        printf '%s\r\n' 'exit /b 0'
+        printf '%s\r\n' ':fail'
+        printf 'echo fail > "C:\\ProgramData\\WineTong\\addons\\gecko.failed"\r\n'
+        printf '%s\r\n' 'exit /b 1'
+    } > "$addon_dir/install-gecko.bat"
+else
+    rm -f "$addon_dir/install-gecko.bat"
+fi
+
+# shell32's unixfs extension registers a "/" entry in Explorer's namespace.
+# Delete that registration after wineboot so My Computer cannot browse the
+# rootfs; Z: is separately remapped above. A later prefix upgrade may recreate
+# the key, so every session removes it before explorer starts.
+wine reg delete 'HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\Namespace\{9D20AAE8-0625-44B0-9CA7-71889C2254D9}' /f >/dev/null 2>&1 || true
+
+dxvk_prefix=/usr/local/libexec/winetong-dxvk-prefix
+if [ -x "$dxvk_prefix" ]; then
+    if ! "$dxvk_prefix"; then
+        printf '%s\n' 'WINETONG_DXVK_SETUP_FAILED' >&2
+    fi
+    if [ -f "$WINEPREFIX/drive_c/windows/.winetong-dxvk" ]; then
+        export WINEDLLOVERRIDES='d3d8,d3d9,d3d10core,d3d11,dxgi=b'
+    fi
+fi
+
+# Set the prefix's Windows system DPI before Explorer creates the desktop.
+wine_dpi=$(awk '
+    BEGIN { dpi = 192 }
+    {
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /^winetong_dpi=(96|120|144|168|192|216|240|288|336|384)$/) {
+                split($i, option, "=")
+                dpi = option[2]
+            }
+        }
+    }
+    END { print dpi }
+' /proc/cmdline)
+# Weston's autolaunch does not guarantee the session environment reaches
+# explorer, and the target processes are spawned by the control service. Set
+# the Xcursor theme and size here as well so every Wine process loads the
+# DPI-sized staged theme instead of its 32 px built-in cursors.
+export XCURSOR_THEME=Adwaita
+export XCURSOR_SIZE=$((wine_dpi * 24 / 96))
+printf 'WINETONG_CURSOR_ENV=%s/%s\n' "$XCURSOR_THEME" "$XCURSOR_SIZE"
+if wine reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d "$wine_dpi" /f >/dev/null; then
+    printf 'WINETONG_UI_DPI=%s\n' "$wine_dpi"
+else
+    printf 'WINETONG_UI_DPI_FAILED=%s\n' "$wine_dpi" >&2
+fi
+
+# The diagnostic roundtrip is a probe-boot feature gated by the kernel
+# cmdline, not something to run in product boots.
+if [ "${WINETONG_HOSTFS:-0}" = 1 ] && grep -q 'winetong_hostfs_probe=1' /proc/cmdline; then
+    test -r "$WINEPREFIX/drive_c/windows/system32/kernel32.dll"
+    wine cmd /d /c 'type C:\.winetong-hostfs-probe\in.txt>C:\.winetong-hostfs-probe\out.txt'
+    if [ "$have_z" = 1 ]; then
+        wine cmd /d /c 'type Z:\.winetong-hostfs-probe\in.txt>Z:\.winetong-hostfs-probe\out.txt'
+    fi
+    printf '%s\n' 'WINETONG_HOSTFS_WINE_IO_COMPLETE'
+fi
+# The desktop name "shell" aligns with WineHua's launch line. Wine's
+# get_default_enable_shell treats a desktop literally named "shell" as
+# shell-enabled on its own, so this key is belt and suspenders rather than
+# required; writing it keeps the enabled behavior identical under both
+# branches of that check.
+wine reg add 'HKCU\Software\Wine\Explorer\Desktops\shell' /v EnableShell /t REG_DWORD /d 1 /f
+
+# Match the virtual desktop to the output size reported by XWayland.
+display_size=$(xwininfo -root | awk '
+    $1 == "Width:" { width = $2 }
+    $1 == "Height:" { height = $2 }
+    END { if (width > 0 && height > 0) printf "%dx%d", width, height }
+')
+test -n "$display_size"
+
+# WineTong owns the XWayland output, so Windows applications change their
+# display modes within the Wine session rather than through the host output.
+if wine reg add 'HKCU\Software\Wine\X11 Driver' /v EmulateModeset /t REG_SZ /d Y /f >/dev/null; then
+    printf '%s\n' 'WINETONG_EMULATE_MODESET=1'
+else
+    printf '%s\n' 'WINETONG_EMULATE_MODESET_FAILED' >&2
+fi
+
+# Execution environment for the control service: it reads this file when it
+# spawns a launched target with the same DISPLAY and prefix that created the
+# boot desktop, so the target joins the existing "shell" desktop through the
+# wineserver's global desktop state. Written atomically; the launch path
+# reports BUSY until it exists.
+ctl_env=/run/winetong/ctl.env
+{
+    printf 'DISPLAY=%s\n' "$DISPLAY"
+    printf 'WINEPREFIX=%s\n' "$WINEPREFIX"
+    printf 'XMODIFIERS=%s\n' "${XMODIFIERS:-}"
+    printf 'HOME=%s\n' "$HOME"
+    awk 'BEGIN { engine = 0 }
+        { for (i = 1; i <= NF; i++) if ($i ~ /^winetong_dx_engine=[0-3]$/) engine = substr($i, length($i)) }
+        END { print "D3D_RENDERER=" engine }' /proc/cmdline
+} > "$ctl_env.tmp"
+mv "$ctl_env.tmp" "$ctl_env"
+
+# Explorer keeps the virtual desktop alive only while its command-line target
+# runs, so the session anchors on a never-exiting keep-alive program instead
+# of leaving explorer with an empty command line. The keep-alive ships in the
+# media payload; diagnostic probe boots keep their --verify anchor because
+# their markers depend on it. With the anchor, the session's own exit comes
+# from the weston/keep-alive lifecycle rather than from any launched target:
+# targets are independent child processes of the control service.
+# Which anchor explorer carries decides whether the PE32/PE32+ marker wait
+# below applies: only the diagnostic probe anchor writes those markers. The
+# keep-alive anchor has arguments too but never writes them, so gating the
+# wait on the argument count leaves the execution-probe hook unreachable for
+# the whole session on keep-alive boots (pad defect observed 2026-11-24).
+probe_anchor=0
+set --
+if [ "$(cat /usr/local/libexec/winetong-probe/enabled)" = 1 ]; then
+    # Both probes live beside each other in drive C: the PE32+ probe starts
+    # the PE32 probe from its own directory. The interchange flags and the
+    # anchor path must not depend on Z:, which wine-session remaps to the
+    # download grant when one exists.
+    probe_root="$WINEPREFIX/drive_c/ProgramData/WineTong"
+    probe_dir="$probe_root/probe"
+    install -d -m 0755 "$probe_dir"
+    install -m 0755 /usr/local/libexec/winetong-probe/desktop-probe-x86_64.exe \
+        "$probe_dir/desktop-probe-x86_64.exe"
+    install -m 0755 /usr/local/libexec/winetong-probe/desktop-probe-i686.exe \
+        "$probe_dir/desktop-probe-i686.exe"
+    rm -f "$probe_root/winetong-probe-pe32plus.ok" "$probe_root/winetong-probe-pe32.ok"
+    set -- 'C:\ProgramData\WineTong\probe\desktop-probe-x86_64.exe' --verify
+    probe_anchor=1
+elif [ -f /usr/local/libexec/winetong/keep-alive.exe ]; then
+    # The anchor is a Wine-internal program. Keep it inside drive C instead of
+    # reaching through Z:, because Z: is remapped to the download grant when a
+    # download directory exists and no longer names the guest root.
+    keepalive_dir="$WINEPREFIX/drive_c/ProgramData/WineTong"
+    install -d -m 0755 "$keepalive_dir"
+    install -m 0755 /usr/local/libexec/winetong/keep-alive.exe "$keepalive_dir/keep-alive.exe"
+    set -- 'C:\ProgramData\WineTong\keep-alive.exe'
+fi
+printf '%s\n' 'WINETONG_DESKTOP_STARTING'
+if /usr/local/libexec/winetong_ctl --supports-desktop-renderer >/dev/null 2>&1; then
+    /usr/local/libexec/winetong_ctl --wine-desktop "$ctl_env" explorer "/desktop=shell,$display_size,x11" "$@" &
+else
+    wine explorer "/desktop=shell,$display_size,x11" "$@" &
+fi
+wine_pid=$!
+record_wine_pid "$wine_pid"
+desktop_ready=0
+while kill -0 "$wine_pid" 2>/dev/null; do
+    if xwininfo -root -tree | grep -Fiq '"shell - Wine Desktop"'; then
+        desktop_ready=1
+        break
+    fi
+    sleep 1
+done
+if [ "$desktop_ready" = 1 ]; then
+    # Publish the default desktop only after explorer owns it. Every later
+    # independently started wine process (the control service's targets)
+    # opens this desktop, so its windows are children of the shell desktop
+    # instead of root windows that Weston kiosk would show fullscreen and
+    # undecorated. Setting the value earlier would pre-create the desktop
+    # object and make explorer's own CreateDesktopW fail.
+    wine reg add 'HKCU\Software\Wine\Explorer' /v Desktop /t REG_SZ /d shell /f >/dev/null ||
+        printf '%s\n' 'WINETONG_DESKTOP_JOIN_FAILED' >&2
+    printf '%s\n' 'WINETONG_READY'
+fi
+if [ "$probe_anchor" = 1 ]; then
+    while kill -0 "$wine_pid" 2>/dev/null; do
+        if [ -f "$probe_root/winetong-probe-pe32plus.ok" ] && [ -f "$probe_root/winetong-probe-pe32.ok" ]; then
+            printf '%s\n' 'WINETONG_PE32PLUS_PE32_IO_OK'
+            break
+        fi
+        sleep 1
+    done
+fi
+diagnostics=/run/winetong-diagnostics.sh
+if [ "${WINETONG_GPU_WIN:-0}" = 1 ] && [ "$desktop_ready" = 1 ]; then
+    /usr/local/libexec/winetong-gpu-smoke/run-wine &
+elif [ "${WINETONG_GPU_X11:-0}" = 1 ] && [ "$desktop_ready" = 1 ]; then
+    /usr/local/libexec/winetong-gpu-smoke/run-x11 &
+elif [ "$desktop_ready" = 1 ] && [ -x "$diagnostics" ]; then
+    /bin/sh "$diagnostics" &
+fi
+wait "$wine_pid"

@@ -1,0 +1,54 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#version 450
+
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer Output { vec4 vertices[]; };
+layout(set = 0, binding = 1, std430) buffer Commands {
+    uint input_args[5];
+    uint batch_args[5];
+    uint available;
+    uint processed;
+};
+layout(push_constant) uniform Settings {
+    uint operation;
+    uint instances;
+    uint first;
+    uint capacity;
+} settings;
+
+void main()
+{
+    if (settings.operation == 0 || settings.operation >= 3) {
+        input_args[0] = settings.operation == 5 ? 8 : (settings.operation == 4 ? 4 : 2);
+        input_args[1] = settings.instances;
+        input_args[2] = settings.operation == 3 || settings.operation == 4 ? 1 : 0;
+        input_args[3] = settings.operation == 3 || settings.operation == 4 ? ~0u : 0;
+        input_args[4] = settings.operation == 5 ? 0 : 11;
+        available = 0;
+        processed = 0;
+        return;
+    }
+
+    uint active_count = min(settings.capacity, input_args[1] - settings.first);
+    uint item = gl_WorkGroupID.x;
+    if (item >= active_count)
+        return;
+    uint global_id = input_args[4] + settings.first + item;
+    float y = float(global_id % 8) * 0.1875 - 0.71875;
+    vec4 color = vec4(float(global_id & 255) / 255.0, 0.5, 0.25, 1);
+    float depth = 0.5;
+    if (settings.operation == 2 && global_id >= 19)
+        depth = global_id >= 27 ? 0.125 : ((global_id & 1) != 0 ? 0.25 : 0.75);
+    vertices[item * 4] = vec4(-0.75, y, depth, 1);
+    vertices[item * 4 + 1] = color;
+    vertices[item * 4 + 2] = vec4(0.75, y, depth, 1);
+    vertices[item * 4 + 3] = color;
+    if (item == 0) {
+        batch_args[0] = active_count * input_args[0];
+        batch_args[1] = 1;
+        batch_args[2] = 0;
+        batch_args[3] = 0;
+        batch_args[4] = 0;
+        processed = settings.first + active_count;
+    }
+}

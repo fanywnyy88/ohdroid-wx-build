@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Ulix Desktop Ready
+Comment=Report to the host that the desktop is on screen
+Exec=/usr/local/sbin/ulix-desktop-ready
+Terminal=false
+NoDisplay=true

@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root TERM=xterm-256color
+
+/usr/bin/mkdir -p /dev/pts
+/usr/bin/mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts ||
+    printf '%s\n' UML_UBUNTU_DEVPTS_FAILED >&2
+
+status=125
+if [ -c /dev/hvc0 ]; then
+    printf '%s\n' UML_UBUNTU_READY
+    /usr/bin/setsid --ctty --wait /bin/bash --login -i </dev/hvc0 >/dev/hvc0 2>&1
+    status=$?
+else
+    printf '%s\n' UML_UBUNTU_NO_HVC0 >&2
+fi
+printf 'UML_UBUNTU_EXIT=%s\n' "$status"
+/usr/bin/sync
+/usr/bin/mount -o remount,ro / || printf '%s\n' UML_UBUNTU_REMOUNT_FAILED >&2
+/usr/local/libexec/uml/busybox poweroff -f
+while :; do
+    /usr/bin/sleep 60
+done

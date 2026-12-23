@@ -1,0 +1,123 @@
+diff --git a/src/virtio/vulkan/vn_query_pool.h b/src/virtio/vulkan/vn_query_pool.h
+--- a/src/virtio/vulkan/vn_query_pool.h
++++ b/src/virtio/vulkan/vn_query_pool.h
+@@ -20,6 +20,8 @@
+     VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT)
+ #define VN_QUERY_STATISTICS_COMPUTE VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT
+ #define VN_QUERY_STATISTICS_FRAGMENT VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT
++#define VN_QUERY_STATISTICS_TCS VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT
++#define VN_QUERY_STATISTICS_DRAWS (VN_QUERY_STATISTICS_IA | VN_QUERY_STATISTICS_TCS)
+
+ struct vn_query_pool {
+    struct vn_object_base base;
+diff --git a/src/virtio/vulkan/vn_query_pool.c b/src/virtio/vulkan/vn_query_pool.c
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -32,7 +32,7 @@
+    const bool compute_statistics = dev->compute_statistics && pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS;
+    const VkQueryPipelineStatisticFlags statistics = compute_statistics ? pCreateInfo->pipelineStatistics : 0;
+    const bool fragment = statistics & VN_QUERY_STATISTICS_FRAGMENT;
+-   const VkQueryPipelineStatisticFlags supported = VN_QUERY_STATISTICS_IA | VN_QUERY_STATISTICS_COMPUTE |
++   const VkQueryPipelineStatisticFlags supported = VN_QUERY_STATISTICS_DRAWS | VN_QUERY_STATISTICS_COMPUTE |
+       (dev->compute_statistics && dev->compute_statistics->fragment_layout ? VN_QUERY_STATISTICS_FRAGMENT : 0);
+    if (compute_statistics && (pCreateInfo->pNext || !statistics || (statistics & ~supported)))
+       return vn_error(dev->instance, VK_ERROR_FEATURE_NOT_PRESENT);
+diff --git a/src/virtio/vulkan/vn_command_buffer.h b/src/virtio/vulkan/vn_command_buffer.h
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -85,6 +85,7 @@
+    bool dynamic_restart;
+    uint64_t ia_vertices;
+    uint64_t ia_primitives;
++   uint64_t tcs_patches;
+    struct list_head pending_statistics;
+    uint32_t local_invocations;
+    uint64_t compute_invocations;
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -33,7 +33,7 @@
+    struct list_head head;
+    const struct vn_query_pool *pool;
+    uint32_t query;
+-   uint64_t counts[4];
++   uint64_t counts[5];
+    struct vn_compute_statistics_batch *batch;
+ };
+
+@@ -1990,6 +1990,7 @@
+    const struct vn_primitive_shape shape = vn_primitive_shape(topology, patch_size);
+    draw->first_primitive = shape.first;
+    draw->primitive_step = shape.step;
++   draw->tessellation = topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+    return shape.step != 0;
+ }
+
+@@ -2041,7 +2042,7 @@
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
+    struct vn_command_buffer_builder *builder = &cmd->builder;
+-   if (!(builder->statistics_mask & VN_QUERY_STATISTICS_IA) || !vertices || !instances)
++   if (!(builder->statistics_mask & VN_QUERY_STATISTICS_DRAWS) || !vertices || !instances)
+       return true;
+
+    struct vn_statistics_draw draw = { .count_slot = UINT32_MAX };
+@@ -2054,8 +2055,12 @@
+    if (restart)
+       return vn_cmd_capture_restart(handle, &draw, vertices, instances, first_index);
+    builder->ia_vertices += (uint64_t)vertices * instances;
+-   if (vertices >= draw.first_primitive)
+-      builder->ia_primitives += (uint64_t)(1 + (vertices - draw.first_primitive) / draw.primitive_step) * instances;
++   if (vertices >= draw.first_primitive) {
++      const uint64_t primitives = (uint64_t)(1 + (vertices - draw.first_primitive) / draw.primitive_step) * instances;
++      builder->ia_primitives += primitives;
++      if (draw.tessellation)
++         builder->tcs_patches += primitives;
++   }
+    return true;
+ }
+
+@@ -2063,7 +2068,7 @@
+ vn_cmd_reject_untracked_draw(VkCommandBuffer handle)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
+-   if (!(cmd->builder.statistics_mask & (VN_QUERY_STATISTICS_IA | VN_QUERY_STATISTICS_FRAGMENT)))
++   if (!(cmd->builder.statistics_mask & (VN_QUERY_STATISTICS_DRAWS | VN_QUERY_STATISTICS_FRAGMENT)))
+       return !vn_cmd_prepare_fragment_statistics(handle, cmd);
+    vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+    return true;
+@@ -2323,7 +2328,7 @@
+ vn_cmd_capture_assembly(VkCommandBuffer handle, const struct vn_xfb_indirect_draw *draw)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
+-   if (!(cmd->builder.statistics_mask & VN_QUERY_STATISTICS_IA) || !draw->count)
++   if (!(cmd->builder.statistics_mask & VN_QUERY_STATISTICS_DRAWS) || !draw->count)
+       return true;
+
+    const struct vn_buffer *source = vn_buffer_from_handle(draw->buffer);
+@@ -3173,6 +3178,7 @@
+    cmd->builder.statistics_mask = state->emulated_statistics;
+    cmd->builder.ia_vertices = 0;
+    cmd->builder.ia_primitives = 0;
++   cmd->builder.tcs_patches = 0;
+    cmd->builder.compute_invocations = 0;
+    cmd->builder.compute_batch = NULL;
+    return true;
+@@ -3342,6 +3348,8 @@
+                         first_word + 2 * (result->pool->result_array_size - 1),
+          .vertices_word = has_vertices ? first_word : UINT32_MAX,
+          .primitives_word = has_primitives ? first_word + 2 * has_vertices : UINT32_MAX,
++         .tcs_word = mask & VN_QUERY_STATISTICS_TCS ?
++                     first_word + 2 * util_bitcount(mask & (VN_QUERY_STATISTICS_TCS - 1)) : UINT32_MAX,
+          .count = batch->count, .restart = batch->restart,
+       };
+       VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_COMPUTE,
+@@ -3422,6 +3430,8 @@
+       result.counts[next++] = builder->ia_primitives;
+    if (flags & VN_QUERY_STATISTICS_FRAGMENT)
+       result.counts[next++] = 0; /* Published from the shader's counter. */
++   if (flags & VN_QUERY_STATISTICS_TCS)
++      result.counts[next++] = builder->tcs_patches;
+    if (flags & VN_QUERY_STATISTICS_COMPUTE)
+       result.counts[next++] = builder->compute_invocations;
+    assert(next == pool->result_array_size);

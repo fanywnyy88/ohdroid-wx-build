@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root TERM=xterm-256color
+
+mkdir -p /proc /sys /dev /dev/pts /run /tmp
+# A direct-root boot has no initramfs to mount the pseudo filesystems first.
+mount -t proc proc /proc || printf '%s\n' UML_ALPINE_PROC_FAILED >&2
+mount -t sysfs sysfs /sys || printf '%s\n' UML_ALPINE_SYSFS_FAILED >&2
+mount -t devtmpfs devtmpfs /dev || printf '%s\n' UML_ALPINE_DEVTMPFS_FAILED >&2
+mkdir -p /dev/pts /run /tmp
+# X11 sockets and PID locks must not survive a guest reboot on the persistent disk.
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp ||
+    printf '%s\n' UML_ALPINE_TMPFS_FAILED >&2
+mount -t devpts -o mode=620,ptmxmode=666 devpts /dev/pts ||
+    printf '%s\n' UML_ALPINE_DEVPTS_FAILED >&2
+if [ -d /sys/class/net/eth0 ]; then
+    ip link set eth0 up && udhcpc -b -i eth0 >/run/ulix-dhcp.log 2>&1 &
+fi
+if [ -c /dev/hvc0 ]; then
+    printf '%s\n' ULIX_GUEST_READY
+    /bin/busybox setsid -c /bin/sh -li </dev/hvc0 >/dev/hvc0 2>&1
+fi
+sync
+mount -o remount,ro /
+poweroff -f
+while :; do sleep 60; done

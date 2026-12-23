@@ -1,0 +1,928 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Thu, 19 Nov 2026 21:37:51 +0800
+Subject: [PATCH] um: run a single OHOS carrier with targeted boot ticks and
+ descriptor IRQs
+
+---
+ arch/um/kernel/skas/process.c |   2 +
+ arch/um/os-OHOS/Makefile      |   3 +-
+ arch/um/os-OHOS/carrier.c     | 175 ++++++++++++++++++++++
+ arch/um/os-OHOS/internal.h    |  10 ++
+ arch/um/os-OHOS/irq.c         | 132 ++++++++++++++++
+ arch/um/os-OHOS/signal.c      | 252 +++++++++++++++++++++++++++++++
+ arch/um/os-OHOS/time.c        | 273 ++++++++++++++++++++++++++++++++++
+ 7 files changed, 846 insertions(+), 1 deletion(-)
+ create mode 100644 arch/um/os-OHOS/carrier.c
+ create mode 100644 arch/um/os-OHOS/irq.c
+ create mode 100644 arch/um/os-OHOS/signal.c
+ create mode 100644 arch/um/os-OHOS/time.c
+
+diff --git a/arch/um/kernel/skas/process.c b/arch/um/kernel/skas/process.c
+index ec3e28ba12a862ff4a92a5ccaeb2378e1764c09d..76a2fc36d8aaba91e0cd98720d0bdcc33d6f6cb1 100644
+--- a/arch/um/kernel/skas/process.c
++++ b/arch/um/kernel/skas/process.c
+@@ -40,7 +40,9 @@ int __init __no_stack_protector start_uml(void)
+ 	set_sigstack(cpu_irqstacks[0], THREAD_SIZE);
+ #endif
+ 
++#ifndef UML_HOST_OHOS
+ 	init_new_thread_signals();
++#endif
+ 
+ 	init_task.thread.request.thread.proc = start_kernel_proc;
+ 	init_task.thread.request.thread.arg = NULL;
+diff --git a/arch/um/os-OHOS/Makefile b/arch/um/os-OHOS/Makefile
+index 32d9d542b8296f27262f76c6d23549c1eb674955..1c5f3cd6a1bea23791a0043e9128550b7bf6ff48 100644
+--- a/arch/um/os-OHOS/Makefile
++++ b/arch/um/os-OHOS/Makefile
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+-obj-y := clock.o file.o main.o memory.o fault_context.o start_up.o umid.o util.o
++obj-y := carrier.o clock.o file.o irq.o main.o memory.o fault_context.o \
++	 signal.o start_up.o time.o umid.o util.o
+ USER_OBJS := $(obj-y)
+ 
+ include $(srctree)/arch/um/scripts/Makefile.rules
+diff --git a/arch/um/os-OHOS/carrier.c b/arch/um/os-OHOS/carrier.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d26c0c4e2cb099dfdb7974ba08f3af5c1759eb6
+--- /dev/null
++++ b/arch/um/os-OHOS/carrier.c
+@@ -0,0 +1,175 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Adapted from Kernarium 538de0dddaa0af5779bfbf7bb8e12e0938c3389a,
++ * replayed Linux sources arch/um/os-Darwin/skas/process.c and
++ * arch/um/os-Darwin/smp.c.
++ */
++
++#include <errno.h>
++#include <pthread.h>
++#include <signal.h>
++#include <unistd.h>
++#include <as-layout.h>
++#include <kern_util.h>
++#include <os.h>
++#include "../os-Darwin/uml_darwin_host.h"
++#include "internal.h"
++
++struct carrier_start {
++	void *stack;
++	jmp_buf *context;
++};
++
++static pthread_t carrier;
++static jmp_buf native_context;
++static int carrier_started;
++static int carrier_result;
++static volatile sig_atomic_t carrier_tid;
++
++extern int setjmp(jmp_buf) __attribute__((returns_twice));
++
++int uml_ohos_on_carrier(void)
++{
++	return __atomic_load_n(&carrier_tid, __ATOMIC_RELAXED) == gettid();
++}
++
++void new_thread(void *stack, jmp_buf *context, void (*handler)(void))
++{
++	/* The first instruction runs on a 16-byte aligned AAPCS64 stack. */
++	**context = (struct __jmp_buf) {
++		.JB_IP = (unsigned long)handler,
++		.JB_SP = (unsigned long)stack + UM_THREAD_SIZE,
++	};
++}
++
++void switch_threads_dead(jmp_buf *previous, jmp_buf *next, int dead)
++{
++	if (dead)
++		UML_LONGJMP(next, 1);
++	if (UML_SETJMP(previous) == 0)
++		UML_LONGJMP(next, 1);
++}
++
++void switch_threads(jmp_buf *previous, jmp_buf *next)
++{
++	switch_threads_dead(previous, next, 0);
++}
++
++static void *run_carrier(void *argument)
++{
++	const struct carrier_start *start = argument;
++	int error;
++
++	__atomic_store_n(&carrier_tid, gettid(), __ATOMIC_RELAXED);
++	error = uml_ohos_install_signals();
++	if (error) {
++		os_warn("OHOS UML: carrier signal setup failed (%d)\n", error);
++		carrier_result = error;
++	} else if (setjmp(native_context) == 0) {
++		new_thread(start->stack, start->context, uml_finishsetup);
++		UML_LONGJMP(start->context, 1);
++		__builtin_unreachable();
++	}
++
++	/* Back on the pthread stack, so libc may retire it normally. */
++	uml_ohos_close_timer();
++	block_signals();
++	error = uml_ohos_restore_signals();
++	if (error) {
++		os_warn("OHOS UML: carrier signal restoration failed (%d)\n", error);
++		/* A process-wide handler could still point into the kernel image. */
++		_exit(2);
++	}
++	__atomic_store_n(&carrier_tid, 0, __ATOMIC_RELAXED);
++	return NULL;
++}
++
++int uml_ohos_join_carrier(void)
++{
++	int result;
++
++	if (!carrier_started)
++		return 0;
++	result = pthread_join(carrier, NULL);
++	if (result)
++		return -result;
++	carrier_started = 0;
++	return 0;
++}
++
++int start_idle_thread(void *stack, jmp_buf *context)
++{
++	struct carrier_start start = { .stack = stack, .context = context };
++	int result;
++
++	carrier_result = -EIO;
++	result = pthread_create(&carrier, NULL, run_carrier, &start);
++	if (result)
++		return -result;
++	carrier_started = 1;
++	result = uml_ohos_join_carrier();
++	if (result) {
++		os_warn("OHOS UML: carrier join failed (%d)\n", result);
++		_exit(2);
++	}
++	return carrier_result;
++}
++
++void initial_thread_cb_skas(void (*procedure)(void *), void *argument)
++{
++	procedure(argument);
++}
++
++static void __attribute__((noreturn)) stop_carrier(int result)
++{
++	if (!uml_ohos_on_carrier())
++		_exit(2);
++	carrier_result = result;
++	UML_LONGJMP(&native_context, 1);
++	__builtin_unreachable();
++}
++
++void halt_skas(void)
++{
++	stop_carrier(0);
++}
++
++void reboot_skas(void)
++{
++	stop_carrier(1);
++}
++
++void uml_ohos_stop_checkpoint(void)
++{
++	if (darwin_uml_stop_requested())
++		stop_carrier(2);
++}
++
++void os_idle_prepare(void)
++{
++	uml_ohos_stop_checkpoint();
++}
++
++void darwin_timer_kernel_checkpoint(void);
++void darwin_cpu_relax(void);
++
++void darwin_cpu_relax(void)
++{
++	static unsigned int relax_count;
++
++	asm volatile("yield" : : : "memory");
++	if (um_get_signals() && (++relax_count & 0xffU) == 0)
++		darwin_timer_kernel_checkpoint();
++}
++
++/* All guest tasks live on one native carrier. There is no tracee PID. */
++void os_kill_ptraced_process(int pid, int reap_child)
++{
++	(void)pid;
++	(void)reap_child;
++}
++
++void os_kill_process(int pid, int reap_child)
++{
++	os_kill_ptraced_process(pid, reap_child);
++}
+diff --git a/arch/um/os-OHOS/internal.h b/arch/um/os-OHOS/internal.h
+index 5f9c8ca77eb61545270571f1301c3ab430ff4e5c..277fddb0ba73a6b7d48471e0e8b7cdbfec1d649e 100644
+--- a/arch/um/os-OHOS/internal.h
++++ b/arch/um/os-OHOS/internal.h
+@@ -2,10 +2,20 @@
+ #ifndef __UM_OS_OHOS_INTERNAL_H
+ #define __UM_OS_OHOS_INTERNAL_H
+ 
++struct uml_pt_regs;
++
+ /*
+  * Wait until no carrier or helper can execute kernel text. Return zero if
+  * none was started or all have been joined. On error main must not return.
+  */
+ int uml_ohos_join_carrier(void);
++int uml_ohos_on_carrier(void);
++void uml_ohos_stop_checkpoint(void);
++int uml_ohos_install_signals(void);
++int uml_ohos_restore_signals(void);
++int uml_ohos_irq_fd(void);
++void uml_ohos_boot_alarm(struct uml_pt_regs *registers);
++int uml_ohos_boot_timer_active(void);
++void uml_ohos_close_timer(void);
+ 
+ #endif
+diff --git a/arch/um/os-OHOS/irq.c b/arch/um/os-OHOS/irq.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..28b4870a56d459da65a04cba1def306459a2845f
+--- /dev/null
++++ b/arch/um/os-OHOS/irq.c
+@@ -0,0 +1,132 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Epoll interface based on the Linux 6.18 UML backend
++ * (arch/um/os-Linux/irq.c in Kernarium 538de0dddaa0af5779bfbf7bb8e12e0938c3389a).
++ * Copyright (C) 2017 - Cambridge Greys Ltd
++ * Copyright (C) 2011 - 2014 Cisco Systems Inc
++ * Copyright (C) 2000 - 2007 Jeff Dike (jdike@{addtoit,linux.intel}.com)
++ */
++
++#include <errno.h>
++#include <sys/epoll.h>
++#include <unistd.h>
++#include <os.h>
++#include "internal.h"
++
++static int epoll_fd = -1;
++static int ignore_input;
++static struct epoll_event pending[64];
++
++int os_setup_epoll(void)
++{
++	if (epoll_fd >= 0)
++		return epoll_fd;
++	epoll_fd = epoll_create1(EPOLL_CLOEXEC);
++	if (epoll_fd < 0)
++		return -errno;
++	ignore_input = 0;
++	return epoll_fd;
++}
++
++void *os_epoll_get_data_pointer(int index)
++{
++	return pending[index].data.ptr;
++}
++
++int os_epoll_triggered(int index, int events)
++{
++	return pending[index].events & events;
++}
++
++int os_event_mask(enum um_irq_type type)
++{
++	if (type == IRQ_READ)
++		return EPOLLIN | EPOLLPRI | EPOLLERR | EPOLLHUP | EPOLLRDHUP;
++	if (type == IRQ_WRITE)
++		return EPOLLOUT | EPOLLERR | EPOLLHUP;
++	return 0;
++}
++
++int os_waiting_for_events_epoll(void)
++{
++	int count;
++
++	if (ignore_input || epoll_fd < 0)
++		return 0;
++	count = epoll_wait(epoll_fd, pending, ARRAY_SIZE(pending), 0);
++	return count < 0 ? -errno : count;
++}
++
++int os_mod_epoll_fd(int events, int fd, void *data)
++{
++	struct epoll_event event = { .events = events | EPOLLET, .data.ptr = data };
++
++	return epoll_ctl(epoll_fd, EPOLL_CTL_MOD, fd, &event) < 0 ? -errno : 0;
++}
++
++int os_add_epoll_fd(int events, int fd, void *data)
++{
++	struct epoll_event event = { .events = events | EPOLLET, .data.ptr = data };
++
++	if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &event) == 0)
++		return 0;
++	if (errno == EEXIST)
++		return os_mod_epoll_fd(events, fd, data);
++	return -errno;
++}
++
++int os_del_epoll_fd(int fd)
++{
++	if (epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL) == 0 || errno == ENOENT)
++		return 0;
++	return -errno;
++}
++
++int uml_ohos_irq_fd(void)
++{
++	return ignore_input ? -1 : epoll_fd;
++}
++
++void os_set_ioignore(void)
++{
++	ignore_input = 1;
++}
++
++void os_close_epoll_fd(void)
++{
++	os_close_file(epoll_fd);
++	epoll_fd = -1;
++}
++
++/* epoll owns wakeups. fds stay non-blocking when notifications are suspended. */
++int os_set_fd_async(int fd)
++{
++	return os_set_fd_block(fd, 0);
++}
++
++int os_clear_fd_async(int fd)
++{
++	(void)fd;
++	return 0;
++}
++
++int add_sigio_fd(int fd)
++{
++	(void)fd;
++	return 0;
++}
++
++int ignore_sigio_fd(int fd)
++{
++	(void)fd;
++	return 0;
++}
++
++void maybe_sigio_broken(int fd)
++{
++	(void)fd;
++}
++
++void sigio_broken(void)
++{
++}
+diff --git a/arch/um/os-OHOS/signal.c b/arch/um/os-OHOS/signal.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..380e77ba4a033f0c684cddaab5b34d53d1cf02bf
+--- /dev/null
++++ b/arch/um/os-OHOS/signal.c
+@@ -0,0 +1,252 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Adapted from Kernarium 538de0dddaa0af5779bfbf7bb8e12e0938c3389a,
++ * replayed Linux source arch/um/os-Darwin/signal.c.
++ */
++
++#include <errno.h>
++#include <pthread.h>
++#include <signal.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <ucontext.h>
++#include <unistd.h>
++#include <kern_util.h>
++#include <os.h>
++#include "internal.h"
++
++#define SIGNAL_STACK_SIZE (64 * 1024)
++#define AARCH64_ESR_MAGIC 0x45535201U
++
++struct context_header {
++	unsigned int magic;
++	unsigned int size;
++};
++
++static const int handled_signals[] = {
++	SIGSEGV, SIGBUS, SIGTRAP, SIGILL, SIGFPE, SIGALRM,
++};
++static struct sigaction previous_actions[ARRAY_SIZE(handled_signals)];
++static unsigned int installed;
++static stack_t previous_stack;
++static void *signal_stack;
++static sigset_t previous_mask;
++static int mask_saved;
++static volatile sig_atomic_t irqs_enabled;
++static volatile sig_atomic_t signal_depth;
++
++static unsigned long frame_esr(const mcontext_t *machine)
++{
++	const unsigned char *cursor = (const void *)machine->__reserved;
++	size_t remaining = sizeof(machine->__reserved);
++
++	while (remaining >= sizeof(struct context_header)) {
++		struct context_header header;
++
++		memcpy(&header, cursor, sizeof(header));
++		if (header.size < sizeof(header) || header.size > remaining ||
++		    (header.size & 15))
++			break;
++		if (header.magic == AARCH64_ESR_MAGIC &&
++		    header.size >= sizeof(header) + sizeof(unsigned long)) {
++			unsigned long esr;
++
++			memcpy(&esr, cursor + sizeof(header), sizeof(esr));
++			return esr;
++		}
++		cursor += header.size;
++		remaining -= header.size;
++	}
++	return 0;
++}
++
++static void registers_from_context(struct uml_pt_regs *regs, const mcontext_t *machine)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(machine->regs); ++i)
++		UPT_X(regs, i) = machine->regs[i];
++	UPT_SP(regs) = machine->sp;
++	UPT_IP(regs) = machine->pc;
++	UPT_PSTATE(regs) = machine->pstate;
++}
++
++static void host_signal(int signal, siginfo_t *info, void *context)
++{
++	ucontext_t *frame = context;
++	struct uml_pt_regs regs = { };
++	int saved_errno = errno;
++	int previous;
++
++	if (signal == SIGALRM && (!uml_ohos_on_carrier() || info->si_code != SI_TIMER)) {
++		errno = saved_errno;
++		return;
++	}
++	if (signal != SIGALRM && (!uml_ohos_on_carrier() || info->si_code <= 0)) {
++		struct sigaction action = { .sa_handler = SIG_DFL };
++
++		sigemptyset(&action.sa_mask);
++		if (sigaction(signal, &action, NULL) < 0 || raise(signal) != 0)
++			_exit(128 + signal);
++		errno = saved_errno;
++		return;
++	}
++
++	++signal_depth;
++	registers_from_context(&regs, &frame->uc_mcontext);
++	if (signal == SIGALRM) {
++		uml_ohos_boot_alarm(&regs);
++	} else {
++		previous = um_set_signals_trace(0);
++		if (signal == SIGSEGV || signal == SIGBUS) {
++			unsigned long esr = frame_esr(&frame->uc_mcontext);
++			unsigned long ec = (esr >> 26) & 0x3f;
++
++			regs.faultinfo.cr2 = (unsigned long)info->si_addr;
++			regs.faultinfo.trap_no = UML_ARM64_FAULT_PAGE;
++			if (ec == 0x20 || ec == 0x21)
++				regs.faultinfo.error_code = UML_ARM64_FAULT_EXECUTE;
++			else if ((ec == 0x24 || ec == 0x25) && (esr & (1UL << 6)))
++				regs.faultinfo.error_code = UML_ARM64_FAULT_WRITE;
++			segv_handler(signal, (struct siginfo *)info, &regs, frame);
++		} else {
++			relay_signal(signal, (struct siginfo *)info, &regs, frame);
++		}
++		um_set_signals_trace(previous);
++	}
++	--signal_depth;
++	errno = saved_errno;
++}
++
++int uml_ohos_install_signals(void)
++{
++	stack_t stack = { .ss_size = SIGNAL_STACK_SIZE };
++	sigset_t signals;
++	unsigned int i;
++	int error;
++
++	stack.ss_sp = mmap(NULL, stack.ss_size, PROT_READ | PROT_WRITE,
++			   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++	if (stack.ss_sp == MAP_FAILED)
++		return -errno;
++	if (sigaltstack(&stack, &previous_stack) < 0) {
++		error = -errno;
++		munmap(stack.ss_sp, stack.ss_size);
++		return error;
++	}
++	signal_stack = stack.ss_sp;
++	sigemptyset(&signals);
++	for (i = 0; i < ARRAY_SIZE(handled_signals); ++i) {
++		struct sigaction action = {
++			.sa_sigaction = host_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK,
++		};
++		int signal = handled_signals[i];
++
++		sigemptyset(&action.sa_mask);
++		sigaddset(&action.sa_mask, SIGALRM);
++		if (signal == SIGSEGV)
++			action.sa_flags |= SA_NODEFER;
++		if (sigaction(signal, &action, &previous_actions[i]) < 0)
++			return -errno;
++		++installed;
++		sigaddset(&signals, signal);
++	}
++	error = pthread_sigmask(SIG_UNBLOCK, &signals, &previous_mask);
++	mask_saved = !error;
++	return error ? -error : 0;
++}
++
++int uml_ohos_restore_signals(void)
++{
++	int result = 0;
++
++	while (installed) {
++		--installed;
++		if (sigaction(handled_signals[installed], &previous_actions[installed], NULL) < 0)
++			result = -errno;
++	}
++	if (mask_saved) {
++		int error = pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
++
++		if (error)
++			result = -error;
++		mask_saved = 0;
++	}
++	if (signal_stack) {
++		if (sigaltstack(&previous_stack, NULL) < 0)
++			return -errno;
++		if (munmap(signal_stack, SIGNAL_STACK_SIZE) < 0)
++			result = -errno;
++		signal_stack = NULL;
++	}
++	return result;
++}
++
++void timer_set_signal_handler(void)
++{
++	if (installed != ARRAY_SIZE(handled_signals))
++		panic("OHOS UML: carrier signal setup has not completed");
++}
++
++int change_sig(int signal, int on)
++{
++	sigset_t mask;
++	int error;
++
++	sigemptyset(&mask);
++	sigaddset(&mask, signal);
++	error = pthread_sigmask(on ? SIG_UNBLOCK : SIG_BLOCK, &mask, NULL);
++	return error ? -error : 0;
++}
++
++void block_signals(void)
++{
++	if (irqs_enabled && !signal_depth && uml_ohos_boot_timer_active() &&
++	    change_sig(SIGALRM, 0))
++		_exit(2);
++	irqs_enabled = 0;
++	barrier();
++}
++
++void unblock_signals(void)
++{
++	int was_enabled = irqs_enabled;
++
++	barrier();
++	irqs_enabled = 1;
++	if (!was_enabled && !signal_depth && uml_ohos_boot_timer_active() &&
++	    change_sig(SIGALRM, 1))
++		_exit(2);
++}
++
++int um_get_signals(void)
++{
++	return irqs_enabled;
++}
++
++int um_set_signals(int enable)
++{
++	int previous = um_get_signals();
++
++	if (enable)
++		unblock_signals();
++	else
++		block_signals();
++	return previous;
++}
++
++int um_set_signals_trace(int enable)
++{
++	int previous = um_get_signals();
++
++	if (enable) {
++		if (IS_ENABLED(CONFIG_TRACE_IRQFLAGS) && !previous)
++			um_trace_signals_on();
++		unblock_signals();
++	} else {
++		block_signals();
++		if (IS_ENABLED(CONFIG_TRACE_IRQFLAGS) && previous)
++			um_trace_signals_off();
++	}
++	return previous;
++}
+diff --git a/arch/um/os-OHOS/time.c b/arch/um/os-OHOS/time.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..eae6c4d30042dc79fe7531cce88f74c49f5e899e
+--- /dev/null
++++ b/arch/um/os-OHOS/time.c
+@@ -0,0 +1,273 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Bootstrap and cooperative delivery follow Kernarium
++ * 538de0dddaa0af5779bfbf7bb8e12e0938c3389a, replayed Linux source
++ * arch/um/os-Darwin/time.c. Linux host descriptors replace kqueue.
++ */
++
++#include <errno.h>
++#include <limits.h>
++#include <poll.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/timerfd.h>
++#include <time.h>
++#include <unistd.h>
++#include <kern_util.h>
++#include <os.h>
++#include "../os-Darwin/uml_darwin_host.h"
++#include "internal.h"
++
++#ifndef SIGEV_THREAD_ID
++#define SIGEV_THREAD_ID 4
++#endif
++
++static timer_t boot_timer;
++static int boot_timer_open;
++static int timer_fd = -1;
++static struct itimerspec boot_schedule;
++
++static unsigned long long to_ns(struct timespec value)
++{
++	return (unsigned long long)value.tv_sec * UM_NSEC_PER_SEC + value.tv_nsec;
++}
++
++static struct timespec to_timespec(unsigned long long ns)
++{
++	return (struct timespec) {
++		.tv_sec = ns / UM_NSEC_PER_SEC, .tv_nsec = ns % UM_NSEC_PER_SEC,
++	};
++}
++
++static int mask_alarm(sigset_t *previous)
++{
++	sigset_t alarm;
++
++	sigemptyset(&alarm);
++	sigaddset(&alarm, SIGALRM);
++	return pthread_sigmask(SIG_BLOCK, &alarm, previous);
++}
++
++static void close_boot_timer(void)
++{
++	const struct timespec immediate = { };
++	sigset_t alarm;
++	int result;
++
++	if (!boot_timer_open)
++		return;
++	if (mask_alarm(NULL) || timer_delete(boot_timer) < 0)
++		_exit(2);
++	boot_timer_open = 0;
++	sigemptyset(&alarm);
++	sigaddset(&alarm, SIGALRM);
++	do {
++		result = sigtimedwait(&alarm, NULL, &immediate);
++	} while (result >= 0 || errno == EINTR);
++}
++
++int os_timer_create(void)
++{
++	struct sigevent event = { .sigev_notify = SIGEV_THREAD_ID, .sigev_signo = SIGALRM };
++	pid_t tid = gettid();
++
++	/*
++	 * The Linux LP64 sigevent UAPI puts the target TID at offset 16.
++	 * OHOS libc exposes the union storage, without a name for this member.
++	 */
++	_Static_assert(offsetof(struct sigevent, sigev_notify) == 12,
++		       "unexpected host sigevent layout");
++	_Static_assert(sizeof(tid) == 4 && sizeof(event) >= 20,
++		       "unexpected Linux thread timer ABI");
++	memcpy((unsigned char *)&event + 16, &tid, sizeof(tid));
++	if (!um_get_signals() && change_sig(SIGALRM, 0))
++		_exit(2);
++	if (timer_create(CLOCK_MONOTONIC, &event, &boot_timer) < 0)
++		panic("OHOS UML: could not create the bootstrap timer: %d", errno);
++	boot_timer_open = 1;
++	return 0;
++}
++
++int uml_ohos_boot_timer_active(void)
++{
++	return boot_timer_open;
++}
++
++static int program_timer(const struct itimerspec *schedule)
++{
++	sigset_t previous;
++	int error;
++
++	if (timer_fd >= 0)
++		return timerfd_settime(timer_fd, TFD_TIMER_ABSTIME, schedule, NULL) < 0 ?
++		       -errno : 0;
++	if (!boot_timer_open)
++		return -ENODEV;
++
++	error = mask_alarm(&previous);
++	if (error)
++		return -error;
++	error = timer_settime(boot_timer, TIMER_ABSTIME, schedule, NULL) < 0 ? -errno : 0;
++	if (!error)
++		boot_schedule = *schedule;
++	if (pthread_sigmask(SIG_SETMASK, &previous, NULL))
++		_exit(2);
++	return error;
++}
++
++static int set_timer(int cpu, unsigned long long delay, int periodic)
++{
++	unsigned long long now = os_nsecs();
++	struct itimerspec schedule = { };
++
++	if (cpu || !delay)
++		return -EINVAL;
++	if (delay > LLONG_MAX - now)
++		return -EOVERFLOW;
++	schedule.it_value = to_timespec(now + delay);
++	if (periodic)
++		schedule.it_interval = to_timespec(delay);
++	return program_timer(&schedule);
++}
++
++int os_timer_one_shot(int cpu, unsigned long long delay)
++{
++	return set_timer(cpu, delay, 0);
++}
++
++int os_timer_set_interval(int cpu, unsigned long long delay)
++{
++	return set_timer(cpu, delay, 1);
++}
++
++void os_timer_disable(int cpu)
++{
++	const struct itimerspec disabled = { };
++
++	if (!cpu && (boot_timer_open || timer_fd >= 0))
++		program_timer(&disabled);
++}
++
++void uml_ohos_close_timer(void)
++{
++	close_boot_timer();
++	os_close_file(timer_fd);
++	timer_fd = -1;
++	boot_schedule = (struct itimerspec) { };
++}
++
++void darwin_enable_cooperative_timers(void)
++{
++	if (timer_fd >= 0)
++		return;
++	close_boot_timer();
++	timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
++	if (timer_fd < 0 || program_timer(&boot_schedule) < 0)
++		panic("OHOS UML: could not switch to the cooperative timer: %d", errno);
++}
++
++int darwin_timers_cooperative(void)
++{
++	return timer_fd >= 0;
++}
++
++static void fire_boot_timer(struct uml_pt_regs *regs)
++{
++	unsigned long long deadline = to_ns(boot_schedule.it_value);
++	unsigned long long period = to_ns(boot_schedule.it_interval);
++	unsigned long long now;
++
++	if (!deadline || !boot_timer_open)
++		return;
++	now = os_nsecs();
++	if (now < deadline)
++		return;
++	boot_schedule.it_value = to_timespec(period ? now + period - (now - deadline) % period : 0);
++	timer_handler(SIGALRM, NULL, regs);
++}
++
++void uml_ohos_boot_alarm(struct uml_pt_regs *regs)
++{
++	int previous;
++
++	if (!um_get_signals() || !boot_timer_open)
++		return;
++	previous = um_set_signals_trace(0);
++	fire_boot_timer(regs);
++	um_set_signals_trace(previous);
++}
++
++static void collect_events(struct uml_pt_regs *regs, int timeout)
++{
++	struct pollfd events[] = {
++		{ .fd = uml_ohos_irq_fd(), .events = POLLIN },
++		{ .fd = timer_fd, .events = POLLIN },
++		{ .fd = darwin_uml_stop_fd(), .events = POLLIN },
++	};
++	uint64_t expirations;
++	int previous;
++	int ready;
++
++	uml_ohos_stop_checkpoint();
++	ready = poll(events, ARRAY_SIZE(events), timeout);
++	if (ready < 0 && errno != EINTR)
++		panic("OHOS UML: event poll failed: %d", errno);
++	if (events[2].revents)
++		uml_ohos_stop_checkpoint();
++	if (!ready && !boot_timer_open)
++		return;
++	previous = um_set_signals_trace(0);
++	if (events[0].revents & POLLIN)
++		sigio_handler(SIGIO, NULL, regs, NULL);
++	if ((events[1].revents & POLLIN) &&
++	    read(timer_fd, &expirations, sizeof(expirations)) == sizeof(expirations))
++		timer_handler(SIGALRM, NULL, regs);
++	fire_boot_timer(regs);
++	um_set_signals_trace(previous);
++}
++
++void darwin_timer_poll(struct uml_pt_regs *regs)
++{
++	if (um_get_signals())
++		collect_events(regs, 0);
++}
++
++void os_idle_sleep(void)
++{
++	struct uml_pt_regs regs = { };
++	unsigned long long deadline;
++	unsigned long long now;
++	int timeout = -1;
++
++	if (boot_timer_open) {
++		/*
++		 * No lost wake if SIGALRM arrived with logical IRQs masked
++		 * just before poll. The absolute deadline still drives idle.
++		 */
++		deadline = to_ns(boot_schedule.it_value);
++		now = os_nsecs();
++		if (deadline) {
++			unsigned long long remaining = now >= deadline ? 0 :
++				(deadline - now + 999999) / 1000000;
++
++			timeout = remaining > INT_MAX ? INT_MAX : (int)remaining;
++		}
++	}
++	collect_events(&regs, timeout);
++}
++
++int os_irq_wake_pending(void)
++{
++	struct pollfd events = { .fd = uml_ohos_irq_fd(), .events = POLLIN };
++
++	return poll(&events, 1, 0) > 0 && (events.revents & POLLIN);
++}
++
++void os_alarm_process(int pid)
++{
++	/* The selected guest executes on this carrier, without a tracee PID. */
++	(void)pid;
++}

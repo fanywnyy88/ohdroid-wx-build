@@ -1,0 +1,211 @@
+--- a/runtime/display/virgl_scanout.cpp
++++ b/runtime/display/virgl_scanout.cpp
+@@ -3,14 +3,157 @@
+
+ #include <EGL/eglext.h>
+ #include <GLES3/gl3.h>
++#include <GLES2/gl2ext.h>
+ #include <hilog/log.h>
+ #include <native_buffer/buffer_common.h>
+ #include <native_window/external_window.h>
+ #include <virgl_hw.h>
+
++#include <array>
++#include <chrono>
++#include <cstring>
++
+ namespace uml::ohos {
+ namespace {
+
++// Poll on later frames so the diagnostic does not wait for the GPU.
++class BlitTimer {
++public:
++    void poll()
++    {
++        const EGLContext context = eglGetCurrentContext();
++        if (context_ != context) {
++            *this = {};
++            context_ = context;
++            init();
++        }
++        if (!enabled_)
++            return;
++        GLint disjoint = 0;
++        glGetIntegerv(GL_GPU_DISJOINT_EXT, &disjoint);
++        for (auto &sample : pending_) {
++            if (!sample.stage)
++                continue;
++            if (disjoint)
++                sample.disjoint = true;
++            GLuint ready = 0;
++            glGetQueryObjectuiv(sample.query, GL_QUERY_RESULT_AVAILABLE, &ready);
++            if (!ready)
++                continue;
++            GLuint64 elapsed = 0;
++            result_(sample.query, GL_QUERY_RESULT, &elapsed);
++            if (!sample.disjoint) {
++                OH_LOG_Print(LOG_APP, LOG_INFO, 0, "UMLGraphicsPerf",
++                    "M6_BLIT stage=%{public}s submit_us=%{public}lld src=%{public}ux%{public}u "
++                    "dst=%{public}ux%{public}u gpu_ns=%{public}llu",
++                    sample.stage, sample.submitUs, sample.srcWidth, sample.srcHeight,
++                    sample.dstWidth, sample.dstHeight, static_cast<unsigned long long>(elapsed));
++            }
++            sample.stage = nullptr;
++        }
++    }
++
++    bool start(const char *stage, unsigned srcWidth, unsigned srcHeight, unsigned dstWidth, unsigned dstHeight)
++    {
++        if (!enabled_ || (++calls_ & 7u) > 1u)
++            return false;
++        for (auto &sample : pending_) {
++            if (sample.stage)
++                continue;
++            const auto submit = std::chrono::steady_clock::now().time_since_epoch();
++            sample = {sample.query, stage, std::chrono::duration_cast<std::chrono::microseconds>(submit).count(),
++                srcWidth, srcHeight, dstWidth, dstHeight, false};
++            begin_(GL_TIME_ELAPSED_EXT, sample.query);
++            return true;
++        }
++        return false;
++    }
++
++    void end(bool started)
++    {
++        if (started)
++            end_(GL_TIME_ELAPSED_EXT);
++    }
++
++private:
++    struct Sample {
++        GLuint query = 0;
++        const char *stage = nullptr;
++        long long submitUs = 0;
++        unsigned srcWidth = 0, srcHeight = 0, dstWidth = 0, dstHeight = 0;
++        bool disjoint = false;
++    };
++
++    void init()
++    {
++        const auto begin = reinterpret_cast<PFNGLBEGINQUERYEXTPROC>(eglGetProcAddress("glBeginQueryEXT"));
++        const auto end = reinterpret_cast<PFNGLENDQUERYEXTPROC>(eglGetProcAddress("glEndQueryEXT"));
++        const auto result = reinterpret_cast<PFNGLGETQUERYOBJECTUI64VEXTPROC>(
++            eglGetProcAddress("glGetQueryObjectui64vEXT"));
++        const auto counter = reinterpret_cast<PFNGLGETQUERYIVEXTPROC>(eglGetProcAddress("glGetQueryivEXT"));
++        GLint count = 0;
++        glGetIntegerv(GL_NUM_EXTENSIONS, &count);
++        bool supported = false;
++        for (GLint i = 0; i < count; ++i) {
++            const auto *name = reinterpret_cast<const char *>(glGetStringi(GL_EXTENSIONS, i));
++            if (name && !std::strcmp(name, "GL_EXT_disjoint_timer_query"))
++                supported = true;
++        }
++        GLint bits = 0;
++        if (supported && begin && end && result && counter)
++            counter(GL_TIME_ELAPSED_EXT, GL_QUERY_COUNTER_BITS_EXT, &bits);
++        OH_LOG_Print(LOG_APP, LOG_INFO, 0, "UMLGraphicsPerf", "M6_GL_TIMER ext=%{public}d bits=%{public}d",
++            supported, bits);
++        if (bits <= 0)
++            return;
++        for (auto &sample : pending_)
++            glGenQueries(1, &sample.query);
++        begin_ = begin;
++        end_ = end;
++        result_ = result;
++        enabled_ = true;
++    }
++
++    EGLContext context_ = EGL_NO_CONTEXT;
++    bool enabled_ = false;
++    unsigned calls_ = 0;
++    std::array<Sample, 16> pending_{};
++    PFNGLBEGINQUERYEXTPROC begin_ = nullptr;
++    PFNGLENDQUERYEXTPROC end_ = nullptr;
++    PFNGLGETQUERYOBJECTUI64VEXTPROC result_ = nullptr;
++};
++
++thread_local BlitTimer blitTimer;
++
++class BlitCompletionTimer {
++public:
++    explicit BlitCompletionTimer(unsigned &calls) : sampled_((++calls & 15u) == 0)
++    {
++        if (sampled_) {
++            glFinish();
++            begin_ = Clock::now();
++        }
++    }
++
++    explicit operator bool() const { return sampled_; }
++
++    void finish(const char *stage, unsigned width, unsigned height) const
++    {
++        if (!sampled_)
++            return;
++        glFinish();
++        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin_);
++        OH_LOG_Print(LOG_APP, LOG_INFO, 0, "UMLGraphicsPerf",
++            "M6_SYNC stage=%{public}s extent=%{public}ux%{public}u elapsed_ns=%{public}lld",
++            stage, width, height, static_cast<long long>(elapsed.count()));
++    }
++
++private:
++    using Clock = std::chrono::steady_clock;
++    Clock::time_point begin_{};
++    bool sampled_;
++};
++
+ bool eglFailure(const char *operation)
+ {
+     OH_LOG_Print(LOG_APP, LOG_ERROR, 0, "UMLVirglScanout", "%{public}s error=0x%{public}x",
+@@ -207,8 +350,13 @@
+         const bool top = source.flags & VIRGL_RESOURCE_Y_0_TOP;
+         const GLint y = top ? source.height - area.y - area.height : area.y + area.height;
+         const GLint endY = top ? source.height - area.y : area.y;
++        static thread_local unsigned completionSamples = 0;
++        const BlitCompletionTimer completion(completionSamples);
++        const bool timing = !completion && blitTimer.start("store", area.width, area.height, area.width, area.height);
+         glBlitFramebuffer(area.x, y, area.x + area.width, endY,
+             0, 0, area.width, area.height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++        blitTimer.end(timing);
++        completion.finish("store", area.width, area.height);
+         blitError = glGetError();
+         stored_ = {0, 0, area.width, area.height};
+     }
+@@ -240,7 +388,12 @@
+         return eglFailure("query_window_size");
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, storedFramebuffer_);
+     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++    static thread_local unsigned completionSamples = 0;
++    const BlitCompletionTimer completion(completionSamples);
++    const bool timing = !completion && blitTimer.start("window", stored_.width, stored_.height, width, height);
+     glBlitFramebuffer(0, 0, stored_.width, stored_.height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++    blitTimer.end(timing);
++    completion.finish("window", width, height);
+     if (const GLenum error = glGetError(); error != GL_NO_ERROR) {
+         // The window's default framebuffer is what the surface allocated; a
+         // rotated phone window hands back a buffer whose width and height
+@@ -290,6 +443,7 @@
+         eglFailure("bind_pbuffer");
+         return Result::Failed;
+     }
++    blitTimer.poll();
+     Result result = Result::Failed;
+     if (storeFrame(source, area)) {
+         // Once this copy completes the guest may reuse its source. Presentation
+--- a/runtime/virtio/gpu_virgl.cpp
++++ b/runtime/virtio/gpu_virgl.cpp
+@@ -742,6 +742,13 @@
+             return GpuResponse::errorInvalidResource;
+         if (!fits(command.rectangle, source.width, source.height))
+             return GpuResponse::errorInvalidParameter;
++        const auto &damage = command.rectangle;
++        const auto &scanout = virglScanoutArea_;
++        OH_LOG_Print(LOG_APP, LOG_INFO, 0, "UMLGraphicsPerf",
++            "M6_FLUSH id=%{public}u damage=%{public}u,%{public}u,%{public}u,%{public}u "
++            "scanout=%{public}u,%{public}u,%{public}u,%{public}u",
++            command.resourceId, damage.x, damage.y, damage.width, damage.height,
++            scanout.x, scanout.y, scanout.width, scanout.height);
+         const auto result = virglScanout_.present(display_, egl_.root, surface, source,
+             virglScanoutArea_, completed);
+         const bool presented = result == VirglScanout::Result::Presented;

@@ -1,0 +1,157 @@
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -809,6 +809,31 @@
+ }
+
+ static VkResult
++vn_image_resolve_wsi_memory(struct vn_device *dev, VkBindImageMemoryInfo *info)
++{
++   if (info->memory)
++      return VK_SUCCESS;
++
++   struct vn_device_memory *mem;
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   mem = vn_android_get_wsi_memory_from_bind_info(dev, info);
++   if (!mem)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++#else
++   const VkBindImageMemorySwapchainInfoKHR *swapchain_info =
++      vk_find_struct_const(info->pNext, BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR);
++   assert(swapchain_info);
++
++   mem = vn_device_memory_from_handle(wsi_common_get_memory(
++      swapchain_info->swapchain, swapchain_info->imageIndex));
++#endif
++   assert(mem);
++   info->memory = vn_device_memory_to_handle(mem);
++   info->memoryOffset = 0;
++   return VK_SUCCESS;
++}
++
++static VkResult
+ vn_image_bind_wsi_memory(struct vn_device *dev,
+                          uint32_t count,
+                          const VkBindImageMemoryInfo *infos)
+@@ -817,30 +842,11 @@
+    typed_memcpy(local_infos, infos, count);
+
+    for (uint32_t i = 0; i < count; i++) {
+-      VkBindImageMemoryInfo *info = &local_infos[i];
+-      struct vn_device_memory *mem =
+-         vn_device_memory_from_handle(info->memory);
+-
+-      if (!mem) {
+-#ifdef VK_USE_PLATFORM_ANDROID_KHR
+-         mem = vn_android_get_wsi_memory_from_bind_info(dev, info);
+-         if (!mem) {
+-            STACK_ARRAY_FINISH(local_infos);
+-            return VK_ERROR_OUT_OF_HOST_MEMORY;
+-         }
+-#else
+-         const VkBindImageMemorySwapchainInfoKHR *swapchain_info =
+-            vk_find_struct_const(info->pNext,
+-                                 BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR);
+-         assert(swapchain_info);
+-
+-         mem = vn_device_memory_from_handle(wsi_common_get_memory(
+-            swapchain_info->swapchain, swapchain_info->imageIndex));
+-#endif
+-         info->memory = vn_device_memory_to_handle(mem);
+-         info->memoryOffset = 0;
++      const VkResult result = vn_image_resolve_wsi_memory(dev, &local_infos[i]);
++      if (result != VK_SUCCESS) {
++         STACK_ARRAY_FINISH(local_infos);
++         return result;
+       }
+-      assert(mem && info->memory != VK_NULL_HANDLE);
+    }
+
+    vn_async_vkBindImageMemory2(dev->primary_ring, vn_device_to_handle(dev),
+@@ -851,24 +857,82 @@
+    return VK_SUCCESS;
+ }
+
++static VkResult
++vn_image_bind_with_status(struct vn_device *dev,
++                          uint32_t count,
++                          const VkBindImageMemoryInfo *infos)
++{
++   VkResult result = VK_SUCCESS;
++   for (uint32_t i = 0; i < count; i++) {
++      VkBindImageMemoryInfo renderer_bind = infos[i];
++      const VkBindMemoryStatus *status =
++         vk_find_struct_const(renderer_bind.pNext, BIND_MEMORY_STATUS);
++      VkResult bind_result = vn_image_resolve_wsi_memory(dev, &renderer_bind);
++      if (bind_result == VK_SUCCESS) {
++         VkBindImageMemoryDeviceGroupInfo renderer_group;
++         if (status) {
++            /* Only the device group input goes to the renderer on this path.
++             * The swapchain was resolved here, and the status is guest output.
++             */
++            const VkBindImageMemoryDeviceGroupInfo *group =
++               vk_find_struct_const(renderer_bind.pNext,
++                                    BIND_IMAGE_MEMORY_DEVICE_GROUP_INFO);
++            renderer_bind.pNext = NULL;
++            if (group) {
++               renderer_group = *group;
++               renderer_group.pNext = NULL;
++               renderer_bind.pNext = &renderer_group;
++            }
++         }
++         bind_result = vn_call_vkBindImageMemory2(dev->primary_ring,
++                                                 vn_device_to_handle(dev),
++                                                 1, &renderer_bind);
++      }
++      if (status)
++         *status->pResult = bind_result;
++      if (result == VK_SUCCESS)
++         result = bind_result;
++   }
++   return result;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_BindImageMemory2(VkDevice device,
+                     uint32_t bindInfoCount,
+                     const VkBindImageMemoryInfo *pBindInfos)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+-
++   bool has_status = false;
++   bool has_wsi = false;
++   bool has_plane = false;
+    for (uint32_t i = 0; i < bindInfoCount; i++) {
+-      if (pBindInfos[i].memory == VK_NULL_HANDLE)
+-         return vn_image_bind_wsi_memory(dev, bindInfoCount, pBindInfos);
++      const VkBindImageMemoryInfo *info = &pBindInfos[i];
++      has_status |= vk_find_struct_const(info->pNext, BIND_MEMORY_STATUS) != NULL;
++      has_wsi |= info->memory == VK_NULL_HANDLE;
++      has_plane |= vk_find_struct_const(info->pNext, BIND_IMAGE_PLANE_MEMORY_INFO) != NULL;
+    }
+
++   if (dev->base.vk.enabled_features.maintenance6 || has_status) {
++      if (!has_status && !has_wsi &&
++          dev->physical_device->renderer_extensions.KHR_maintenance6)
++         return vn_call_vkBindImageMemory2(dev->primary_ring, device,
++                                          bindInfoCount, pBindInfos);
++      /* Plane binds for a disjoint image must remain in the same call. The
++       * current reply protocol cannot return the individual plane results.
++       */
++      if (!has_plane)
++         return vn_image_bind_with_status(dev, bindInfoCount, pBindInfos);
++   }
++
++   if (has_wsi)
++      return vn_image_bind_wsi_memory(dev, bindInfoCount, pBindInfos);
++
+    vn_async_vkBindImageMemory2(dev->primary_ring, device, bindInfoCount,
+                                pBindInfos);
+
+    for (uint32_t i = 0; i < bindInfoCount; i++) {
+       const VkBindMemoryStatus *bind_status =
+-         vk_find_struct((void *)pBindInfos[i].pNext, BIND_MEMORY_STATUS);
++         vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+       if (bind_status)
+          *bind_status->pResult = VK_SUCCESS;
+    }

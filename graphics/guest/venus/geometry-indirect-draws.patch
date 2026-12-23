@@ -1,0 +1,268 @@
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -134,6 +134,14 @@
+   'venus_statistics_restart_shader',
+   input : 'statistics-restart.comp',
+   output : 'vn_statistics_restart.spv.h',
++  command : [bcn_glslc, '--target-env=vulkan1.1', '-O', '-mfmt=c', '-c',
++             '@INPUT@', '-o', '@OUTPUT@'],
++)
++
++indirect_draw_mask_shader = custom_target(
++  'venus_indirect_draw_mask_shader',
++  input : 'indirect-draw-mask.comp',
++  output : 'vn_indirect_draw_mask.spv.h',
+   command : [bcn_glslc, '--target-env=vulkan1.1', '-O', '-mfmt=c', '-c',
+              '@INPUT@', '-o', '@OUTPUT@'],
+ )
+@@ -181,7 +189,8 @@
+   'vn_renderer_internal.c',
+   'vn_renderer_util.c',
+ ) + [bcn_shaders, blend_transfer, blend_transfer_f32, blend_transfer_unorm, xfb_scatter,
+-     vertex_index_shader, vertex_restart_shader, vertex_indirect_shader, compute_statistics_shader, statistics_restart_shader]
++     vertex_index_shader, vertex_restart_shader, vertex_indirect_shader, compute_statistics_shader,
++     statistics_restart_shader, indirect_draw_mask_shader]
+
+ vn_incs = [
+   inc_include,
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -2400,6 +2400,92 @@
+    return true;
+ }
+
++/* The tested Maleoon geometry path can skip a batch entry or execute an
++ * entry past the GPU count. Use single draws with GPU-masked arguments.
++ */
++static bool
++vn_cmd_draw_indirect_individually(VkCommandBuffer handle, const struct vn_xfb_indirect_draw *draw)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   const struct vn_compute_statistics *state = dev->compute_statistics;
++   const struct vn_pipeline *pipeline = cmd->builder.assembly_pipeline;
++   if (!state || !state->draw_mask_pipeline || !pipeline || !pipeline->assembly.valid ||
++       !pipeline->assembly.has_geometry || !draw->count || draw->count > VN_INDIRECT_DRAW_LIMIT ||
++       (draw->count > 1 && !pipeline->assembly.vertex_without_draw_index) ||
++       cmd->xfb.active || cmd->vertex_replay.pipeline || cmd->blend.pipeline || cmd->viewport_pipeline)
++      return false;
++
++   VkBuffer buffer = draw->buffer;
++   VkDeviceSize offset = draw->offset;
++   VkDeviceSize stride = draw->stride;
++   if (draw->count_buffer) {
++      const struct vn_buffer *source = vn_buffer_from_handle(draw->buffer);
++      const struct vn_buffer *count = vn_buffer_from_handle(draw->count_buffer);
++      const VkDeviceSize size = draw->indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
++      const VkDeviceSize last = (draw->count - 1) * stride;
++      if (!vn_cmd_can_capture_statistics(cmd) || cmd->xfb.conditional ||
++          !source->indirect_transfer_source || !count->indirect_transfer_source ||
++          offset > source->size || last > source->size - offset || size > source->size - offset - last ||
++          draw->count_offset > count->size || sizeof(uint32_t) > count->size - draw->count_offset)
++         return false;
++
++      const struct vn_indirect_draw_scratch *scratch;
++      const uint32_t draw_info[] = { draw->count, size / sizeof(uint32_t) };
++      const VkDeviceSize first_command = sizeof(uint32_t) + sizeof(draw_info);
++      const VkDeviceSize scratch_size = first_command + draw->count * size;
++      const VkResult result = vn_indirect_draw_scratch_create(cmd, scratch_size, &scratch);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd->base.vk, result);
++         return true;
++      }
++
++      VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
++      vn_cmd_xfb_before_transfer(handle);
++
++      const VkBufferCopy count_copy = { .srcOffset = draw->count_offset, .size = sizeof(uint32_t) };
++      VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, draw->count_buffer, scratch->buffer, 1, &count_copy);
++      VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, scratch->buffer, sizeof(uint32_t), sizeof(draw_info), draw_info);
++      VkBufferCopy copies[VN_INDIRECT_DRAW_LIMIT];
++      for (uint32_t i = 0; i < draw->count; ++i) {
++         copies[i] = (VkBufferCopy) {
++            .srcOffset = offset + i * stride,
++            .dstOffset = first_command + i * size,
++            .size = size,
++         };
++      }
++      VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, draw->buffer, scratch->buffer, draw->count, copies);
++      vn_cmd_xfb_publish_transfer(handle);
++
++      VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_COMPUTE, state->draw_mask_pipeline);
++      VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_COMPUTE,
++                     state->layout, 0, 1, &scratch->set, 0, NULL);
++      VN_CMD_ENQUEUE(vkCmdDispatch, handle, DIV_ROUND_UP(draw->count, VN_INDIRECT_DRAW_GROUP_SIZE), 1, 1);
++      vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
++                                   VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
++      cmd->bcn.dirty = true;
++      vn_cmd_xfb_restart_rendering(handle, &cmd->xfb);
++
++      buffer = scratch->buffer;
++      offset = first_command;
++      stride = size;
++   } else if (draw->count == 1) {
++      return false;
++   }
++
++   if (VN_DEBUG(RESULT))
++      vn_log(dev->instance, "WINETONG_VENUS_INDIVIDUAL_DRAWS indexed=%d counted=%d slots=%u",
++             draw->indexed, !!draw->count_buffer, draw->count);
++   for (uint32_t i = 0; i < draw->count; ++i) {
++      const VkDeviceSize begin = offset + i * stride;
++      if (draw->indexed)
++         VN_CMD_ENQUEUE(vkCmdDrawIndexedIndirect, handle, buffer, begin, 1, 0);
++      else
++         VN_CMD_ENQUEUE(vkCmdDrawIndirect, handle, buffer, begin, 1, 0);
++   }
++   return true;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdDrawIndirect(VkCommandBuffer commandBuffer,
+                    VkBuffer buffer,
+@@ -2414,7 +2500,7 @@
+       return;
+    if (vn_cmd_replay_vertex_indirect(commandBuffer, buffer, offset, drawCount, stride, false))
+       return;
+-   if (vn_cmd_xfb_draw_indirect(commandBuffer, &draw))
++   if (vn_cmd_xfb_draw_indirect(commandBuffer, &draw) || vn_cmd_draw_indirect_individually(commandBuffer, &draw))
+       return;
+    VN_CMD_DRAW(vkCmdDrawIndirect, commandBuffer, buffer, offset, drawCount,
+                   stride);
+@@ -2435,7 +2521,7 @@
+       return;
+    if (vn_cmd_replay_vertex_indirect(commandBuffer, buffer, offset, drawCount, stride, true))
+       return;
+-   if (vn_cmd_xfb_draw_indirect(commandBuffer, &draw))
++   if (vn_cmd_xfb_draw_indirect(commandBuffer, &draw) || vn_cmd_draw_indirect_individually(commandBuffer, &draw))
+       return;
+    VN_CMD_DRAW(vkCmdDrawIndexedIndirect, commandBuffer, buffer, offset,
+                   drawCount, stride);
+@@ -2456,7 +2542,7 @@
+       return;
+    if (!vn_cmd_capture_assembly(commandBuffer, &draw))
+       return;
+-   if (vn_cmd_xfb_draw_indirect(commandBuffer, &draw))
++   if (vn_cmd_xfb_draw_indirect(commandBuffer, &draw) || vn_cmd_draw_indirect_individually(commandBuffer, &draw))
+       return;
+    VN_CMD_DRAW(vkCmdDrawIndirectCount, commandBuffer, buffer, offset,
+                   countBuffer, countBufferOffset, maxDrawCount, stride);
+@@ -2477,7 +2563,7 @@
+       return;
+    if (!vn_cmd_capture_assembly(commandBuffer, &draw))
+       return;
+-   if (vn_cmd_xfb_draw_indirect(commandBuffer, &draw))
++   if (vn_cmd_xfb_draw_indirect(commandBuffer, &draw) || vn_cmd_draw_indirect_individually(commandBuffer, &draw))
+       return;
+    VN_CMD_DRAW(vkCmdDrawIndexedIndirectCount, commandBuffer, buffer,
+                   offset, countBuffer, countBufferOffset, maxDrawCount,
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -114,6 +114,7 @@
+    struct vn_depth_copy_buffer *depth_copy_buffers;
+    struct vn_load_none_attachment *load_none;
+    struct vn_compute_statistics_batch *compute_statistics_batches;
++   struct vn_indirect_draw_scratch *indirect_draw_scratch;
+    struct vn_viewport_chunk *viewport_chunks;
+    const struct vn_pipeline *viewport_pipeline;
+    uint8_t viewport_overridden;
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -46,6 +46,7 @@
+    { "null_index", VN_DEBUG_NULL_INDEX },
+    { "load_none", VN_DEBUG_LOAD_NONE },
+    { "compute_statistics", VN_DEBUG_COMPUTE_STATISTICS },
++   { "indirect_draws", VN_DEBUG_INDIRECT_DRAWS },
+    { "int64_lower", VN_DEBUG_INT64_LOWER },
+    { "viewport_zero", VN_DEBUG_VIEWPORT_ZERO },
+    { "viewport_remap", VN_DEBUG_VIEWPORT_REMAP },
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -143,6 +143,7 @@
+    VN_DEBUG_NULL_INDEX = 1ull << 25,
+    VN_DEBUG_LOAD_NONE = 1ull << 26,
+    VN_DEBUG_COMPUTE_STATISTICS = 1ull << 27,
++   VN_DEBUG_INDIRECT_DRAWS = 1ull << 28,
+ };
+
+ enum vn_perf {
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -9,6 +9,7 @@
+  */
+
+ #include "vn_pipeline.h"
++#include "compiler/spirv/spirv.h"
+ #include "vn_compute_statistics.h"
+ #include "vn_compute_statistics_runtime.h"
+
+@@ -3441,6 +3442,35 @@
+    return VK_SUCCESS;
+ }
+
++/* A single native indirect command restarts DrawIndex at zero. Treat
++ * modules without inspectable SPIR-V as potentially reading it.
++ */
++static bool
++vn_vertex_without_draw_index(const VkPipelineShaderStageCreateInfo *stage)
++{
++   const struct vn_shader_module *module = vn_shader_module_from_handle(stage->module);
++   const VkShaderModuleCreateInfo *inline_code = vk_find_struct_const(stage->pNext, SHADER_MODULE_CREATE_INFO);
++   const uint32_t *code = module ? module->code : inline_code ? inline_code->pCode : NULL;
++   const size_t size = module ? module->code_size : inline_code ? inline_code->codeSize : 0;
++   const size_t words = size / sizeof(*code);
++   if (!code || size % sizeof(*code) || words < 5 || code[0] != SpvMagicNumber)
++      return false;
++
++   for (size_t i = 5; i < words;) {
++      const unsigned length = code[i] >> 16;
++      const SpvOp op = code[i] & 0xffff;
++      if (!length || length > words - i)
++         return false;
++      if ((op == SpvOpDecorate && length >= 4 &&
++           code[i + 2] == SpvDecorationBuiltIn && code[i + 3] == SpvBuiltInDrawIndex) ||
++          (op == SpvOpMemberDecorate && length >= 5 &&
++           code[i + 3] == SpvDecorationBuiltIn && code[i + 4] == SpvBuiltInDrawIndex))
++         return false;
++      i += length;
++   }
++   return true;
++}
++
+ static void
+ vn_pipeline_record_assembly(struct vn_pipeline *pipeline, const VkGraphicsPipelineCreateInfo *info)
+ {
+@@ -3451,17 +3481,22 @@
+       return;
+
+    VkShaderStageFlags stages = 0;
++   const VkPipelineShaderStageCreateInfo *vertex = NULL;
+    const VkPipelineShaderStageCreateInfo *geometry = NULL;
+    for (uint32_t i = 0; i < info->stageCount; ++i) {
+       const VkPipelineShaderStageCreateInfo *stage = &info->pStages[i];
+       stages |= stage->stage;
++      if (stage->stage == VK_SHADER_STAGE_VERTEX_BIT)
++         vertex = stage;
+       if (stage->stage == VK_SHADER_STAGE_GEOMETRY_BIT)
+          geometry = stage;
+    }
+-   if (!(stages & VK_SHADER_STAGE_VERTEX_BIT))
++   if (!vertex)
+       return;
+
+    struct vn_pipeline_assembly *assembly = &pipeline->assembly;
++   if (geometry && VN_DEBUG(INDIRECT_DRAWS))
++      assembly->vertex_without_draw_index = vn_vertex_without_draw_index(vertex);
+    if (geometry) {
+       const struct vn_shader_module *module = vn_shader_module_from_handle(geometry->module);
+       const VkShaderModuleCreateInfo *inline_code =
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -67,6 +67,7 @@
+    VkPrimitiveTopology topology;
+    uint32_t geometry_invocations;
+    bool has_geometry;
++   bool vertex_without_draw_index;
+    uint32_t patch_control_points;
+    bool valid;
+    bool restart;

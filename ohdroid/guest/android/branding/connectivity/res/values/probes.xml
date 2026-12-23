@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<resources>
+    <string name="probe_http_url" translatable="false">http://connectivitycheck.platform.hicloud.com/generate_204</string>
+    <string name="probe_https_url" translatable="false">https://connectivitycheck.platform.hicloud.com/generate_204</string>
+    <string-array name="probe_http_urls" translatable="false">
+        <item>@string/probe_http_url</item>
+    </string-array>
+    <string-array name="probe_https_urls" translatable="false">
+        <item>@string/probe_https_url</item>
+    </string-array>
+</resources>

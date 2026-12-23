@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer Replay {
+    uint words[];
+};
+
+layout(push_constant) uniform Control {
+    uint commands;
+    uint max_records;
+    uint capture_base;
+    uint max_groups_x;
+    uint max_groups_y;
+    uint indexed;
+    uint draw_index;
+    uint restart_indices;
+    uint draw_index_from_buffer;
+    uint base_instance_from_buffer;
+    uint shared_capture;
+    uint instance_capture_base;
+} control;
+
+void main()
+{
+    // The first five words hold the copied app command. For a four-word
+    // command the fifth word is unused.
+    uint base = control.commands;
+    uint count = words[base];
+    uint instances = words[base + 1];
+    uint first_vertex = words[base + 2 + control.indexed];
+    uint first_instance = words[base + 3 + control.indexed];
+    uint groups_x = count / 16 + uint(count % 16 != 0);
+
+    bool empty = count == 0 || instances == 0;
+    // Count metadata occupies the dispatch words until this shader fills them.
+    bool force_native = control.base_instance_from_buffer != 0 && words[base + 7] != 0;
+    bool overflow = !empty &&
+        (force_native || groups_x > control.max_groups_x || instances > control.max_groups_y ||
+         count > control.max_records / max(instances, 1));
+    bool valid = !empty && !overflow;
+    bool restart = control.restart_indices != 0;
+
+    words[0] = valid ? count : 0;
+    words[1] = valid ? instances : 0;
+    words[2] = first_vertex;
+    words[3] = first_instance;
+    words[4] = control.indexed;
+    words[5] = control.restart_indices;
+    words[6] = control.capture_base;
+    words[7] = control.draw_index_from_buffer != 0 ? words[base + 5] : control.draw_index;
+    words[8] = control.base_instance_from_buffer != 0 ? words[base + 6] : first_instance;
+    words[9] = control.shared_capture;
+    words[10] = control.instance_capture_base;
+
+    // The native fallback retains the original index and instance arguments.
+    words[base + 17] = overflow ? count : 0;
+    words[base + 18] = instances;
+    words[base + 19] = words[base + 2];
+    words[base + 20] = words[base + 3];
+    words[base + 21] = control.indexed != 0 ? first_instance : 0;
+
+    // Index data and per-vertex attributes are independent of the instance.
+    // For restart this first command instead captures the raw index sequence.
+    words[base] = valid ? count : 0;
+    if (restart || control.shared_capture != 0) {
+        words[base + 1] = 1;
+        words[base + 4] = 0;
+    }
+    words[base + 5] = valid ? groups_x : 0;
+    words[base + 6] = valid ? instances : 1;
+    words[base + 7] = 1;
+    words[base + 8] = valid ? count : 0;
+    words[base + 9] = valid ? instances : 0;
+    words[base + 10] = control.indexed != 0 ? 0 : first_vertex;
+    words[base + 11] = restart ? 0 : first_instance;
+    words[base + 12] = restart ? first_instance : 0;
+    words[base + 13] = uint(overflow);
+    words[base + 14] = valid && restart ? count / 64 + uint(count % 64 != 0) : 0;
+    words[base + 15] = 1;
+    words[base + 16] = 1;
+    // Divisor-one inputs are rebound at vertex rate to read exactly one
+    // converted record per instance without issuing an instanced draw.
+    words[base + 22] = valid && control.instance_capture_base != 0 ? instances : 0;
+    words[base + 23] = 1;
+    words[base + 24] = first_instance;
+    words[base + 25] = 0;
+}

@@ -1,0 +1,226 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -74,6 +74,14 @@
+              '@INPUT@', '-o', '@OUTPUT@'],
+ )
+
++blend_transfer_f32 = custom_target(
++  'venus_blend_transfer_f32',
++  input : 'blend-transfer.comp',
++  output : 'vn_blend_transfer_f32.spv.h',
++  command : [bcn_glslc, '--target-env=vulkan1.1', '-O', '-DSTORAGE_FORMAT=rgba32f',
++             '-mfmt=c', '-c', '@INPUT@', '-o', '@OUTPUT@'],
++)
++
+ libvn_files = files(
+   'vn_acceleration_structure.c',
+   'vn_bcn.c',
+@@ -99,7 +107,7 @@
+   'vn_ring.c',
+   'vn_renderer_internal.c',
+   'vn_renderer_util.c',
+-) + [bcn_shaders, blend_transfer]
++) + [bcn_shaders, blend_transfer, blend_transfer_f32]
+
+ vn_incs = [
+   inc_include,
+diff --git a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/vn_physical_device.h
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -74,6 +74,7 @@
+    uint32_t renderer_version;
+    bool renderer_texture_compression_bc;
+    bool renderer_multi_viewport;
++   bool renderer_dual_src_blend;
+
+    /* For maintenance7 layered api properties. */
+    struct vn_layered_api_properties layered_properties;
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -425,13 +425,17 @@
+    vk_set_physical_device_features(feats, &feats2);
+    physical_dev->renderer_texture_compression_bc = feats->textureCompressionBC;
+    physical_dev->renderer_multi_viewport = feats->multiViewport;
+-
+-   /* Diagnostic only. The upstream D3D9 client requests multiViewport
+-    * at device creation but emits single-viewport draws.
++   physical_dev->renderer_dual_src_blend = feats->dualSrcBlend;
++
++   /* Diagnostic only. Upstream DXVK requires these bits before
++    * creating a device. The candidate still has limited format and
++    * viewport coverage.
+     */
+    if (VN_DEBUG(D3D9_TRIAL) && VN_DEBUG(BCN_DECODE)) {
+       feats->multiViewport = true;
+       feats->textureCompressionBC = true;
++      if (VN_DEBUG(BLEND_PIPELINE))
++         feats->dualSrcBlend = true;
+    }
+
+    /* Enable features for extensions natively implemented in Venus driver.
+@@ -778,6 +782,9 @@
+
+    /* Vulkan 1.0 */
+    VN_SET_VK_PROPS(props, &props2);
++   if (VN_DEBUG(D3D9_TRIAL) && VN_DEBUG(BCN_DECODE) && VN_DEBUG(BLEND_PIPELINE) &&
++       !props->maxFragmentDualSrcAttachments)
++      props->maxFragmentDualSrcAttachments = 1;
+
+    /* Vulkan 1.1 and 1.2 */
+    if (renderer_version >= VK_API_VERSION_1_2) {
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -478,6 +478,8 @@
+ {
+    features->textureCompressionBC &= physical_dev->renderer_texture_compression_bc;
+    features->multiViewport &= physical_dev->renderer_multi_viewport;
++   if (VN_DEBUG(BLEND_PIPELINE))
++      features->dualSrcBlend &= physical_dev->renderer_dual_src_blend;
+ }
+
+ static VkResult
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -961,10 +961,8 @@
+
+    vn_object_base_init(&view->base, VK_OBJECT_TYPE_IMAGE_VIEW, &dev->base);
+    view->image = img;
+-   static const VkComponentMapping identity = { 0 };
+-   view->blend_storage = img->blend_storage && !pCreateInfo->pNext && !pCreateInfo->flags &&
+-      pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D && pCreateInfo->format == img->base.vk.format &&
+-      !memcmp(&pCreateInfo->components, &identity, sizeof(identity));
++   view->blend_storage = img->blend_storage &&
++      vn_blend_view_storage(pCreateInfo, img->base.vk.format);
+
+    VkImageView view_handle = vn_image_view_to_handle(view);
+    vn_async_vkCreateImageView(dev->primary_ring, device, pCreateInfo, NULL,
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -11,6 +11,7 @@
+ #include "vn_pipeline.h"
+
+ #include "vn_blend.h"
++#include "vn_blend_render.h"
+
+ #include "venus-protocol/vn_protocol_driver_pipeline.h"
+ #include "venus-protocol/vn_protocol_driver_pipeline_cache.h"
+@@ -1781,8 +1782,35 @@
+    return false;
+ }
+
+-/* Keep the guest feature bits at their native values until the supported
+- * render commands, formats, and blend equations cover the Vulkan contract.
++static bool
++vn_blend_supports_dynamic_state(const VkPipelineDynamicStateCreateInfo *dynamic)
++{
++   if (!dynamic)
++      return true;
++
++   for (uint32_t i = 0; i < dynamic->dynamicStateCount; ++i) {
++      switch (dynamic->pDynamicStates[i]) {
++      case VK_DYNAMIC_STATE_VIEWPORT:
++      case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT:
++      case VK_DYNAMIC_STATE_SCISSOR:
++      case VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT:
++      case VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE:
++      case VK_DYNAMIC_STATE_DEPTH_BIAS:
++      case VK_DYNAMIC_STATE_DEPTH_BOUNDS:
++      case VK_DYNAMIC_STATE_BLEND_CONSTANTS:
++      case VK_DYNAMIC_STATE_STENCIL_REFERENCE:
++      case VK_DYNAMIC_STATE_CULL_MODE:
++      case VK_DYNAMIC_STATE_FRONT_FACE:
++         break;
++      default:
++         return false;
++      }
++   }
++   return true;
++}
++
++/* Only the explicitly enabled diagnostic uses this translation until the
++ * supported formats, states, and equations cover the Vulkan contract.
+  */
+ static VkResult
+ vn_create_dual_source_trial(VkDevice device,
+@@ -1796,33 +1824,48 @@
+    const VkPipelineColorBlendStateCreateInfo *blend = info->pColorBlendState;
+    const VkColorComponentFlags rgba = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+       VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
++   struct vn_device *dev = vn_device_from_handle(device);
+    *pipeline = VK_NULL_HANDLE;
+-   if (!vn_device_from_handle(device)->blend || !formats || info->pNext != formats || info->renderPass ||
++   if (!formats || info->pNext != formats || info->renderPass ||
+        formats->colorAttachmentCount != 1 ||
+-       formats->pColorAttachmentFormats[0] != VK_FORMAT_R16G16B16A16_SFLOAT ||
++       !vn_blend_render_supports_format(dev, formats->pColorAttachmentFormats[0]) ||
+        formats->depthAttachmentFormat != VK_FORMAT_UNDEFINED ||
+        formats->stencilAttachmentFormat != VK_FORMAT_UNDEFINED || formats->viewMask ||
+-       info->stageCount != 2 || info->flags || info->pDynamicState ||
++       info->stageCount != 2 || info->flags || !vn_blend_supports_dynamic_state(info->pDynamicState) ||
+        !info->pMultisampleState || info->pMultisampleState->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT ||
+        blend->logicOpEnable || blend->attachmentCount != 1 ||
+-       blend->pAttachments[0].colorWriteMask != rgba ||
+        blend->pAttachments[0].colorBlendOp != VK_BLEND_OP_ADD ||
+-       blend->pAttachments[0].alphaBlendOp != VK_BLEND_OP_ADD)
++       blend->pAttachments[0].alphaBlendOp != VK_BLEND_OP_ADD) {
++      vn_log(dev->instance, "dual-source pipeline unsupported format=%u attachments=%u flags=0x%x",
++             formats && formats->colorAttachmentCount ? formats->pColorAttachmentFormats[0] : 0,
++             formats ? formats->colorAttachmentCount : 0, info->flags);
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   }
++   const VkColorComponentFlags mask = blend->pAttachments[0].colorWriteMask;
++   if (mask && mask != rgba && !dev->base.vk.enabled_features.independentBlend)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    VkPipelineShaderStageCreateInfo stages[] = { info->pStages[0], info->pStages[1] };
+    const unsigned fragment = stages[0].stage == VK_SHADER_STAGE_FRAGMENT_BIT ? 0 : 1;
+-   const struct vn_shader_module *module = vn_shader_module_from_handle(stages[fragment].module);
+-   if (stages[fragment].stage != VK_SHADER_STAGE_FRAGMENT_BIT ||
++   const VkPipelineShaderStageCreateInfo *stage = &stages[fragment];
++   const VkShaderModuleCreateInfo *inline_code = vk_find_struct_const(stage->pNext, SHADER_MODULE_CREATE_INFO);
++   if (stage->stage != VK_SHADER_STAGE_FRAGMENT_BIT ||
+        stages[1 - fragment].stage != VK_SHADER_STAGE_VERTEX_BIT ||
+-       !module || !module->code_size || stages[fragment].pNext)
++       (stage->pNext && (stage->pNext != inline_code || inline_code->pNext)))
+       return VK_ERROR_FEATURE_NOT_PRESENT;
++   const struct vn_shader_module *module = vn_shader_module_from_handle(stage->module);
++   const uint32_t *code = module ? module->code : inline_code ? inline_code->pCode : NULL;
++   const size_t size = module ? module->code_size : inline_code ? inline_code->codeSize : 0;
++   if (!code || !size || size % sizeof(uint32_t))
++      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    VkShaderModuleCreateInfo shader;
+-   VkResult result = vn_blend_lower_fragment(module->code, module->code_size / sizeof(uint32_t),
+-                                              stages[fragment].pName, blend->pAttachments, &shader);
+-   if (result != VK_SUCCESS)
++   VkResult result = vn_blend_lower_fragment(code, size / sizeof(uint32_t), stage->pName,
++                                              blend->pAttachments, &shader);
++   if (result != VK_SUCCESS) {
++      vn_log(dev->instance, "dual-source shader could not be lowered: %d", result);
+       return result;
++   }
+    VkShaderModule transformed;
+    result = vn_CreateShaderModule(device, &shader, alloc, &transformed);
+    free((void *)shader.pCode);
+@@ -1830,6 +1873,7 @@
+       return result;
+
+    stages[fragment].module = transformed;
++   stages[fragment].pNext = NULL;
+    VkPipelineColorBlendAttachmentState attachments[4];
+    VkFormat color_formats[4];
+    for (unsigned c = 0; c < ARRAY_SIZE(attachments); c++) {
+@@ -1838,7 +1882,7 @@
+          .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+          .dstColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+          .colorBlendOp = VK_BLEND_OP_ADD,
+-         .colorWriteMask = VK_COLOR_COMPONENT_R_BIT,
++         .colorWriteMask = (mask & (1u << c)) ? VK_COLOR_COMPONENT_R_BIT : 0,
+       };
+       color_formats[c] = formats->pColorAttachmentFormats[0];
+    }

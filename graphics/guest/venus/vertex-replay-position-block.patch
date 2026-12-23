@@ -1,0 +1,23 @@
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -3587,7 +3587,7 @@
+          VkShaderModuleCreateInfo vertex, capture;
+          uint32_t location;
+          result = vn_xfb_bridge_ordinary_geometry(&shaders.vertex, stage->pName, &source, geometry->pName,
+-                                                   &limits, &vertex, &capture, &location);
++                                                   &limits, shaders.position_block, &vertex, &capture, &location);
+          if (result == VK_SUCCESS) {
+             result = vn_create_shader_module(dev, &capture, alloc, &geometry_module);
+             free((void *)capture.pCode);
+@@ -3603,6 +3603,11 @@
+          }
+       }
+    }
++   /* A position-only vertex module has a standalone Position output.
++    * A following GS must consume the equivalent bridged varying.
++    */
++   if (result == VK_SUCCESS && shaders.position_block && geometry_index != UINT32_MAX && !geometry_module)
++      result = VK_ERROR_FEATURE_NOT_PRESENT;
+    if (result == VK_SUCCESS)
+       result = vn_create_shader_module(dev, &shaders.vertex, alloc, &vertex_module);
+    if (result == VK_SUCCESS) {

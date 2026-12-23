@@ -1,0 +1,172 @@
+diff --git a/darwin/device/vhost_user/vhost_user_message.cpp b/darwin/device/vhost_user/vhost_user_message.cpp
+index 123dc05eaed6c0d08bf93252658aa70d92912fd7..c126e799e5b4578352da53f476575fa47682d80c 100644
+--- a/darwin/device/vhost_user/vhost_user_message.cpp
++++ b/darwin/device/vhost_user/vhost_user_message.cpp
+@@ -27,7 +27,9 @@
+ #include <string>
+ #include <sys/resource.h>
+ #include <sys/socket.h>
++#ifdef __APPLE__
+ #include <sys/sysctl.h>
++#endif
+ 
+ namespace uml::gpu {
+ #if UML_GPU_STOP_WAIT_TESTING
+@@ -374,11 +376,15 @@ namespace {
+  */
+ [[nodiscard]] std::uint64_t perProcessDescriptorCap() noexcept
+ {
++#ifdef __APPLE__
+     int cap = 0;
+     std::size_t size = sizeof(cap);
+     if (::sysctlbyname("kern.maxfilesperproc", &cap, &size, nullptr, 0) != 0)
+         return 0;
+     return cap > 0 ? static_cast<std::uint64_t>(cap) : 0;
++#else
++    return 0;
++#endif
+ }
+ 
+ } // namespace
+diff --git a/darwin/device/vhost_user/vhost_user_server.cpp b/darwin/device/vhost_user/vhost_user_server.cpp
+index 4925d36d47f8985dbcfe764a8dc5582962f7aff9..73c818c15c0196c2e7e53b2e0997fdcf961006e5 100644
+--- a/darwin/device/vhost_user/vhost_user_server.cpp
++++ b/darwin/device/vhost_user/vhost_user_server.cpp
+@@ -4,7 +4,9 @@
+ #include "platform/graphics_wait_figures.hpp"
+ 
+ #include "memory/shared_backing.hpp"
++#ifdef __APPLE__
+ #include "platform/apple/autorelease_scope.hpp"
++#endif
+ #include "platform/descriptor.hpp"
+ #include "platform/guest_timer_mask.hpp"
+ 
+@@ -402,15 +404,15 @@ template <typename Value> void storeUnaligned(void* address, Value value) {
+ }
+ 
+ std::uint16_t loadSharedRingValue(const std::uint8_t* address, std::memory_order order) {
+-    static_assert(std::atomic_ref<std::uint16_t>::is_always_lock_free);
++    static_assert(__atomic_always_lock_free(sizeof(std::uint16_t), nullptr));
+     auto* value = reinterpret_cast<std::uint16_t*>(const_cast<std::uint8_t*>(address));
+-    return std::atomic_ref<std::uint16_t>(*value).load(order);
++    return __atomic_load_n(value, static_cast<int>(order));
+ }
+ 
+ void storeSharedRingValue(std::uint8_t* address, std::uint16_t value, std::memory_order order) {
+-    static_assert(std::atomic_ref<std::uint16_t>::is_always_lock_free);
++    static_assert(__atomic_always_lock_free(sizeof(std::uint16_t), nullptr));
+     auto* destination = reinterpret_cast<std::uint16_t*>(address);
+-    std::atomic_ref<std::uint16_t>(*destination).store(value, order);
++    __atomic_store_n(destination, value, static_cast<int>(order));
+ }
+ 
+ template <typename Value> Value payloadAs(const std::vector<std::uint8_t>& payload) {
+@@ -705,7 +707,7 @@ void VhostUserServer::configureMemory(VhostUserMessage& message) {
+                     existing.userAddress < region.userAddress + region.size;
+                 return guestOverlap || userOverlap;
+             };
+-            if (std::ranges::any_of(replacements, overlaps))
++            if (std::any_of(replacements.begin(), replacements.end(), overlaps))
+                 throw std::runtime_error("overlapping guest-memory regions");
+             const int descriptor = message.descriptors[index].get();
+             struct stat descriptorStatus{};
+@@ -2654,7 +2656,9 @@ void VhostUserServer::serveConnection(int connection, const std::atomic_bool& st
+              * drain that for it, so bound a pool to the work of one pass;
+              * otherwise the objects live as long as the connection and the
+              * process grows by gigabytes within a minute of a GL workload. */
++#ifdef __APPLE__
+             const uml::platform::apple::AutoreleaseScope autoreleaseScope;
++#endif
+ 
+             // Requests read while a backend reply was outstanding come
+             // before anything still unread on the socket.
+@@ -2953,7 +2957,11 @@ void InProcessVhostUserService::stop() noexcept {
+ }
+ 
+ void InProcessVhostUserService::run() noexcept {
++#ifdef __APPLE__
+     (void)::pthread_setname_np(threadName_.c_str());
++#else
++    (void)::pthread_setname_np(pthread_self(), threadName_.c_str());
++#endif
+     try {
+         const auto server = makeServer_();
+         if (sharedMemoryRegions_)
+diff --git a/darwin/platform/graphics_wait_figures.hpp b/darwin/platform/graphics_wait_figures.hpp
+index 0f4038f99396f09d81e79c6d886b31671146f0e0..80122a9f5fcf7843d56dbf1819324e6bed923fc8 100644
+--- a/darwin/platform/graphics_wait_figures.hpp
++++ b/darwin/platform/graphics_wait_figures.hpp
+@@ -11,7 +11,12 @@
+ 
+ #include <pthread.h>
+ 
++#ifdef __APPLE__
+ #include <sys/event.h>
++#else
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
+ #include <time.h>
+ 
+ namespace uml::platform {
+@@ -31,15 +36,27 @@ namespace uml::platform {
+  * system sleeps. */
+ inline std::uint64_t graphicsWaitClockNs() noexcept
+ {
++#ifdef __APPLE__
+     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++#else
++    timespec now{};
++    (void)clock_gettime(CLOCK_MONOTONIC, &now);
++    return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000ULL + now.tv_nsec;
++#endif
+ }
+ 
+ /* The wall clock, in milliseconds since 1970 UTC: it goes on while the system
+  * sleeps. */
+ inline std::int64_t graphicsWaitWallMs() noexcept
+ {
++#ifdef __APPLE__
+     return static_cast<std::int64_t>(
+         clock_gettime_nsec_np(CLOCK_REALTIME) / 1'000'000);
++#else
++    timespec now{};
++    (void)clock_gettime(CLOCK_REALTIME, &now);
++    return static_cast<std::int64_t>(now.tv_sec) * 1000 + now.tv_nsec / 1'000'000;
++#endif
+ }
+ 
+ /* What the service thread is inside. */
+@@ -666,8 +683,13 @@ private:
+ 
+     void noteServiceThread() noexcept
+     {
++#ifdef __APPLE__
+         serviceThread_.store(pthread_mach_thread_np(pthread_self()),
+             std::memory_order_relaxed);
++#else
++        serviceThread_.store(static_cast<std::uint32_t>(::syscall(SYS_gettid)),
++            std::memory_order_relaxed);
++#endif
+     }
+ 
+     /* One write and one read with sequential consistency, so that a watch
+@@ -680,11 +702,17 @@ private:
+             return;
+         if (!parked_.exchange(false, std::memory_order_seq_cst))
+             return;
++#ifdef __APPLE__
+         struct kevent trigger {};
+         EV_SET(&trigger, wakeIdentifier_.load(std::memory_order_relaxed),
+             EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+         (void)::kevent(wakeQueue_.load(std::memory_order_relaxed), &trigger, 1,
+             nullptr, 0, nullptr);
++#else
++        /* A POSIX watcher supplies its eventfd as the wake descriptor. */
++        const std::uint64_t wake = 1;
++        (void)::write(wakeQueue_.load(std::memory_order_relaxed), &wake, sizeof(wake));
++#endif
+     }
+ 
+     Clock clock_ {&graphicsWaitClockNs};

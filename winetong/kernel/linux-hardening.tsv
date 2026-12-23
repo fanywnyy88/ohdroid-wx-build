@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+slice	x86_64
+feature	system
+feature	hostfs
+feature	vt
+feature	network
+feature	smp
+feature	hardening
+fragment	@kernel/ohos-ubuntu-system.config
+fragment	@kernel/ohos-ubuntu-network.config
+fragment	@kernel/ohos-smp.config
+fragment	@kernel/ohos-virtio-poc.config
+fragment	@kernel/ohos-linux-io.config
+fragment	@kernel/ohos-smp-reclaim.config
+fragment	@kernel/ohos-linux-parity.config
+fragment	@kernel/ohos-linux-hardening.config
+fragment	@kernel/ohos-gpu-2d.config
+fragment	@kernel/ohos-desktop.config
+fragment	@kernel/ohos-virtio-input.config
+fragment	@kernel/ohos-virtio-vsock.config
+fragment	@kernel/ohos-sock-loopback.config
+fragment	@kernel/x86_64/userspace.config
+fragment	@kernel/x86_64/smp.config
+fragment	@kernel/ohos-smp-io.config

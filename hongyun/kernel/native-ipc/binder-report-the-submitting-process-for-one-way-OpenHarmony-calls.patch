@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Mon, 7 Dec 2026 03:11:42 +0800
+Subject: [PATCH] binder: report the submitting process for one-way OpenHarmony
+ calls
+
+The OpenHarmony QEMU 7.0 release using kernel 14c77f1541a53e814d89ad6dea5f7f211f9895a6 returns the submitting process from BINDER_GET_SENDER_INFO even when the standard Binder transaction header has an anonymous sender PID. Preserve this distinction using the PID already recorded at submission in binder_transaction. Keep synchronous calls and reply identity unchanged.
+---
+ drivers/android/binder.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+index d9ef041a6c0c7ebc47fc821cc8534e22a23ded88..9eaf49c7dba6a97508b41c626b31b51f849d20c0 100644
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -5157,8 +5157,10 @@ static int binder_thread_read(struct binder_proc *proc,
+ #ifdef CONFIG_ACCESS_TOKENID
+ 		binder_inner_proc_lock(proc);
+ 		thread->ohos_sender.tokens = t->ohos_tokens;
++		/* One-way transactions retain the submitting process in from_pid. */
+ 		thread->ohos_sender.sender_pid_nr =
+-			t_from ? task_tgid_nr(t_from->proc->tsk) : 0;
++			(t->flags & TF_ONE_WAY) ? t->from_pid :
++			(t_from ? task_tgid_nr(t_from->proc->tsk) : 0);
+ 		binder_inner_proc_unlock(proc);
+ #endif
+ 		if (t_from)

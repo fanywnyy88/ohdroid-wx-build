@@ -1,0 +1,8 @@
+{
+  "name": "entry",
+  "version": "0.1.0",
+  "description": "Ulix entry module",
+  "dependencies": {
+    "libulix_terminal.so": "file:./src/main/cpp/types/libulix_terminal"
+  }
+}

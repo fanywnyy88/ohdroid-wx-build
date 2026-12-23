@@ -1,0 +1,6 @@
+{
+  "modelVersion": "6.0.2",
+  "description": "OpenHarmony on HarmonyOS through User Mode Linux",
+  "dependencies": {},
+  "devDependencies": {}
+}

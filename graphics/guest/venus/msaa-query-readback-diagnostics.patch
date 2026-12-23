@@ -1,0 +1,83 @@
+diff --git a/src/virtio/vulkan/vn_query_pool.h b/src/virtio/vulkan/vn_query_pool.h
+index 98a92e4..3c9002b 100644
+--- a/src/virtio/vulkan/vn_query_pool.h
++++ b/src/virtio/vulkan/vn_query_pool.h
+@@ -51,6 +51,7 @@
+    VkQueryPipelineStatisticFlags emulated_statistics;
+    VkDeviceSize statistics_stride;
+    VkDeviceSize statistics_prefix;
++   uint32_t statistics_trace_state[4];
+    VkDescriptorPool fragment_pool;
+    VkDescriptorSet *fragment_sets;
+ };
+diff --git a/src/virtio/vulkan/vn_query_pool.c b/src/virtio/vulkan/vn_query_pool.c
+index 13b3303..66abb9f 100644
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -235,6 +235,37 @@
+    vk_free(alloc, pool);
+ }
+
++static const uint64_t *
++vn_statistics_trace_payload(const struct vn_query_pool *pool, uint32_t slot)
++{
++   return (const uint64_t *)(pool->fb_buf->data +
++      slot * vn_query_feedback_stride(pool) + vn_query_feedback_prefix(pool));
++}
++
++static void
++vn_statistics_trace_read(struct vn_device *dev, struct vn_query_pool *pool,
++                         uint32_t slot, size_t data_size, VkQueryResultFlags flags, VkResult result)
++{
++   if (slot >= ARRAY_SIZE(pool->statistics_trace_state))
++      return;
++
++   const uint64_t *payload = vn_statistics_trace_payload(pool, slot);
++   const uint64_t published = p_atomic_read(&payload[pool->result_array_size]);
++   const uint64_t provisional = p_atomic_read(&payload[-1]);
++   const uint64_t ia = p_atomic_read(&payload[0]);
++   const uint32_t state = published ? 3 : (ia || provisional) ? 2 : 1;
++   if (p_atomic_read(&pool->statistics_trace_state[slot]) == state ||
++       p_atomic_xchg(&pool->statistics_trace_state[slot], state) == state)
++      return;
++
++   vn_log(dev->instance, "WINETONG_VENUS_MSAA_STATS phase=query-read pool=%" PRIu64
++          " slot=%u result=%d size=%zu flags=%#x provisional=%" PRIu64 " published=%" PRIu64
++          " ia=%" PRIu64 "/%" PRIu64 " vs=%" PRIu64 " clip=%" PRIu64 "/%" PRIu64 " fs=%" PRIu64,
++          pool->base.id, slot, result, data_size, flags, provisional, published, ia,
++          p_atomic_read(&payload[1]), p_atomic_read(&payload[2]), p_atomic_read(&payload[5]),
++          p_atomic_read(&payload[6]), p_atomic_read(&payload[7]));
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_ResetQueryPool(VkDevice device,
+                   VkQueryPool queryPool,
+@@ -253,6 +284,19 @@
+        */
+       const VkDeviceSize slot_size = vn_query_feedback_stride(pool);
+       const VkDeviceSize offset = slot_size * firstQuery;
++      if (VN_DEBUG(MSAA_SECONDARY_REPLAY) && VN_DEBUG(RESULT) &&
++          pool->emulated_statistics == VN_QUERY_STATISTICS_ALL &&
++          firstQuery < ARRAY_SIZE(pool->statistics_trace_state)) {
++         const uint32_t trace_count = MIN2(queryCount, ARRAY_SIZE(pool->statistics_trace_state) - firstQuery);
++         for (uint32_t slot = firstQuery; slot < firstQuery + trace_count; slot++) {
++            const uint64_t *payload = vn_statistics_trace_payload(pool, slot);
++            vn_log(dev->instance, "WINETONG_VENUS_MSAA_STATS phase=query-reset pool=%" PRIu64
++                   " slot=%u previous=%" PRIu64 "/%" PRIu64 " previous_ia=%" PRIu64,
++                   pool->base.id, slot, p_atomic_read(&payload[-1]),
++                   p_atomic_read(&payload[pool->result_array_size]), p_atomic_read(&payload[0]));
++            p_atomic_set(&pool->statistics_trace_state[slot], 0);
++         }
++      }
+       memset(pool->fb_buf->data + offset, 0, slot_size * queryCount);
+    }
+ }
+@@ -397,5 +441,8 @@
+
+       result = vn_get_query_pool_feedback(pool, firstQuery, queryCount, pData,
+                                           stride, flags);
++      if (VN_DEBUG(MSAA_SECONDARY_REPLAY) && VN_DEBUG(RESULT) && queryCount &&
++          pool->emulated_statistics == VN_QUERY_STATISTICS_ALL)
++         vn_statistics_trace_read(dev, pool, firstQuery, dataSize, flags, result);
+       return vn_result(dev->instance, result);
+    }

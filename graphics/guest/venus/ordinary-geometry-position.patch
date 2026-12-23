@@ -1,0 +1,81 @@
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -3525,10 +3525,12 @@
+           (stage->pNext != vk_find_struct_const(stage->pNext, SHADER_MODULE_CREATE_INFO) ||
+            ((const VkBaseInStructure *)stage->pNext)->pNext)))
+       return VK_ERROR_FEATURE_NOT_PRESENT;
++   uint32_t geometry_index = UINT32_MAX;
+    for (uint32_t i = 0; i < info->stageCount; ++i) {
+       const VkShaderStageFlagBits bit = info->pStages[i].stage;
+-      if (bit != VK_SHADER_STAGE_VERTEX_BIT && bit != VK_SHADER_STAGE_FRAGMENT_BIT &&
+-          !(optional && bit == VK_SHADER_STAGE_GEOMETRY_BIT))
++      if (optional && bit == VK_SHADER_STAGE_GEOMETRY_BIT)
++         geometry_index = i;
++      else if (bit != VK_SHADER_STAGE_VERTEX_BIT && bit != VK_SHADER_STAGE_FRAGMENT_BIT)
+          return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+
+@@ -3546,6 +3548,7 @@
+    const VkDevice device = vn_device_to_handle(dev);
+    const VkAllocationCallbacks *alloc = &dev->base.vk.alloc;
+    VkShaderModule compute_module = VK_NULL_HANDLE, vertex_module = VK_NULL_HANDLE;
++   VkShaderModule geometry_module = VK_NULL_HANDLE;
+    VkPipeline compute = VK_NULL_HANDLE, capture = VK_NULL_HANDLE, index_capture = VK_NULL_HANDLE;
+    VkGraphicsPipelineCreateInfo native = *info;
+    const bool primitive_restart = info->pInputAssemblyState && info->pInputAssemblyState->primitiveRestartEnable;
+@@ -3572,6 +3575,38 @@
+          shaders.vertex = marked;
+       } else if (result == VK_NOT_READY) {
+          result = VK_ERROR_FEATURE_NOT_PRESENT;
++      }
++   }
++   if (result == VK_SUCCESS && geometry_index != UINT32_MAX &&
++       vn_physical_device_is_maleoon_920(dev->physical_device)) {
++      const VkPipelineShaderStageCreateInfo *geometry = &info->pStages[geometry_index];
++      const struct vn_shader_module *module = vn_shader_module_from_handle(geometry->module);
++      if (module && module->primitive_output) {
++         const struct vk_properties *props = &dev->physical_device->base.vk.properties;
++         const struct vn_xfb_geometry_limits limits = {
++            .vertex_output = props->maxVertexOutputComponents,
++            .geometry_input = props->maxGeometryInputComponents,
++            .geometry_output = props->maxGeometryOutputComponents,
++            .geometry_total_output = props->maxGeometryTotalOutputComponents,
++         };
++         const VkShaderModuleCreateInfo source = vn_pipeline_stage_code(geometry);
++         VkShaderModuleCreateInfo vertex, capture;
++         uint32_t location;
++         result = vn_xfb_bridge_ordinary_geometry(&shaders.vertex, stage->pName, &source, geometry->pName,
++                                                   &limits, &vertex, &capture, &location);
++         if (result == VK_SUCCESS) {
++            result = vn_create_shader_module(dev, &capture, alloc, &geometry_module);
++            free((void *)capture.pCode);
++            if (result == VK_SUCCESS) {
++               free((void *)shaders.vertex.pCode);
++               shaders.vertex = vertex;
++               vn_log(dev->instance, "WINETONG_VENUS_VERTEX_REPLAY geometry-position-varying=%u", location);
++            } else {
++               free((void *)vertex.pCode);
++            }
++         } else if (result == VK_NOT_READY) {
++            result = VK_SUCCESS;
++         }
+       }
+    }
+    if (result == VK_SUCCESS)
+@@ -3594,6 +3629,8 @@
+       stages[vertex_index].pNext = NULL;
+       stages[vertex_index].module = vertex_module;
+       stages[vertex_index].pSpecializationInfo = NULL;
++      if (geometry_module)
++         stages[geometry_index].module = geometry_module;
+       native.pStages = stages;
+       native.layout = layout->vertex_replay_layout;
+       result = vn_create_graphics_pipelines(device, cache, 1, &native, allocator, pipelines, true, NULL);
+@@ -3603,6 +3640,7 @@
+       STACK_ARRAY_FINISH(stages);
+    }
+
++   vn_destroy_shader_module(dev, geometry_module, alloc);
+    vn_destroy_shader_module(dev, vertex_module, alloc);
+    vn_destroy_shader_module(dev, compute_module, alloc);
+    free((void *)shaders.vertex.pCode);

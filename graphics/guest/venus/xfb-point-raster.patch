@@ -1,0 +1,107 @@
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -2011,32 +2011,48 @@
+       const VkPipelineInputAssemblyStateCreateInfo *assembly = info->pInputAssemblyState;
+       const VkPipelineCreateFlags2 flags = vn_pipeline_create_flags2(info->pNext, info->flags);
+       bool supported = vertex && !tes && (flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) == 0 &&
+          !vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR) && !info->renderPass &&
+-         raster && raster->rasterizerDiscardEnable && assembly &&
++         raster && assembly &&
+          assembly->topology != VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
++      const bool rasterizes = raster && !raster->rasterizerDiscardEnable;
+       if (info->pDynamicState) {
+          for (uint32_t i = 0; i < info->pDynamicState->dynamicStateCount; ++i) {
+             VkDynamicState state = info->pDynamicState->pDynamicStates[i];
+             dynamic_stride |= state == VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+-            if (state == VK_DYNAMIC_STATE_VERTEX_INPUT_EXT)
++            if (state == VK_DYNAMIC_STATE_VERTEX_INPUT_EXT ||
++                state == VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE ||
++                state == VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY)
+                supported = false;
+-            if (state == VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE || state == VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY)
++            if (rasterizes && (state == VK_DYNAMIC_STATE_VIEWPORT_SWIZZLE_NV ||
++                               state == VK_DYNAMIC_STATE_VIEWPORT_W_SCALING_NV ||
++                               state == VK_DYNAMIC_STATE_VIEWPORT_W_SCALING_ENABLE_NV))
+                supported = false;
+          }
+       }
+       const VkPipelineRasterizationStateStreamCreateInfoEXT *stream = raster ?
+          vk_find_struct_const(raster->pNext, PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT) : NULL;
+       if (stream && stream->rasterizationStream)
+          supported = false;
++      const VkPipelineViewportStateCreateInfo *viewport = info->pViewportState;
++      if (rasterizes && (props->pointClippingBehavior != VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES ||
++                         (viewport &&
++                          (vk_find_struct_const(viewport->pNext, PIPELINE_VIEWPORT_SWIZZLE_STATE_CREATE_INFO_NV) ||
++                           vk_find_struct_const(viewport->pNext, PIPELINE_VIEWPORT_W_SCALING_STATE_CREATE_INFO_NV)))))
++         supported = false;
++      const struct vn_xfb_raster_limits raster_limits = {
++         .output_components = props->maxGeometryOutputComponents,
++         .total_output_components = props->maxGeometryTotalOutputComponents,
++      };
+       const VkPhysicalDeviceTransformFeedbackPropertiesEXT *limits = &dev->xfb->limits;
+       const uint32_t stride = MIN3(limits->maxTransformFeedbackBufferDataStride,
+                                    limits->maxTransformFeedbackStreamDataSize,
+                                    limits->maxTransformFeedbackBufferDataSize);
+       if (supported) {
+          result = vn_xfb_lower_point_streams(linked.pCode ? &linked : &geometry_code,
+                                              geometry->pName, props->maxGeometryOutputComponents / 4,
+-                                             stride, &lowered, &layout);
++                                             stride, rasterizes ? &raster_limits : NULL,
++                                             &lowered, &layout);
+       } else {
+          result = VK_NOT_READY;
+       }
+       free((void *)linked.pCode);
+@@ -2082,16 +2098,16 @@
+       if (inline_code)
+          stage->pNext = NULL;
+    }
+    if (dynamic_stride) {
+-      if (info->stageCount != 2) {
++      VkShaderModuleCreateInfo source[3];
++      if (info->stageCount > ARRAY_SIZE(source)) {
+          result = VK_ERROR_FEATURE_NOT_PRESENT;
+       } else {
+          VkGraphicsPipelineCreateInfo native = *info;
+          native.pStages = link->stages;
+-         const VkShaderModuleCreateInfo source[2] = {
+-            vn_xfb_stage_code(&link->stages[0]), vn_xfb_stage_code(&link->stages[1]),
+-         };
++         for (uint32_t i = 0; i < info->stageCount; ++i)
++            source[i] = vn_xfb_stage_code(&link->stages[i]);
+          result = vn_xfb_vertex_pipeline_create(dev, &native, source, &link->vertex);
+       }
+       if (result != VK_SUCCESS) {
+          vn_log(dev->instance, "xfb static vertex template result=%d", result);
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1418,8 +1418,14 @@
+       return false;
+    }
+    struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+    const struct vn_pipeline *pipeline = vn_pipeline_from_handle(capture->pipeline);
++   const VkRenderingInfo *rendering = &capture->rendering;
++   if (!pipeline->xfb->rasterizes && !dev->base.vk.enabled_features.dynamicRenderingUnusedAttachments &&
++       (rendering->colorAttachmentCount || rendering->pDepthAttachment || rendering->pStencilAttachment)) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return false;
++   }
+    VkPipeline variant = VK_NULL_HANDLE;
+    VkResult result = pipeline->xfb_vertex ?
+       vn_xfb_vertex_pipeline_get(dev, pipeline->xfb_vertex, &capture->vertex, &variant) : VK_SUCCESS;
+    if (result == VK_SUCCESS)
+@@ -1469,10 +1475,9 @@
+    cmd->builder.xfb_suspending = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
+
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+    cmd->xfb.can_restart_rendering = dev->xfb &&
+-      vn_xfb_prepare_rendering(&cmd->xfb, pRenderingInfo,
+-                               dev->base.vk.enabled_features.dynamicRenderingUnusedAttachments);
++      vn_xfb_prepare_rendering(&cmd->xfb, pRenderingInfo);
+    VN_CMD_ENQUEUE(vkCmdBeginRendering, commandBuffer, pRenderingInfo);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL

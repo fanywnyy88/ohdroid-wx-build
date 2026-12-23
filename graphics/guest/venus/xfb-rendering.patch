@@ -1,0 +1,134 @@
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1469,13 +1469,9 @@
+    cmd->builder.xfb_suspending = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
+
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+-   if (dev->xfb && !pRenderingInfo->flags && !pRenderingInfo->pNext &&
+-       !pRenderingInfo->viewMask && !pRenderingInfo->colorAttachmentCount &&
+-       !pRenderingInfo->pDepthAttachment && !pRenderingInfo->pStencilAttachment) {
+-      cmd->xfb.rendering = *pRenderingInfo;
+-      cmd->xfb.rendering.pColorAttachments = NULL;
+-      cmd->xfb.in_empty_rendering = true;
+-   }
++   cmd->xfb.can_restart_rendering = dev->xfb &&
++      vn_xfb_prepare_rendering(&cmd->xfb, pRenderingInfo,
++                               dev->base.vk.enabled_features.dynamicRenderingUnusedAttachments);
+    VN_CMD_ENQUEUE(vkCmdBeginRendering, commandBuffer, pRenderingInfo);
+ }
+
+@@ -1488,7 +1484,7 @@
+    vn_cmd_end_rendering(cmd);
+    if (!cmd->builder.xfb_suspending)
+       vn_cmd_xfb_flush_native_queries(commandBuffer);
+-   cmd->xfb.in_empty_rendering = false;
++   cmd->xfb.can_restart_rendering = false;
+    if (!cmd->blend.internal)
+       cmd->blend.eligible = false;
+ }
+@@ -1996,6 +1992,21 @@
+    VN_CMD_ENQUEUE(vkCmdPipelineBarrier2, commandBuffer, pDependencyInfo);
+ }
+
++static void
++vn_cmd_xfb_restart_rendering(VkCommandBuffer handle, const struct vn_xfb_capture *capture)
++{
++   if (capture->attachment_stages) {
++      const VkMemoryBarrier barrier = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++         .srcAccessMask = capture->attachment_writes,
++         .dstAccessMask = capture->attachment_reads | capture->attachment_writes,
++      };
++      VN_CMD_ENQUEUE(vkCmdPipelineBarrier, handle, capture->attachment_stages,
++                     capture->attachment_stages, 0, 1, &barrier, 0, NULL, 0, NULL);
++   }
++   VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
++}
++
+ static bool
+ vn_cmd_xfb_try_begin_query(VkCommandBuffer handle, struct vn_command_buffer *cmd,
+                            VkQueryPool pool, uint32_t query, uint32_t stream)
+@@ -2007,7 +2018,7 @@
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+    const uint32_t family = cmd->base.vk.pool->queue_family_index;
+    const VkQueueFlags flags = dev->physical_device->queue_family_properties[family].queueFamilyProperties.queueFlags;
+-   if (stream >= VN_XFB_STREAM_BUFFER_COUNT || !capture->in_empty_rendering ||
++   if (stream >= VN_XFB_STREAM_BUFFER_COUNT || !capture->can_restart_rendering ||
+        (capture->query_mask & (1u << stream)) || cmd->blend.active_queries ||
+        cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+        cmd->builder.is_simultaneous || !(flags & VK_QUEUE_COMPUTE_BIT) ||
+@@ -2027,7 +2038,7 @@
+    VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
+    vn_cmd_xfb_before_transfer(handle);
+    VN_CMD_ENQUEUE(vkCmdFillBuffer, handle, capture->state, offset, size, 0);
+-   VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
++   vn_cmd_xfb_restart_rendering(handle, capture);
+    return true;
+ }
+
+@@ -2148,7 +2159,7 @@
+    if (stream >= VN_XFB_STREAM_BUFFER_COUNT || !(capture->query_mask & (1u << stream)))
+       return false;
+    const struct vn_xfb_query *active = &capture->queries[stream];
+-   if (active->pool != pool || active->slot != query || !capture->in_empty_rendering ||
++   if (active->pool != pool || active->slot != query || !capture->can_restart_rendering ||
+        capture->conditional) {
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return true;
+@@ -2169,7 +2180,7 @@
+    vn_cmd_xfb_publish_transfer(handle);
+    VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, feedback, offset + size, sizeof(available), &available);
+    vn_cmd_xfb_publish_transfer(handle);
+-   VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
++   vn_cmd_xfb_restart_rendering(handle, capture);
+    return true;
+ }
+
+@@ -2562,7 +2573,7 @@
+          VN_CMD_ENQUEUE(vkCmdFillBuffer, handle, capture->state, dst, sizeof(uint32_t), 0);
+       }
+    }
+-   VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
++   vn_cmd_xfb_restart_rendering(handle, capture);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2578,7 +2589,7 @@
+       const uint32_t family = cmd->base.vk.pool->queue_family_index;
+       const VkQueueFlags flags = dev->physical_device->queue_family_properties[family].queueFamilyProperties.queueFlags;
+       cmd->xfb.active = true;
+-      if (!cmd->xfb.in_empty_rendering || cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++      if (!cmd->xfb.can_restart_rendering || cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+           cmd->builder.is_simultaneous || !(flags & VK_QUEUE_COMPUTE_BIT) ||
+           (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) ||
+           cmd->blend.active_queries || cmd->xfb.conditional || !cmd->xfb.targets[0].buffer ||
+@@ -2703,9 +2714,7 @@
+    VN_CMD_ENQUEUE(vkCmdBindTransformFeedbackBuffersEXT, handle, 0, 1, &original->buffer,
+                   &original->offset, &original->size);
+
+-   /* Restart only attachmentless rendering with no suspended instance. The
+-    * application can consume the capture before it ends its rendering.
+-    */
++   /* Publish the capture before the application can consume it in this pass. */
+    VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
+    vn_cmd_xfb_scatter(handle, cmd, job);
+    const struct vn_pipeline *pipeline = vn_pipeline_from_handle(capture->pipeline);
+@@ -2713,7 +2722,7 @@
+       VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS, capture->pipeline);
+       vn_cmd_xfb_rebind_vertex_buffers(handle, &capture->vertex, true);
+    }
+-   VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
++   vn_cmd_xfb_restart_rendering(handle, capture);
+ }
+
+ static void
+@@ -2737,7 +2746,7 @@
+       VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, capture->state, buffers[i], 1, &copy);
+    }
+    vn_cmd_xfb_publish_transfer(handle);
+-   VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
++   vn_cmd_xfb_restart_rendering(handle, capture);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL

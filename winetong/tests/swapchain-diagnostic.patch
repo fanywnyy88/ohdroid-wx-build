@@ -1,0 +1,95 @@
+--- a/winetong/entry/src/main/cpp/napi_session.cpp
++++ b/winetong/entry/src/main/cpp/napi_session.cpp
+@@ -47,5 +47,5 @@
+     return Number(env, frontend.Start(cache, true, width, height, cpuCount,
+         [&](const FrontendChannels &channels, int &console, int &control) {
+-            const auto path = files + "/drive_c";
++            const auto path = files + "/drive_c_swapchain_test";
+             if (mkdir(path.c_str(), 0700) < 0 && errno != EEXIST)
+                 return -errno;
+@@ -63,5 +63,5 @@
+             auto request = channels.Request();
+             request.disk_directory = files.c_str();
+-            request.disk_name = probe ? "winetong-hostfs-probe.img" : "winetong-ubuntu-26.04-wine11-direct-amd64.img";
++            request.disk_name = probe ? "winetong-hostfs-probe.img" : "winetong-swapchain-test.img";
+             request.disk_size = static_cast<std::uint64_t>(WINETONG_DISK_SIZE_MIB) << 20;
+             request.disk_seed = seed;
+--- a/winetong/entry/src/main/ets/service/GuestImage.ets
++++ b/winetong/entry/src/main/ets/service/GuestImage.ets
+@@ -3,4 +3,4 @@
+ // settings reset action deletes it so the next start seeds a fresh guest.
+ // The media build contract pins the name (winetong/scripts/stage.sh).
+-export const GUEST_IMAGE_FILE: string = 'winetong-ubuntu-26.04-wine11-direct-amd64.img';
++export const GUEST_IMAGE_FILE: string = 'winetong-swapchain-test.img';
+ export const GUEST_IMAGE_LOCK_FILE: string = GUEST_IMAGE_FILE + '.lock';
+--- a/winetong/entry/src/main/ets/service/SessionController.ets
++++ b/winetong/entry/src/main/ets/service/SessionController.ets
+@@ -437,7 +437,7 @@
+   // seed again and repopulates the built-in library entries.
+   private removeGuestData(context: common.UIAbilityContext): void {
+-    this.removeTreeIfExists(context.filesDir + '/drive_c');
++    this.removeTreeIfExists(context.filesDir + '/drive_c_swapchain_test');
+     this.removeTreeIfExists(context.cacheDir + '/icons');
+-    for (const name of ['app-library.json', GUEST_IMAGE_FILE, GUEST_IMAGE_LOCK_FILE]) {
++    for (const name of ['app-library-swapchain-test.json', GUEST_IMAGE_FILE, GUEST_IMAGE_LOCK_FILE]) {
+       const path = context.filesDir + '/' + name;
+       if (!fileIo.accessSync(path)) continue;
+@@ -485,5 +485,5 @@
+   // means no grant yet.
+   driveCRoot(context: common.Context): string {
+-    return context.filesDir + '/drive_c';
++    return context.filesDir + '/drive_c_swapchain_test';
+   }
+
+@@ -512,5 +512,5 @@
+         hilog.info(0, 'WineTongGuest', '%{public}s', forwardSlice(text));
+       } else {
+-        hilog.debug(0, 'WineTongGuest', '%{public}s', forwardSlice(text));
++        hilog.info(0, 'WineTongGuest', '%{public}s', forwardSlice(text));
+       }
+       const report = this.capture.combineReport(text);
+--- a/winetong/entry/src/main/ets/service/DownloadGrant.ets
++++ b/winetong/entry/src/main/ets/service/DownloadGrant.ets
+@@ -109,5 +109,5 @@
+       const saved = this.loadSettings(context).getSync('z_uri', '') as string;
+       if (!saved.startsWith('file://')) return false;
+-      this.hostFsC = context.filesDir + '/drive_c';
++      this.hostFsC = context.filesDir + '/drive_c_swapchain_test';
+       if (!this.resolveDownloadPath(context, saved)) return false;
+       hilog.info(0, 'WineTong', 'DOWNLOAD_RESTORED fd=%{public}d', this.hostFsZFile?.fd ?? -1);
+@@ -123,5 +123,5 @@
+     const uris = await new picker.DocumentViewPicker(context).save(options);
+     if (uris.length === 0) throw new Error('Download directory unavailable');
+-    this.hostFsC = context.filesDir + '/drive_c';
++    this.hostFsC = context.filesDir + '/drive_c_swapchain_test';
+     if (!this.resolveDownloadPath(context, uris[0])) {
+       throw new Error('Download directory unavailable');
+--- a/winetong/entry/src/main/ets/service/Addons.ets
++++ b/winetong/entry/src/main/ets/service/Addons.ets
+@@ -33,5 +33,5 @@
+
+ function addonPath(context: common.Context, relative: string): string {
+-  return context.filesDir + '/drive_c/' + relative;
++  return context.filesDir + '/drive_c_swapchain_test/' + relative;
+ }
+
+--- a/winetong/entry/src/main/ets/service/AppLibraryStore.ets
++++ b/winetong/entry/src/main/ets/service/AppLibraryStore.ets
+@@ -10,5 +10,5 @@
+ const DOMAIN: number = 0;
+ const TAG: string = 'WineTongLib';
+-const STORE_FILE: string = 'app-library.json';
++const STORE_FILE: string = 'app-library-swapchain-test.json';
+ const SCHEMA_VERSION: number = 1;
+
+--- a/winetong/entry/src/main/ets/pages/Index.ets
++++ b/winetong/entry/src/main/ets/pages/Index.ets
+@@ -89,7 +89,5 @@
+
+   private onSessionChange(): void {
+-    if (this.desktopActive && this.session.phase !== SessionPhase.Desktop) {
+-      this.desktopActive = false;
+-    }
++    this.desktopActive = this.session.phase === SessionPhase.Desktop;
+     this.syncStartupWakeLock();
+   }

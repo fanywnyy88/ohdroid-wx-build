@@ -1,0 +1,642 @@
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -12,6 +12,7 @@
+
+ #include "venus-protocol/vn_protocol_driver_command_buffer.h"
+ #include "venus-protocol/vn_protocol_driver_command_pool.h"
++#include "vk_cmd_enqueue_entrypoints.h"
+ #include "vk_synchronization.h"
+
+ #include "vn_bcn.h"
+@@ -40,6 +41,9 @@
+
+ static void
+ vn_cmd_flush_statistics(VkCommandBuffer handle);
++
++static void
++vn_cmd_invalidate_secondary_state(struct vn_command_buffer *cmd);
+
+ static void
+ vn_cmd_submit(struct vn_command_buffer *cmd);
+@@ -874,6 +878,226 @@
+ }
+
+ static void
++vn_cmd_replay_queue(struct vn_command_buffer *target,
++                    struct vn_command_buffer *source)
++{
++   const struct vk_device_dispatch_table *dispatch =
++      target->base.vk.base.device->command_dispatch_table;
++   vk_cmd_queue_execute(&source->base.vk.cmd_queue,
++                        vn_command_buffer_to_handle(target), dispatch);
++}
++
++static void
++vn_cmd_materialize_secondary(struct vn_command_buffer *cmd)
++{
++   cmd->builder.defer_secondary = false;
++   vn_cmd_replay_queue(cmd, cmd);
++   vk_cmd_queue_reset(&cmd->base.vk.cmd_queue);
++}
++
++static bool
++vn_cmd_secondary_enqueue(struct vk_command_buffer *base, enum vk_cmd_type type)
++{
++   struct vn_command_buffer *cmd = vn_cmd_from_vk(base);
++   if (!cmd->builder.defer_secondary)
++      return false;
++
++   switch (type) {
++   case VK_CMD_BIND_PIPELINE:
++   case VK_CMD_BIND_DESCRIPTOR_SETS:
++   case VK_CMD_PUSH_CONSTANTS:
++   case VK_CMD_BIND_INDEX_BUFFER:
++   case VK_CMD_BIND_INDEX_BUFFER2:
++   case VK_CMD_BIND_VERTEX_BUFFERS:
++   case VK_CMD_BIND_VERTEX_BUFFERS2:
++   case VK_CMD_BEGIN_QUERY:
++   case VK_CMD_END_QUERY:
++   case VK_CMD_DRAW:
++   case VK_CMD_DRAW_INDEXED:
++   case VK_CMD_CLEAR_ATTACHMENTS:
++   case VK_CMD_SET_VIEWPORT:
++   case VK_CMD_SET_VIEWPORT_WITH_COUNT:
++   case VK_CMD_SET_SCISSOR:
++   case VK_CMD_SET_SCISSOR_WITH_COUNT:
++   case VK_CMD_SET_BLEND_CONSTANTS:
++   case VK_CMD_SET_LINE_WIDTH:
++   case VK_CMD_SET_DEPTH_BIAS:
++   case VK_CMD_SET_DEPTH_BIAS2_EXT:
++   case VK_CMD_SET_DEPTH_BOUNDS:
++   case VK_CMD_SET_STENCIL_REFERENCE:
++   case VK_CMD_SET_STENCIL_COMPARE_MASK:
++   case VK_CMD_SET_STENCIL_WRITE_MASK:
++   case VK_CMD_SET_CULL_MODE:
++   case VK_CMD_SET_FRONT_FACE:
++   case VK_CMD_SET_PRIMITIVE_TOPOLOGY:
++   case VK_CMD_SET_PRIMITIVE_RESTART_ENABLE:
++   case VK_CMD_SET_RASTERIZER_DISCARD_ENABLE:
++   case VK_CMD_SET_DEPTH_BIAS_ENABLE:
++   case VK_CMD_SET_DEPTH_TEST_ENABLE:
++   case VK_CMD_SET_DEPTH_WRITE_ENABLE:
++   case VK_CMD_SET_DEPTH_COMPARE_OP:
++   case VK_CMD_SET_DEPTH_BOUNDS_TEST_ENABLE:
++   case VK_CMD_SET_STENCIL_TEST_ENABLE:
++   case VK_CMD_SET_STENCIL_OP:
++   case VK_CMD_SET_DEPTH_CLAMP_ENABLE_EXT:
++   case VK_CMD_SET_DEPTH_CLIP_ENABLE_EXT:
++   case VK_CMD_SET_POLYGON_MODE_EXT:
++   case VK_CMD_SET_RASTERIZATION_SAMPLES_EXT:
++   case VK_CMD_SET_SAMPLE_MASK_EXT:
++   case VK_CMD_SET_ALPHA_TO_COVERAGE_ENABLE_EXT:
++      return true;
++   default:
++      /* An unfamiliar command must retain its position in a native secondary. */
++      vn_cmd_materialize_secondary(cmd);
++      return false;
++   }
++}
++
++static void
++vn_cmd_free_layout_packet(struct vk_cmd_queue *queue,
++                          struct vk_cmd_queue_entry *packet)
++{
++   struct vk_command_buffer *base = container_of(queue, struct vk_command_buffer, cmd_queue);
++   VkPipelineLayout layout = packet->type == VK_CMD_BIND_DESCRIPTOR_SETS ?
++      packet->u.bind_descriptor_sets.layout : packet->u.push_constants.layout;
++   vn_pipeline_layout_unref(vn_device_from_vk(base->base.device),
++                           vn_pipeline_layout_from_handle(layout));
++}
++
++static struct vk_cmd_queue_entry *
++vn_cmd_make_layout_packet(struct vn_command_buffer *cmd, VkPipelineLayout layout,
++                          enum vk_cmd_type type, size_t payload_size)
++{
++   if (payload_size > SIZE_MAX - sizeof(struct vk_cmd_queue_entry)) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return NULL;
++   }
++   struct vk_cmd_queue *queue = &cmd->base.vk.cmd_queue;
++   struct vk_cmd_queue_entry *packet =
++      vk_zalloc(queue->alloc, sizeof(*packet) + payload_size, 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!packet) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return NULL;
++   }
++   vn_pipeline_layout_ref(vn_device_from_vk(cmd->base.vk.base.device),
++                         vn_pipeline_layout_from_handle(layout));
++   packet->type = type;
++   packet->driver_free_cb = vn_cmd_free_layout_packet;
++   list_addtail(&packet->cmd_link, &queue->cmds);
++   return packet;
++}
++
++/* Mesa's generic bind packet uses vk_pipeline_layout references. Venus owns
++ * a different layout object, whose host lifetime must span deferred encoding.
++ */
++static VKAPI_ATTR void VKAPI_CALL
++vn_cmd_enqueue_BindDescriptorSets(VkCommandBuffer handle, VkPipelineBindPoint point,
++                                  VkPipelineLayout layout, uint32_t first,
++                                  uint32_t set_count, const VkDescriptorSet *sets,
++                                  uint32_t offset_count, const uint32_t *offsets)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   if (!cmd->builder.defer_secondary) {
++      vn_CmdBindDescriptorSets(handle, point, layout, first, set_count, sets, offset_count, offsets);
++      return;
++   }
++
++   const uint64_t set_bytes = (uint64_t)set_count * sizeof(*sets);
++   const uint64_t offset_bytes = (uint64_t)offset_count * sizeof(*offsets);
++   if (set_bytes + offset_bytes > SIZE_MAX) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return;
++   }
++   struct vk_cmd_queue_entry *packet =
++      vn_cmd_make_layout_packet(cmd, layout, VK_CMD_BIND_DESCRIPTOR_SETS,
++                                set_bytes + offset_bytes);
++   if (!packet)
++      return;
++
++   VkDescriptorSet *saved_sets = (void *)(packet + 1);
++   uint32_t *saved_offsets = (void *)(saved_sets + set_count);
++   if (set_count)
++      memcpy(saved_sets, sets, set_bytes);
++   if (offset_count)
++      memcpy(saved_offsets, offsets, offset_bytes);
++   packet->u.bind_descriptor_sets = (struct vk_cmd_bind_descriptor_sets) {
++      .pipeline_bind_point = point, .layout = layout, .first_set = first,
++      .descriptor_set_count = set_count, .descriptor_sets = saved_sets,
++      .dynamic_offset_count = offset_count, .dynamic_offsets = saved_offsets,
++   };
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++vn_cmd_enqueue_PushConstants(VkCommandBuffer handle, VkPipelineLayout layout,
++                             VkShaderStageFlags stages, uint32_t offset, uint32_t size,
++                             const void *values)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   if (!cmd->builder.defer_secondary) {
++      vn_CmdPushConstants(handle, layout, stages, offset, size, values);
++      return;
++   }
++
++   struct vk_cmd_queue_entry *packet =
++      vn_cmd_make_layout_packet(cmd, layout, VK_CMD_PUSH_CONSTANTS, size);
++   if (!packet)
++      return;
++   void *saved = packet + 1;
++   memcpy(saved, values, size);
++   packet->u.push_constants = (struct vk_cmd_push_constants) {
++      .layout = layout, .stage_flags = stages, .offset = offset, .size = size, .values = saved,
++   };
++}
++
++void
++vn_cmd_secondary_replay_init(struct vn_device *dev)
++{
++   struct vk_device *device = &dev->base.vk;
++   struct vk_device_dispatch_table wrapped;
++   vk_device_dispatch_table_from_entrypoints(
++      &wrapped, &vk_cmd_enqueue_unless_primary_device_entrypoints, true);
++   wrapped.CmdBindDescriptorSets = vn_cmd_enqueue_BindDescriptorSets;
++   wrapped.CmdPushConstants = vn_cmd_enqueue_PushConstants;
++
++   dev->secondary_replay_dispatch = device->dispatch_table;
++   device->command_dispatch_table = &dev->secondary_replay_dispatch;
++
++   /* Follow the same compact table layout as vk_dispatch_table.c. Preserve
++    * the set of entrypoints originally available from Venus.
++    */
++   PFN_vkVoidFunction *published = (PFN_vkVoidFunction *)&device->dispatch_table;
++   const PFN_vkVoidFunction *enqueue = (const PFN_vkVoidFunction *)&wrapped;
++   for (unsigned i = 0; i < sizeof(wrapped) / sizeof(*enqueue); i++) {
++      if (published[i] && enqueue[i])
++         published[i] = enqueue[i];
++   }
++}
++
++static void
++vn_cmd_finish_secondary_recording(struct vn_command_buffer *cmd)
++{
++   if (!cmd->builder.defer_secondary)
++      return;
++
++   /* Existing inherited-rendering statistics can stay in the native secondary.
++    * Vertex statistics require the primary's attachment-preserving cuts.
++    */
++   list_for_each_entry(struct vk_cmd_queue_entry, packet, &cmd->base.vk.cmd_queue.cmds, cmd_link) {
++      if (packet->type != VK_CMD_BEGIN_QUERY)
++         continue;
++      const struct vn_query_pool *pool =
++         vn_query_pool_from_handle(packet->u.begin_query.query_pool);
++      if (pool->emulated_statistics & VN_QUERY_STATISTICS_VS) {
++         cmd->builder.defer_secondary = false;
++         cmd->builder.replay_secondary = true;
++         return;
++      }
++   }
++   vn_cmd_materialize_secondary(cmd);
++}
++
++static void
+ vn_cmd_reset(struct vn_command_buffer *cmd, bool release_resources)
+ {
+    struct vn_command_pool *cmd_pool = vn_cmd_pool(cmd);
+@@ -895,6 +1119,8 @@
+    cmd->base.vk.state = MESA_VK_COMMAND_BUFFER_STATE_INITIAL;
+    cmd->base.vk.record_result = VK_SUCCESS;
+
++   vk_cmd_queue_reset(&cmd->base.vk.cmd_queue);
++
+    /* reset cmd builder */
+    vk_free(&cmd->base.vk.pool->alloc, cmd->builder.present_src_images);
+    vn_cmd_pool_free_query_records(cmd_pool, &cmd->builder.query_records);
+@@ -1001,6 +1227,7 @@
+
+ static const struct vk_command_buffer_ops vn_cmd_ops = {
+    .destroy = vn_cmd_destroy,
++   .enqueue_secondary = vn_cmd_secondary_enqueue,
+ };
+
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -1267,6 +1494,12 @@
+                !inheritance_rendering_info->pNext && !inheritance_rendering_info->flags &&
+                !inheritance_info->pipelineStatistics && !inheritance_info->occlusionQueryEnable &&
+                inheritance_rendering_info->rasterizationSamples > VK_SAMPLE_COUNT_1_BIT;
++            cmd->builder.defer_secondary = VN_DEBUG(MSAA_SECONDARY_REPLAY) &&
++               !VN_DEBUG(BLEND_PIPELINE) && dev->compute_statistics && dev->vertex_replay &&
++               cmd->builder.secondary_statistics && !inheritance_rendering_info->viewMask &&
++               inheritance_rendering_info->colorAttachmentCount == 1 &&
++               inheritance_rendering_info->depthAttachmentFormat == VK_FORMAT_UNDEFINED &&
++               inheritance_rendering_info->stencilAttachmentFormat == VK_FORMAT_UNDEFINED;
+          }
+       }
+    }
+@@ -1320,6 +1553,9 @@
+    if (cmd->base.vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+        !list_is_empty(&cmd->builder.xfb_native_results))
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++
++   if (vk_command_buffer_get_record_result(&cmd->base.vk) == VK_SUCCESS)
++      vn_cmd_finish_secondary_recording(cmd);
+
+    const VkResult record_result = vk_command_buffer_get_record_result(&cmd->base.vk);
+    if (record_result != VK_SUCCESS) {
+@@ -2362,9 +2598,9 @@
+                           vertexCount, instanceCount, firstVertex, firstInstance);
+ }
+
+-VKAPI_ATTR void VKAPI_CALL
+-vn_CmdBeginRendering(VkCommandBuffer commandBuffer,
+-                     const VkRenderingInfo *pRenderingInfo)
++static void
++vn_cmd_begin_rendering_native(VkCommandBuffer commandBuffer,
++                              const VkRenderingInfo *pRenderingInfo)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    struct vn_load_none_rendering rendering;
+@@ -2393,12 +2629,114 @@
+    VN_CMD_ENQUEUE(vkCmdBeginRendering, commandBuffer, pRenderingInfo);
+ }
+
++static bool
++vn_cmd_defer_secondary_rendering(struct vn_command_buffer *cmd,
++                                 const VkRenderingInfo *info)
++{
++   if (!VN_DEBUG(MSAA_SECONDARY_REPLAY) || VN_DEBUG(BLEND_PIPELINE) ||
++       cmd->builder.is_simultaneous || cmd->builder.statistics_pool ||
++       (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) ||
++       info->flags != VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT ||
++       info->pNext || info->viewMask || info->layerCount != 1 ||
++       info->colorAttachmentCount != 1 || info->pDepthAttachment || info->pStencilAttachment)
++      return false;
++
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.base.device);
++   if (!dev->compute_statistics || !dev->vertex_replay ||
++       dev->base.vk.enabled_features.nestedCommandBuffer)
++      return false;
++
++   const VkRenderingAttachmentInfo *color = info->pColorAttachments;
++   if (color->pNext || !color->imageView ||
++       (color->imageLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
++        color->imageLayout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL &&
++        color->imageLayout != VK_IMAGE_LAYOUT_GENERAL) ||
++       (color->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
++        color->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
++        color->loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) ||
++       (color->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
++        color->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) ||
++       (color->resolveMode != VK_RESOLVE_MODE_NONE &&
++        color->resolveMode != VK_RESOLVE_MODE_AVERAGE_BIT))
++      return false;
++
++   const struct vk_image *image = &vn_image_view_from_handle(color->imageView)->image->base.vk;
++   if (image->samples == VK_SAMPLE_COUNT_1_BIT ||
++       (image->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
++      return false;
++
++   struct vn_command_buffer_builder *builder = &cmd->builder;
++   builder->defer_rendering = true;
++   builder->deferred_color = *color;
++   builder->deferred_rendering = *info;
++   builder->deferred_rendering.pColorAttachments = &builder->deferred_color;
++   return true;
++}
++
++static void
++vn_cmd_begin_deferred_native(VkCommandBuffer handle, struct vn_command_buffer *cmd)
++{
++   cmd->builder.defer_rendering = false;
++   vn_cmd_begin_rendering_native(handle, &cmd->builder.deferred_rendering);
++}
++
++static void
++vn_cmd_replay_secondary_rendering(VkCommandBuffer handle, struct vn_command_buffer *cmd)
++{
++   struct vn_command_buffer_builder *builder = &cmd->builder;
++   const VkCommandBuffer secondary = builder->deferred_secondary;
++   builder->defer_rendering = false;
++   builder->deferred_secondary = VK_NULL_HANDLE;
++
++   /* Load or clear once, then preserve samples across the internal replay
++    * cuts. The final pass below is the only one with the application's resolve.
++    */
++   VkRenderingAttachmentInfo color = builder->deferred_color;
++   color.resolveMode = VK_RESOLVE_MODE_NONE;
++   color.resolveImageView = VK_NULL_HANDLE;
++   color.resolveImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++   color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++   VkRenderingInfo info = builder->deferred_rendering;
++   info.flags = 0;
++   info.pColorAttachments = &color;
++
++   vn_cmd_invalidate_secondary_state(cmd);
++   vn_cmd_begin_rendering_native(handle, &info);
++   vn_cmd_replay_queue(cmd, vn_command_buffer_from_handle(secondary));
++
++   VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
++   vn_cmd_end_rendering(cmd);
++   vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++                               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++                               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
++
++   color = builder->deferred_color;
++   color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
++   vn_cmd_begin_rendering_native(handle, &info);
++   vn_cmd_invalidate_secondary_state(cmd);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++vn_CmdBeginRendering(VkCommandBuffer commandBuffer,
++                     const VkRenderingInfo *pRenderingInfo)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   if (!vn_cmd_defer_secondary_rendering(cmd, pRenderingInfo))
++      vn_cmd_begin_rendering_native(commandBuffer, pRenderingInfo);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdEndRendering(VkCommandBuffer commandBuffer)
+ {
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   if (cmd->builder.defer_rendering) {
++      if (cmd->builder.deferred_secondary)
++         vn_cmd_replay_secondary_rendering(commandBuffer, cmd);
++      else
++         vn_cmd_begin_deferred_native(commandBuffer, cmd);
++   }
+    VN_CMD_ENQUEUE(vkCmdEndRendering, commandBuffer);
+-
+-   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    vn_cmd_end_rendering(cmd);
+    cmd->builder.secondary_statistics = false;
+    if (!cmd->builder.xfb_suspending) {
+@@ -4338,6 +4676,27 @@
+    return true;
+ }
+
++static void
++vn_cmd_invalidate_secondary_state(struct vn_command_buffer *cmd)
++{
++   cmd->builder.ordered_record = false;
++   cmd->builder.local_invocations = 0;
++   cmd->builder.assembly_pipeline = NULL;
++   cmd->builder.statistics_fragment_bound = false;
++   cmd->viewport_pipeline = NULL;
++   cmd->vertex_replay.pipeline = NULL;
++   cmd->vertex_replay.index.bound = false;
++   cmd->vertex_replay.tess_bound_sets = 0;
++   memset(cmd->vertex_replay.bindings, 0, sizeof(cmd->vertex_replay.bindings));
++   cmd->viewport_overridden = 0;
++   cmd->blend.pipeline = false;
++   cmd->xfb.layout = NULL;
++   cmd->xfb.pipeline = VK_NULL_HANDLE;
++   cmd->xfb.vertex.stride_mask = 0;
++   cmd->bcn.state_size = 0;
++   cmd->bcn.dirty = false;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+                       uint32_t commandBufferCount,
+@@ -4345,29 +4704,35 @@
+ {
+    struct vn_command_buffer *primary_cmd =
+       vn_command_buffer_from_handle(commandBuffer);
++   if (primary_cmd->builder.defer_rendering) {
++      if (commandBufferCount == 1 && !primary_cmd->builder.deferred_secondary &&
++          vn_command_buffer_from_handle(pCommandBuffers[0])->builder.replay_secondary) {
++         primary_cmd->builder.deferred_secondary = pCommandBuffers[0];
++         return;
++      }
++      if (primary_cmd->builder.deferred_secondary) {
++         vk_command_buffer_set_error(&primary_cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++         return;
++      }
++      vn_cmd_begin_deferred_native(commandBuffer, primary_cmd);
++   }
++
+    if (primary_cmd->builder.statistics_pool) {
+       vk_command_buffer_set_error(&primary_cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return;
+    }
++   if (VN_DEBUG(MSAA_SECONDARY_REPLAY)) {
++      for (uint32_t i = 0; i < commandBufferCount; i++) {
++         if (vn_command_buffer_from_handle(pCommandBuffers[i])->builder.replay_secondary) {
++            vk_command_buffer_set_error(&primary_cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++            return;
++         }
++      }
++   }
+    VN_CMD_ENQUEUE(vkCmdExecuteCommands, commandBuffer, commandBufferCount,
+                   pCommandBuffers);
+
+-   primary_cmd->builder.ordered_record = false;
+-   primary_cmd->builder.local_invocations = 0;
+-   primary_cmd->builder.assembly_pipeline = NULL;
+-   primary_cmd->builder.statistics_fragment_bound = false;
+-   primary_cmd->viewport_pipeline = NULL;
+-   primary_cmd->vertex_replay.pipeline = NULL;
+-   primary_cmd->vertex_replay.index.bound = false;
+-   primary_cmd->vertex_replay.tess_bound_sets = 0;
+-   memset(primary_cmd->vertex_replay.bindings, 0, sizeof(primary_cmd->vertex_replay.bindings));
+-   primary_cmd->viewport_overridden = 0;
+-   primary_cmd->blend.pipeline = false;
+-   primary_cmd->xfb.layout = NULL;
+-   primary_cmd->xfb.pipeline = VK_NULL_HANDLE;
+-   primary_cmd->xfb.vertex.stride_mask = 0;
+-   primary_cmd->bcn.state_size = 0;
+-   primary_cmd->bcn.dirty = false;
++   vn_cmd_invalidate_secondary_state(primary_cmd);
+    for (uint32_t i = 0; i < commandBufferCount; i++) {
+       struct vn_command_buffer *secondary_cmd =
+          vn_command_buffer_from_handle(pCommandBuffers[i]);
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -78,6 +78,8 @@
+    bool native_stream_draw;
+ };
+
++void vn_cmd_secondary_replay_init(struct vn_device *dev);
++
+ struct vn_command_buffer_builder {
+    /* track the active legacy render pass */
+    const struct vn_render_pass *render_pass;
+@@ -93,6 +95,14 @@
+    /* track if VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT was set */
+    bool is_simultaneous;
+    bool secondary_statistics;
++   /* The queue is immutable after End and owned by the secondary. */
++   bool defer_secondary;
++   bool replay_secondary;
++   /* Inputs for the deferred primary rendering contain no borrowed arrays. */
++   bool defer_rendering;
++   VkRenderingInfo deferred_rendering;
++   VkRenderingAttachmentInfo deferred_color;
++   VkCommandBuffer deferred_secondary;
+    VkQueryPool statistics_pool;
+    uint32_t statistics_index;
+    VkQueryPipelineStatisticFlags statistics_mask;
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -47,6 +47,7 @@
+    { "ordered_record", VN_DEBUG_ORDERED_RECORD },
+    { "ordered_batch", VN_DEBUG_ORDERED_BATCH },
+    { "tess_execution", VN_DEBUG_TESS_EXECUTION },
++   { "msaa_secondary_replay", VN_DEBUG_MSAA_SECONDARY_REPLAY },
+    { "null_index", VN_DEBUG_NULL_INDEX },
+    { "load_none", VN_DEBUG_LOAD_NONE },
+    { "compute_statistics", VN_DEBUG_COMPUTE_STATISTICS },
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -153,6 +153,7 @@
+    VN_DEBUG_ORDERED_RECORD = 1ull << 33,
+    VN_DEBUG_ORDERED_BATCH = 1ull << 34,
+    VN_DEBUG_TESS_EXECUTION = 1ull << 35,
++   VN_DEBUG_MSAA_SECONDARY_REPLAY = 1ull << 36,
+ };
+
+ enum vn_perf {
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -21,6 +21,7 @@
+ #include "util/disk_cache.h"
+ #include "util/hex.h"
+ #include "venus-protocol/vn_protocol_driver_device.h"
++#include "vn_command_buffer.h"
+
+ #include "vn_android.h"
+ #include "vn_descriptor_set.h"
+@@ -702,6 +703,9 @@
+       return vn_error(instance, result);
+    }
+
++   if (VN_DEBUG(MSAA_SECONDARY_REPLAY))
++      vn_cmd_secondary_replay_init(dev);
++
+    result = vn_device_init(dev, physical_dev, pCreateInfo, alloc);
+    if (result != VK_SUCCESS) {
+       vn_device_base_fini(&dev->base);
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -20,6 +20,7 @@
+
+ struct vn_device {
+    struct vn_device_base base;
++   struct vk_device_dispatch_table secondary_replay_dispatch;
+
+    struct vn_instance *instance;
+    struct vn_physical_device *physical_device;
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -389,9 +389,6 @@
+
+ /* pipeline layout commands */
+
+-static inline void
+-vn_pipeline_layout_unref(struct vn_device *dev, struct vn_pipeline_layout *pipeline_layout);
+-
+ static void
+ vn_pipeline_layout_destroy(struct vn_device *dev,
+                            struct vn_pipeline_layout *pipeline_layout)
+@@ -417,7 +414,7 @@
+    vk_free(alloc, pipeline_layout);
+ }
+
+-static inline struct vn_pipeline_layout *
++struct vn_pipeline_layout *
+ vn_pipeline_layout_ref(struct vn_device *dev,
+                        struct vn_pipeline_layout *pipeline_layout)
+ {
+@@ -425,7 +422,7 @@
+    return pipeline_layout;
+ }
+
+-static inline void
++void
+ vn_pipeline_layout_unref(struct vn_device *dev,
+                          struct vn_pipeline_layout *pipeline_layout)
+ {
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -53,6 +53,12 @@
+                                base.vk,
+                                VkPipelineLayout,
+                                VK_OBJECT_TYPE_PIPELINE_LAYOUT)
++
++struct vn_pipeline_layout *
++vn_pipeline_layout_ref(struct vn_device *dev, struct vn_pipeline_layout *layout);
++
++void
++vn_pipeline_layout_unref(struct vn_device *dev, struct vn_pipeline_layout *layout);
+
+ struct vn_pipeline_cache {
+    struct vn_object_base base;
+--- a/src/vulkan/runtime/vk_command_buffer.h
++++ b/src/vulkan/runtime/vk_command_buffer.h
+@@ -88,6 +88,9 @@
+     * call `vk_command_buffer_finish()`.
+     */
+    void (*destroy)(struct vk_command_buffer *);
++
++   /* Optional decision for drivers using the unless-primary entrypoints. */
++   bool (*enqueue_secondary)(struct vk_command_buffer *, enum vk_cmd_type);
+ };
+
+ enum mesa_vk_command_buffer_state {
+--- a/src/vulkan/util/vk_cmd_queue_gen.py
++++ b/src/vulkan/util/vk_cmd_queue_gen.py
+@@ -390,6 +390,8 @@
+ {
+     VK_FROM_HANDLE(vk_command_buffer, cmd_buffer, commandBuffer);
+
+-   if (cmd_buffer->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
++   if (cmd_buffer->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++       (cmd_buffer->ops && cmd_buffer->ops->enqueue_secondary &&
++        !cmd_buffer->ops->enqueue_secondary(cmd_buffer, ${to_enum_name(c.name)}))) {
+       const struct vk_device_dispatch_table *disp =
+          cmd_buffer->base.device->command_dispatch_table;

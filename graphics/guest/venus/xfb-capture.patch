@@ -1,0 +1,725 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -90,6 +90,14 @@
+              '-mfmt=c', '-c', '@INPUT@', '-o', '@OUTPUT@'],
+ )
+
++xfb_scatter = custom_target(
++  'venus_xfb_scatter',
++  input : 'xfb-scatter.comp',
++  output : 'vn_xfb_scatter.spv.h',
++  command : [bcn_glslc, '--target-env=vulkan1.1', '-O', '-mfmt=c', '-c',
++             '@INPUT@', '-o', '@OUTPUT@'],
++)
++
+ libvn_files = files(
+   'vn_acceleration_structure.c',
+   'vn_bcn.c',
+@@ -97,6 +105,7 @@
+   'vn_blend_render.c',
+   'vn_xfb_position.c',
+   'vn_xfb_streams.c',
++  'vn_xfb_capture.c',
+   'vn_buffer.c',
+   'vn_command_buffer.c',
+   'vn_common.c',
+@@ -117,7 +126,7 @@
+   'vn_ring.c',
+   'vn_renderer_internal.c',
+   'vn_renderer_util.c',
+-) + [bcn_shaders, blend_transfer, blend_transfer_f32, blend_transfer_unorm]
++) + [bcn_shaders, blend_transfer, blend_transfer_f32, blend_transfer_unorm, xfb_scatter]
+
+ vn_incs = [
+   inc_include,
+diff --git a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -315,6 +315,12 @@
+
+    vn_object_base_init(&buf->base, VK_OBJECT_TYPE_BUFFER, &dev->base);
+
++   buf->size = create_info->size;
++   const VkBufferUsageFlags2CreateInfo *usage2 =
++      vk_find_struct_const(create_info->pNext, BUFFER_USAGE_FLAGS_2_CREATE_INFO);
++   const VkBufferUsageFlags2 usage = usage2 ? usage2->usage : create_info->usage;
++   buf->xfb_storage = (usage & VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT) &&
++      !(create_info->flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT));
+    result = vn_buffer_init(dev, create_info, buf);
+    if (result != VK_SUCCESS) {
+       vn_object_base_fini(&buf->base);
+@@ -372,6 +378,24 @@
+    cur->pNext = NULL;
+
+    return &local_info->create;
++}
++
++/* Apply the same usage before both creation and the prospective requirements
++ * query. For usage2 the client must explicitly request storage in this mode.
++ */
++static const VkBufferCreateInfo *
++vn_buffer_xfb_storage(struct vn_device *dev, const VkBufferCreateInfo *info,
++                      VkBufferCreateInfo *local)
++{
++   if (!dev->xfb || !(info->usage & VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT) ||
++       (info->flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT)) ||
++       vk_find_struct_const(info->pNext, BUFFER_USAGE_FLAGS_2_CREATE_INFO) ||
++       vk_find_struct_const(info->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO))
++      return info;
++
++   *local = *info;
++   local->usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
++   return local;
+ }
+
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -396,6 +420,8 @@
+          pCreateInfo, renderer_handle_type, &local_info);
+    }
+
++   VkBufferCreateInfo xfb_info;
++   pCreateInfo = vn_buffer_xfb_storage(dev, pCreateInfo, &xfb_info);
+    struct vn_buffer *buf;
+    VkResult result = vn_buffer_create(dev, pCreateInfo, alloc, &buf);
+    if (result != VK_SUCCESS)
+@@ -531,6 +557,10 @@
+    struct vn_device *dev = vn_device_from_handle(device);
+    struct vn_buffer_reqs_cache *cache = &dev->buffer_reqs_cache;
+    struct vn_buffer_memory_requirements reqs = { 0 };
++   VkBufferCreateInfo xfb_info;
++   VkDeviceBufferMemoryRequirements local = *pInfo;
++   local.pCreateInfo = vn_buffer_xfb_storage(dev, pInfo->pCreateInfo, &xfb_info);
++   pInfo = &local;
+
+    /* If cacheable and mem requirements found in cache, skip host call */
+    struct vn_buffer_reqs_cache_entry *entry =
+diff --git a/src/virtio/vulkan/vn_buffer.h b/src/virtio/vulkan/vn_buffer.h
+--- a/src/virtio/vulkan/vn_buffer.h
++++ b/src/virtio/vulkan/vn_buffer.h
+@@ -44,6 +44,8 @@
+    struct vn_object_base base;
+
+    struct vn_buffer_memory_requirements requirements;
++   VkDeviceSize size;
++   bool xfb_storage;
+
+    struct {
+       /* buffer is prime blit dst */
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -81,6 +81,11 @@
+    do {                                                                      \
+       struct vn_command_buffer *draw_cmd =                                   \
+          vn_command_buffer_from_handle(commandBuffer);                       \
++      if (unlikely(draw_cmd->xfb.active)) {                                  \
++         vk_command_buffer_set_error(&draw_cmd->base.vk,                       \
++                                     VK_ERROR_FEATURE_NOT_PRESENT);           \
++         break;                                                               \
++      }                                                                      \
+       const bool split = draw_cmd->blend.pipeline;                           \
+       if (!split || vn_blend_begin_draw(draw_cmd)) {                          \
+          VN_CMD_ENQUEUE(cmd_name, commandBuffer, __VA_ARGS__);                 \
+@@ -777,6 +782,7 @@
+ {
+    struct vn_command_pool *cmd_pool = vn_cmd_pool(cmd);
+
++   vn_xfb_capture_reset(cmd);
+    vn_blend_command_reset(cmd);
+    vn_bcn_cmd_reset(cmd);
+    vn_cs_encoder_reset(&cmd->cs);
+@@ -1206,9 +1212,13 @@
+                    VkPipelineBindPoint pipelineBindPoint,
+                    VkPipeline pipeline)
+ {
+-   if (VN_DEBUG(BLEND_PIPELINE) && pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
+-      vn_command_buffer_from_handle(commandBuffer)->blend.pipeline =
+-         vn_pipeline_from_handle(pipeline)->blend_render;
++   if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++      struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++      const struct vn_pipeline *state = vn_pipeline_from_handle(pipeline);
++      cmd->xfb.layout = state->xfb;
++      if (VN_DEBUG(BLEND_PIPELINE))
++         cmd->blend.pipeline = state->blend_render;
++   }
+    VN_CMD_EMIT(vkCmdBindPipeline, commandBuffer,
+                pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE,
+                pipelineBindPoint, pipeline);
+@@ -1349,6 +1359,29 @@
+                   bindingCount, pBuffers, pOffsets);
+ }
+
++static bool
++vn_cmd_xfb_begin_draw(VkCommandBuffer handle, uint32_t count, uint32_t instances)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   struct vn_xfb_capture *capture = &cmd->xfb;
++   if (!count || !instances || vk_command_buffer_get_record_result(&cmd->base.vk) != VK_SUCCESS)
++      return false;
++   if (capture->active_job || capture->conditional) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return false;
++   }
++   VkResult result = vn_xfb_prepare_job(cmd, count, instances);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->base.vk, result);
++      return false;
++   }
++   const struct vn_xfb_job *job = capture->active_job;
++   const VkDeviceSize zero = 0;
++   VN_CMD_ENQUEUE(vkCmdBindTransformFeedbackBuffersEXT, handle, 0, 1, job->buffers, &zero, &job->record_size);
++   VN_CMD_ENQUEUE(vkCmdBeginTransformFeedbackEXT, handle, 0, 0, NULL, NULL);
++   return true;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdDraw(VkCommandBuffer commandBuffer,
+            uint32_t vertexCount,
+@@ -1356,8 +1389,13 @@
+            uint32_t firstVertex,
+            uint32_t firstInstance)
+ {
++   if (unlikely(vn_command_buffer_from_handle(commandBuffer)->xfb.active)) {
++      if (vn_cmd_xfb_begin_draw(commandBuffer, vertexCount, instanceCount))
++         VN_CMD_ENQUEUE(vkCmdDraw, commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
++      return;
++   }
+    VN_CMD_DRAW(vkCmdDraw, commandBuffer, vertexCount, instanceCount,
+-                  firstVertex, firstInstance);
++               firstVertex, firstInstance);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -1369,6 +1407,14 @@
+       pRenderingInfo = vn_blend_begin_rendering(cmd, pRenderingInfo);
+    vn_cmd_begin_rendering(cmd, pRenderingInfo);
+
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   if (dev->xfb && !pRenderingInfo->flags && !pRenderingInfo->pNext &&
++       !pRenderingInfo->viewMask && !pRenderingInfo->colorAttachmentCount &&
++       !pRenderingInfo->pDepthAttachment && !pRenderingInfo->pStencilAttachment) {
++      cmd->xfb.rendering = *pRenderingInfo;
++      cmd->xfb.rendering.pColorAttachments = NULL;
++      cmd->xfb.in_empty_rendering = true;
++   }
+    VN_CMD_ENQUEUE(vkCmdBeginRendering, commandBuffer, pRenderingInfo);
+ }
+
+@@ -1379,6 +1425,7 @@
+
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    vn_cmd_end_rendering(cmd);
++   cmd->xfb.in_empty_rendering = false;
+    if (!cmd->blend.internal)
+       cmd->blend.eligible = false;
+ }
+@@ -1391,8 +1438,14 @@
+                   int32_t vertexOffset,
+                   uint32_t firstInstance)
+ {
++   if (unlikely(vn_command_buffer_from_handle(commandBuffer)->xfb.active)) {
++      if (vn_cmd_xfb_begin_draw(commandBuffer, indexCount, instanceCount))
++         VN_CMD_ENQUEUE(vkCmdDrawIndexed, commandBuffer, indexCount, instanceCount,
++                        firstIndex, vertexOffset, firstInstance);
++      return;
++   }
+    VN_CMD_DRAW(vkCmdDrawIndexed, commandBuffer, indexCount, instanceCount,
+-                  firstIndex, vertexOffset, firstInstance);
++               firstIndex, vertexOffset, firstInstance);
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -1883,8 +1936,12 @@
+                  uint32_t query,
+                  VkQueryControlFlags flags)
+ {
+-   if (VN_DEBUG(BLEND_PIPELINE))
+-      vn_command_buffer_from_handle(commandBuffer)->blend.active_queries++;
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   if (cmd->xfb.active) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return;
++   }
++   ++cmd->blend.active_queries;
+    VN_CMD_ENQUEUE(vkCmdBeginQuery, commandBuffer, queryPool, query, flags);
+ }
+
+@@ -1941,8 +1998,8 @@
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
+    struct vn_xfb_order *xfb = &cmd->builder.xfb_order;
+-   if (VN_DEBUG(BLEND_PIPELINE))
+-      cmd->blend.active_queries--;
++   if (cmd->blend.active_queries)
++      --cmd->blend.active_queries;
+
+    vn_cmd_flush_xfb_order(handle);
+    if (xfb->active && !stream &&
+@@ -2169,8 +2226,12 @@
+                            VkQueryControlFlags flags,
+                            uint32_t index)
+ {
+-   if (VN_DEBUG(BLEND_PIPELINE))
+-      vn_command_buffer_from_handle(commandBuffer)->blend.active_queries++;
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   if (cmd->xfb.active) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return;
++   }
++   ++cmd->blend.active_queries;
+    VN_CMD_ENQUEUE(vkCmdBeginQueryIndexedEXT, commandBuffer, queryPool, query,
+                   flags, index);
+ }
+@@ -2192,6 +2253,15 @@
+                                       const VkDeviceSize *pOffsets,
+                                       const VkDeviceSize *pSizes)
+ {
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   if (dev->xfb) {
++      for (uint32_t i = 0; i < bindingCount && firstBinding + i < VN_XFB_STREAM_BUFFER_COUNT; ++i) {
++         cmd->xfb.targets[firstBinding + i] = (struct vn_xfb_target) {
++            .buffer = pBuffers[i], .offset = pOffsets[i], .size = pSizes ? pSizes[i] : VK_WHOLE_SIZE,
++         };
++      }
++   }
+    VN_CMD_ENQUEUE(vkCmdBindTransformFeedbackBuffersEXT, commandBuffer,
+                   firstBinding, bindingCount, pBuffers, pOffsets, pSizes);
+ }
+@@ -2204,6 +2274,19 @@
+                                 const VkDeviceSize *pCounterBufferOffsets)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   if (cmd->xfb.layout) {
++      struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++      const uint32_t family = cmd->base.vk.pool->queue_family_index;
++      const VkQueueFlags flags = dev->physical_device->queue_family_properties[family].queueFamilyProperties.queueFlags;
++      cmd->xfb.active = true;
++      if (!cmd->xfb.in_empty_rendering || cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++          cmd->builder.is_simultaneous || !(flags & VK_QUEUE_COMPUTE_BIT) ||
++          (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) ||
++          cmd->blend.active_queries || cmd->xfb.conditional ||
++          !cmd->xfb.targets[0].buffer || (counterBufferCount && pCounterBuffers))
++         vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return;
++   }
+    if (VN_DEBUG(BLEND_PIPELINE))
+       cmd->blend.transform_feedback = true;
+
+@@ -2215,6 +2298,70 @@
+                   pCounterBufferOffsets);
+ }
+
++static void
++vn_cmd_xfb_scatter(VkCommandBuffer handle, struct vn_command_buffer *cmd, const struct vn_xfb_job *job)
++{
++   struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   const struct vn_xfb_device *xfb = dev->xfb;
++   const uint32_t groups = job->control.group_count;
++   const size_t control_size = offsetof(struct vn_xfb_scatter_control, fields) +
++                                  job->control.field_count * sizeof(job->control.fields[0]);
++   VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, job->buffers[3], 0, control_size, &job->control);
++   VkMemoryBarrier barrier = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++      .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
++   };
++   VN_CMD_ENQUEUE(vkCmdPipelineBarrier, handle, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
++   VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_COMPUTE, xfb->scatter);
++   VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_COMPUTE,
++                  xfb->layout, 0, 1, &job->set, 0, NULL);
++   barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++   for (uint32_t phase = 0; phase < 3; ++phase) {
++      VN_CMD_ENQUEUE(vkCmdPushConstants, handle, xfb->layout,
++                     VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(phase), &phase);
++      VN_CMD_ENQUEUE(vkCmdDispatch, handle, phase == 1 ? 1 : groups, 1, 1);
++      if (phase < 2)
++         VN_CMD_ENQUEUE(vkCmdPipelineBarrier, handle, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
++   }
++   barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
++   VN_CMD_ENQUEUE(vkCmdPipelineBarrier, handle, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
++                  0, 1, &barrier, 0, NULL, 0, NULL);
++   cmd->bcn.dirty = true;
++}
++
++static void
++vn_cmd_xfb_end(VkCommandBuffer handle, struct vn_command_buffer *cmd,
++               uint32_t counter_count, const VkBuffer *counters)
++{
++   struct vn_xfb_capture *capture = &cmd->xfb;
++   capture->active = false;
++   const struct vn_xfb_job *job = capture->active_job;
++   capture->active_job = NULL;
++   if (capture->conditional || (counter_count && counters)) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return;
++   }
++   if (!job || vk_command_buffer_get_record_result(&cmd->base.vk) != VK_SUCCESS)
++      return;
++
++   const VkDeviceSize zero = 0;
++   VN_CMD_ENQUEUE(vkCmdEndTransformFeedbackEXT, handle, 0, 1, &job->buffers[1], &zero);
++   const struct vn_xfb_target *original = &capture->targets[0];
++   VN_CMD_ENQUEUE(vkCmdBindTransformFeedbackBuffersEXT, handle, 0, 1, &original->buffer,
++                  &original->offset, &original->size);
++
++   /* Restart only attachmentless rendering with no suspended instance. The
++    * application can consume the capture before it ends its rendering.
++    */
++   VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
++   vn_cmd_xfb_scatter(handle, cmd, job);
++   VN_CMD_ENQUEUE(vkCmdBeginRendering, handle, &capture->rendering);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
+                               uint32_t firstCounterBuffer,
+@@ -2223,6 +2370,10 @@
+                               const VkDeviceSize *pCounterBufferOffsets)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   if (cmd->xfb.active) {
++      vn_cmd_xfb_end(commandBuffer, cmd, counterBufferCount, pCounterBuffers);
++      return;
++   }
+    if (VN_DEBUG(BLEND_PIPELINE))
+       cmd->blend.transform_feedback = false;
+    cmd->builder.xfb_order.active = false;
+@@ -2400,6 +2551,7 @@
+ {
+    if (VN_DEBUG(BLEND_PIPELINE))
+       vn_command_buffer_from_handle(commandBuffer)->blend.conditional = true;
++   vn_command_buffer_from_handle(commandBuffer)->xfb.conditional = true;
+    VN_CMD_ENQUEUE(vkCmdBeginConditionalRenderingEXT, commandBuffer,
+                   pConditionalRenderingBegin);
+ }
+@@ -2409,6 +2561,7 @@
+ {
+    if (VN_DEBUG(BLEND_PIPELINE))
+       vn_command_buffer_from_handle(commandBuffer)->blend.conditional = false;
++   vn_command_buffer_from_handle(commandBuffer)->xfb.conditional = false;
+    VN_CMD_ENQUEUE(vkCmdEndConditionalRenderingEXT, commandBuffer);
+ }
+
+diff --git a/src/virtio/vulkan/vn_command_buffer.h b/src/virtio/vulkan/vn_command_buffer.h
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -16,6 +16,7 @@
+ #include "vn_bcn.h"
+ #include "vn_blend_render.h"
+ #include "vn_cs.h"
++#include "vn_xfb_capture.h"
+
+ struct vn_command_pool {
+    struct vn_command_pool_base base;
+@@ -85,6 +86,7 @@
+    struct vn_cs_encoder cs;
+    struct vn_bcn_cmd bcn;
+    struct vn_blend_command blend;
++   struct vn_xfb_capture xfb;
+
+    struct vn_command_buffer_builder builder;
+
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -41,6 +41,7 @@
+    { "blend_pipeline", VN_DEBUG_BLEND_PIPELINE },
+    { "xfb_position", VN_DEBUG_XFB_POSITION },
+    { "xfb_order", VN_DEBUG_XFB_ORDER },
++   { "xfb_streams", VN_DEBUG_XFB_STREAMS },
+    { NULL, 0 },
+    /* clang-format on */
+ };
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -133,6 +133,7 @@
+    VN_DEBUG_BLEND_PIPELINE = 1ull << 15,
+    VN_DEBUG_XFB_POSITION = 1ull << 16,
+    VN_DEBUG_XFB_ORDER = 1ull << 17,
++   VN_DEBUG_XFB_STREAMS = 1ull << 18,
+ };
+
+ enum vn_perf {
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -12,6 +12,7 @@
+
+ #include "vn_bcn.h"
+ #include "vn_blend_render.h"
++#include "vn_xfb_capture.h"
+
+ #include "util/disk_cache.h"
+ #include "util/hex.h"
+@@ -661,6 +662,8 @@
+    result = vn_bcn_pipeline_init(dev);
+    if (result == VK_SUCCESS)
+       result = vn_blend_render_init(dev);
++   if (result == VK_SUCCESS)
++      result = vn_xfb_device_init(dev);
+    if (result != VK_SUCCESS) {
+       vn_DestroyDevice(vn_device_to_handle(dev), alloc);
+       return vn_error(instance, result);
+@@ -689,6 +692,7 @@
+    if (!dev)
+       return;
+
++   vn_xfb_device_fini(dev);
+    vn_blend_render_fini(dev);
+    vn_bcn_pipeline_fini(dev);
+    assert(list_is_empty(&dev->chains));
+diff --git a/src/virtio/vulkan/vn_device.h b/src/virtio/vulkan/vn_device.h
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -46,6 +46,7 @@
+    struct vn_image_reqs_cache image_reqs_cache;
+    struct vn_bcn_pipeline *bcn;
+    struct vn_blend_render *blend;
++   struct vn_xfb_device *xfb;
+
+    bool has_sync2;
+
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -13,6 +13,7 @@
+ #include "vn_blend.h"
+ #include "vn_blend_render.h"
+ #include "vn_xfb_position.h"
++#include "vn_xfb_capture.h"
+
+ #include "venus-protocol/vn_protocol_driver_pipeline.h"
+ #include "venus-protocol/vn_protocol_driver_pipeline_cache.h"
+@@ -264,7 +265,8 @@
+    const VkAllocationCallbacks *alloc =
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+
+-   const bool save_code = VN_DEBUG(BLEND_PIPELINE) || vn_xfb_position_enabled(dev);
++   const bool deferred = dev->xfb && vn_xfb_shader_has_multistream(pCreateInfo);
++   const bool save_code = deferred || VN_DEBUG(BLEND_PIPELINE) || vn_xfb_position_enabled(dev);
+    const size_t code_size = save_code ? pCreateInfo->codeSize : 0;
+    if (code_size > SIZE_MAX - sizeof(struct vn_shader_module))
+       return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+@@ -277,12 +279,14 @@
+
+    vn_object_base_init(&mod->base, VK_OBJECT_TYPE_SHADER_MODULE, &dev->base);
+    mod->code_size = code_size;
++   mod->xfb_deferred = deferred;
+    if (code_size)
+       memcpy(mod->code, pCreateInfo->pCode, code_size);
+
+    VkShaderModule mod_handle = vn_shader_module_to_handle(mod);
+-   vn_async_vkCreateShaderModule(dev->primary_ring, device, pCreateInfo, NULL,
+-                                 &mod_handle);
++   if (!mod->xfb_deferred)
++      vn_async_vkCreateShaderModule(dev->primary_ring, device, pCreateInfo, NULL,
++                                   &mod_handle);
+
+    *pShaderModule = mod_handle;
+
+@@ -302,8 +306,8 @@
+    if (!mod)
+       return;
+
+-   vn_async_vkDestroyShaderModule(dev->primary_ring, device, shaderModule,
+-                                  NULL);
++   if (!mod->xfb_deferred)
++      vn_async_vkDestroyShaderModule(dev->primary_ring, device, shaderModule, NULL);
+
+    vn_object_base_fini(&mod->base);
+    vk_free(alloc, mod);
+@@ -628,6 +632,7 @@
+          if (pipeline->layout) {
+             vn_pipeline_layout_unref(dev, pipeline->layout);
+          }
++         vk_free(alloc, pipeline->xfb);
+          vn_object_base_fini(&pipeline->base);
+          vk_free(alloc, pipeline);
+          pipeline_handles[i] = VK_NULL_HANDLE;
+@@ -1924,6 +1929,8 @@
+    struct vn_xfb_pipeline_link *next;
+    VkShaderModule module;
+    VkShaderModuleCreateInfo code;
++   struct vn_xfb_stream_layout *xfb;
++   uint32_t index;
+    VkPipelineShaderStageCreateInfo stages[];
+ };
+
+@@ -1961,23 +1968,68 @@
+       else if (stage->stage == VK_SHADER_STAGE_GEOMETRY_BIT)
+          geometry = stage;
+    }
++   if (!geometry)
++      return VK_NOT_READY;
+    const VkPipelineShaderStageCreateInfo *producer = tes ? tes : vertex;
+-   if (!producer || !geometry)
+-      return VK_NOT_READY;
+
+    const VkShaderModuleCreateInfo *inline_code = vk_find_struct_const(
+       geometry->pNext, SHADER_MODULE_CREATE_INFO);
++   const VkShaderModuleCreateInfo geometry_code = vn_xfb_stage_code(geometry);
++   const bool multistream = dev->xfb && vn_xfb_shader_has_multistream(&geometry_code);
+    if (inline_code && (geometry->pNext != inline_code || inline_code->pNext))
+-      return VK_NOT_READY;
+-
+-   const VkShaderModuleCreateInfo producer_code = vn_xfb_stage_code(producer);
+-   const VkShaderModuleCreateInfo geometry_code = vn_xfb_stage_code(geometry);
+-   const uint32_t location_limit = dev->physical_device->base.vk.properties.maxGeometryInputComponents / 4;
+-   VkShaderModuleCreateInfo linked;
++      return multistream ? VK_ERROR_FEATURE_NOT_PRESENT : VK_NOT_READY;
++
++   const struct vk_properties *props = &dev->physical_device->base.vk.properties;
++   VkShaderModuleCreateInfo linked = { 0 };
++   VkShaderModuleCreateInfo lowered = { 0 };
++   struct vn_xfb_stream_layout layout;
+    uint32_t location;
+-   VkResult result = vn_xfb_link_position(&producer_code, producer->stage, producer->pName,
+-                                         &geometry_code, geometry->pName, location_limit,
+-                                         &linked, &location);
++   VkResult result = VK_NOT_READY;
++   if (producer && vn_xfb_position_enabled(dev)) {
++      const VkShaderModuleCreateInfo producer_code = vn_xfb_stage_code(producer);
++      result = vn_xfb_link_position(&producer_code, producer->stage, producer->pName,
++                                    &geometry_code, geometry->pName, props->maxGeometryInputComponents / 4,
++                                    &linked, &location);
++      if (result < VK_SUCCESS)
++         return result;
++      if (result == VK_SUCCESS)
++         vn_log(dev->instance, "xfb position linked from stage=0x%x location=%u", producer->stage, location);
++   }
++   if (multistream) {
++      const VkPipelineRasterizationStateCreateInfo *raster = info->pRasterizationState;
++      const VkPipelineInputAssemblyStateCreateInfo *assembly = info->pInputAssemblyState;
++      const VkPipelineCreateFlags2 flags = vn_pipeline_create_flags2(info->pNext, info->flags);
++      bool supported = vertex && !tes && (flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) == 0 &&
++         !vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR) && !info->renderPass &&
++         raster && raster->rasterizerDiscardEnable && assembly &&
++         assembly->topology != VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
++      if (info->pDynamicState) {
++         for (uint32_t i = 0; i < info->pDynamicState->dynamicStateCount; ++i) {
++            VkDynamicState state = info->pDynamicState->pDynamicStates[i];
++            if (state == VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE || state == VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY)
++               supported = false;
++         }
++      }
++      const VkPipelineRasterizationStateStreamCreateInfoEXT *stream = raster ?
++         vk_find_struct_const(raster->pNext, PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT) : NULL;
++      if (stream && stream->rasterizationStream)
++         supported = false;
++      const VkPhysicalDeviceTransformFeedbackPropertiesEXT *limits = &dev->xfb->limits;
++      const uint32_t stride = MIN3(limits->maxTransformFeedbackBufferDataStride,
++                                   limits->maxTransformFeedbackStreamDataSize,
++                                   limits->maxTransformFeedbackBufferDataSize);
++      if (supported) {
++         result = vn_xfb_lower_point_streams(linked.pCode ? &linked : &geometry_code,
++                                             geometry->pName, props->maxGeometryOutputComponents / 4,
++                                             stride, &lowered, &layout);
++      } else {
++         result = VK_NOT_READY;
++      }
++      free((void *)linked.pCode);
++      linked = lowered;
++      if (result == VK_NOT_READY)
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++   }
+    if (result != VK_SUCCESS)
+       return result;
+
+@@ -1989,6 +2041,15 @@
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    link->code = linked;
++   if (multistream) {
++      link->xfb = vk_alloc(alloc, sizeof(layout), VN_DEFAULT_ALIGN, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (!link->xfb) {
++         free((void *)linked.pCode);
++         vk_free(alloc, link);
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
++      *link->xfb = layout;
++   }
+    memcpy(link->stages, info->pStages, stages_size);
+    VkPipelineShaderStageCreateInfo *stage = &link->stages[geometry - info->pStages];
+    if (!geometry->module) {
+@@ -1997,6 +2058,7 @@
+       result = vn_CreateShaderModule(vn_device_to_handle(dev), &link->code, alloc, &link->module);
+       if (result != VK_SUCCESS) {
+          free((void *)link->code.pCode);
++         vk_free(alloc, link->xfb);
+          vk_free(alloc, link);
+          return result;
+       }
+@@ -2004,7 +2066,6 @@
+       if (inline_code)
+          stage->pNext = NULL;
+    }
+-   vn_log(dev->instance, "xfb position linked from stage=0x%x location=%u", producer->stage, location);
+    *out = link;
+    return VK_SUCCESS;
+ }
+@@ -2028,6 +2089,7 @@
+       if (result != VK_SUCCESS)
+          break;
+
++      link->index = i;
+       link->next = links;
+       links = link;
+       if (!linked_infos) {
+@@ -2052,8 +2114,14 @@
+    while (links) {
+       struct vn_xfb_pipeline_link *link = links;
+       links = link->next;
++      struct vn_pipeline *pipeline = vn_pipeline_from_handle(pipelines[link->index]);
++      if (pipeline && link->xfb) {
++         pipeline->xfb = link->xfb;
++         link->xfb = NULL;
++      }
+       vn_DestroyShaderModule(device, link->module, alloc);
+       free((void *)link->code.pCode);
++      vk_free(alloc, link->xfb);
+       vk_free(alloc, link);
+    }
+    vk_free(alloc, linked_infos);
+@@ -2079,7 +2147,8 @@
+          return vn_create_dual_source_trial(device, pipelineCache, pCreateInfos, pAllocator, pPipelines);
+       }
+    }
+-   if (vn_xfb_position_enabled(vn_device_from_handle(device)))
++   struct vn_device *dev = vn_device_from_handle(device);
++   if (dev->xfb || vn_xfb_position_enabled(dev))
+       return vn_create_xfb_graphics_pipelines(device, pipelineCache, createInfoCount,
+                                               pCreateInfos, pAllocator, pPipelines);
+    return vn_create_graphics_pipelines(device, pipelineCache, createInfoCount, pCreateInfos,
+@@ -2165,6 +2234,7 @@
+    }
+
+    vn_async_vkDestroyPipeline(dev->primary_ring, device, _pipeline, NULL);
++   vk_free(alloc, pipeline->xfb);
+
+    vn_object_base_fini(&pipeline->base);
+    vk_free(alloc, pipeline);
+diff --git a/src/virtio/vulkan/vn_pipeline.h b/src/virtio/vulkan/vn_pipeline.h
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -16,6 +16,7 @@
+ struct vn_shader_module {
+    struct vn_object_base base;
+    size_t code_size;
++   bool xfb_deferred;
+    uint32_t code[];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vn_shader_module,
+@@ -53,6 +54,7 @@
+    struct vn_object_base base;
+    enum vn_pipeline_type type;
+    bool blend_render;
++   struct vn_xfb_stream_layout *xfb;
+
+    /**
+     * The VkPipelineLayout provided directly (without linking) at pipeline

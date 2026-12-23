@@ -1,0 +1,291 @@
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index c90bfb8..7585199 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -4,6 +4,7 @@
+  */
+
+ #include "vkr_device_memory.h"
++#include "vkr_image.h"
+ #include "virgl_native_memory.h"
+
+ #include <math.h>
+@@ -305,9 +306,37 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    VkExportMemoryAllocateInfo local_export_info;
+    VkImportMemoryMetalHandleInfoEXT local_metal_import;
+    VkExportMemoryAllocateInfo local_native_export;
+-
+-   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info &&
+-       physical_dev->native_memory_export && !might_export) {
++   const VkMemoryDedicatedAllocateInfo *dedicated =
++      vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
++   const struct vkr_image *image = dedicated && dedicated->image ?
++      vkr_image_from_handle(dedicated->image) : NULL;
++   const VkDeviceSize native_blob_size = image ? image->native_blob_size : 0;
++
++   struct virgl_renderer_image_memory native = {0};
++   VkMemoryDedicatedAllocateInfo native_dedicated;
++   if (native_blob_size) {
++      if (res_info || might_export || alloc_info->pNext != dedicated || dedicated->pNext ||
++          alloc_info->allocationSize != native_blob_size ||
++          !(image->native_memory_type_bits & (1u << alloc_info->memoryTypeIndex))) {
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         return;
++      }
++      if (!virgl_native_memory->allocate_image(dev->base.handle.device, image->native_format,
++                                                image->native_extent.width, image->native_extent.height, &native)) {
++         args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         return;
++      }
++      if (native.size != native_blob_size || !(native.memory_type_bits & (1u << alloc_info->memoryTypeIndex))) {
++         virgl_native_memory->release_image(native.allocation);
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         return;
++      }
++      native_dedicated = *dedicated;
++      native_dedicated.pNext = native.import_info;
++      alloc_info->pNext = &native_dedicated;
++      valid_fd_types = 1 << VIRGL_RESOURCE_FD_NATIVE_BUFFER;
++   } else if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info &&
++              physical_dev->native_memory_export && !might_export) {
+       if (export_info) {
+          export_info->handleTypes = virgl_native_memory->handle_type;
+       } else {
+@@ -431,6 +460,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+    if (!mem) {
++      if (native.allocation)
++         virgl_native_memory->release_image(native.allocation);
+       if (local_import_info.fd >= 0)
+          close(local_import_info.fd);
+       if (gbm_bo)
+@@ -439,6 +470,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       return;
+    }
+
++   mem->native_image = native.allocation;
+    mem->device = dev;
+    mem->might_export = might_export;
+    mem->property_flags = property_flags;
+@@ -459,6 +491,8 @@ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
+    if (!mem)
+       return;
+
++   if (mem->native_image && virgl_native_memory->check_image)
++      virgl_native_memory->check_image(mem->native_image);
+    vkr_device_memory_release(mem);
+    vkr_device_memory_destroy_and_remove(dispatch->data, args);
+ }
+@@ -555,6 +589,8 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
++   if (mem->native_image)
++      virgl_native_memory->release_image(mem->native_image);
+    vkr_mtl_shm_free(mem->mtl_shm);
+    if (mem->gbm_bo)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+@@ -598,9 +634,10 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+           (blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE))
+          return false;
+
+-      const int fd = virgl_native_memory->export_fd(
+-         mem->device->base.handle.device, (uint64_t)(uintptr_t)mem->base.handle.device_memory,
+-         blob_size);
++      const int fd = mem->native_image ?
++         virgl_native_memory->export_image_fd(mem->native_image, blob_size) :
++         virgl_native_memory->export_fd(mem->device->base.handle.device,
++                                         (uint64_t)(uintptr_t)mem->base.handle.device_memory, blob_size);
+       if (fd < 0) {
+          vkr_log("native memory export failed");
+          return false;
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+index 3259966..f8aee49 100644
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -13,6 +13,7 @@ struct vkr_mtl_shm;
+
+ struct vkr_device_memory {
+    struct vkr_object base;
++   void *native_image;
+
+    struct vkr_device *device;
+
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index e1dee8e..1f6f5e1 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -7,6 +7,60 @@
+
+ #include "vkr_image_gen.h"
+ #include "vkr_physical_device.h"
++#include "virgl_native_memory.h"
++
++static bool
++vkr_image_supports_native_blob(struct vkr_device *dev, const VkImageCreateInfo *info)
++{
++   const VkImageUsageFlags allowed = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++   return virgl_native_memory && virgl_native_memory->allocate_image &&
++      dev->physical_device->native_memory_export &&
++      !info->pNext && !info->flags && info->imageType == VK_IMAGE_TYPE_2D &&
++      (info->format == VK_FORMAT_B8G8R8A8_UNORM || info->format == VK_FORMAT_R8G8B8A8_UNORM) &&
++      info->tiling == VK_IMAGE_TILING_LINEAR && info->sharingMode == VK_SHARING_MODE_EXCLUSIVE &&
++      info->mipLevels == 1 && info->arrayLayers == 1 && info->extent.depth == 1 &&
++      info->samples == VK_SAMPLE_COUNT_1_BIT && info->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
++      (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(info->usage & ~allowed);
++}
++
++static bool
++vkr_image_measure_native_blob(struct vkr_device *dev, struct vkr_image *image,
++                              const VkImageCreateInfo *create)
++{
++   struct virgl_renderer_image_memory allocation = {0};
++   const VkDevice device = dev->base.handle.device;
++   if (!virgl_native_memory->allocate_image(device, create->format, create->extent.width,
++                                             create->extent.height, &allocation))
++      return false;
++   virgl_native_memory->release_image(allocation.allocation);
++   if (!allocation.size || allocation.size % virgl_native_memory->map_alignment)
++      return false;
++
++   if (!allocation.memory_type_bits)
++      return false;
++
++   image->native_blob_size = allocation.size;
++   image->native_memory_type_bits = allocation.memory_type_bits;
++   image->native_format = create->format;
++   image->native_extent = (VkExtent2D){create->extent.width, create->extent.height};
++   return true;
++}
++
++static void
++vkr_image_memory_requirements(struct vkr_device *dev, const struct vkr_image *image,
++                              VkMemoryRequirements *requirements)
++{
++   const struct vkr_physical_device *physical = dev->physical_device;
++   if (image->native_blob_size) {
++      requirements->size = image->native_blob_size;
++      requirements->memoryTypeBits = image->native_memory_type_bits << physical->mem_type_spoof;
++      if (physical->mem_type_spoof && (image->native_memory_type_bits & 1u))
++         requirements->memoryTypeBits |= 1u;
++   } else {
++      vkr_physical_device_mem_type_spoof(physical, &requirements->memoryTypeBits);
++   }
++}
+
+ static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+@@ -31,7 +85,28 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+     * situation because the app does not consider the memory external.
+     */
+
+-   vkr_image_create_and_add(dispatch->data, args);
++   struct vkr_context *ctx = dispatch->data;
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (!vkr_image_supports_native_blob(dev, args->pCreateInfo)) {
++      vkr_image_create_and_add(ctx, args);
++      return;
++   }
++
++   const VkExternalMemoryImageCreateInfo external = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++      .handleTypes = virgl_native_memory->handle_type,
++   };
++   const VkImageCreateInfo *original = args->pCreateInfo;
++   VkImageCreateInfo create = *original;
++   create.pNext = &external;
++   args->pCreateInfo = &create;
++   struct vkr_image *image = vkr_image_create_and_add(ctx, args);
++   args->pCreateInfo = original;
++   if (image && !vkr_image_measure_native_blob(dev, image, original)) {
++      dev->proc_table.DestroyImage(dev->base.handle.device, image->base.handle.image, NULL);
++      vkr_device_remove_object(ctx, dev, &image->base);
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++   }
+ }
+
+ static void
+@@ -49,10 +124,10 @@ vkr_dispatch_vkGetImageMemoryRequirements(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
++   const struct vkr_image *image = vkr_image_from_handle(args->image);
+    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
+    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
+-   vkr_physical_device_mem_type_spoof(dev->physical_device,
+-                                      &args->pMemoryRequirements->memoryTypeBits);
++   vkr_image_memory_requirements(dev, image, args->pMemoryRequirements);
+ }
+
+ static void
+@@ -63,11 +138,16 @@ vkr_dispatch_vkGetImageMemoryRequirements2(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+
++   const struct vkr_image *image = vkr_image_from_handle(args->pInfo->image);
+    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
+-   vkr_physical_device_mem_type_spoof(
+-      dev->physical_device,
+-      &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
++   vkr_image_memory_requirements(dev, image, &args->pMemoryRequirements->memoryRequirements);
++   if (image->native_blob_size) {
++      VkMemoryDedicatedRequirements *dedicated = vkr_find_struct(
++         args->pMemoryRequirements->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS);
++      if (dedicated)
++         dedicated->prefersDedicatedAllocation = dedicated->requiresDedicatedAllocation = VK_TRUE;
++   }
+ }
+
+ static void
+diff --git a/src/venus/vkr_image.h b/src/venus/vkr_image.h
+index 70a9800..7d1d5a7 100644
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -10,6 +10,10 @@
+
+ struct vkr_image {
+    struct vkr_object base;
++   VkDeviceSize native_blob_size;
++   uint32_t native_memory_type_bits;
++   VkFormat native_format;
++   VkExtent2D native_extent;
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+index e194e1d..515bce8 100644
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -178,13 +178,27 @@ VIRGL_EXPORT void virgl_renderer_poll(void); /* force fences */
+ VIRGL_EXPORT void
+ virgl_renderer_set_in_process_shmem_allocator(int (*allocate)(void *), void *data);
+
+-/* Configured for the lifetime of a same-process renderer. export_fd returns
+- * a separately owned, CPU-mappable descriptor for the native allocation. */
++struct virgl_renderer_image_memory {
++   void *allocation;
++   /* A host-only Vulkan import structure, retained by allocation. */
++   const void *import_info;
++   uint64_t size;
++   uint32_t memory_type_bits;
++};
++
++/* Configured for the lifetime of a same-process renderer. Exported FDs belong
++ * to the caller. The image callbacks are optional and form one allocator. */
+ struct virgl_renderer_native_memory {
+    const char *extension_name;
+    uint32_t handle_type;
+    uint32_t map_alignment;
+    int (*export_fd)(void *device, uint64_t memory, uint64_t size);
++   bool (*allocate_image)(void *device, uint32_t format, uint32_t width, uint32_t height,
++                          struct virgl_renderer_image_memory *result);
++   int (*export_image_fd)(void *allocation, uint64_t size);
++   void (*release_image)(void *allocation);
++   /* Optional diagnostic for normally freed images after guest use. */
++   void (*check_image)(void *allocation);
+ };
+
+ VIRGL_EXPORT void

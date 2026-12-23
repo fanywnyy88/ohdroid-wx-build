@@ -1,0 +1,10 @@
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -158,6 +158,7 @@
+    VkDescriptorPool instance_pool;
+ #ifdef VN_TESS_EXECUTION_BUILD
+    struct vn_tess_batch tess;
++   VkCommandBuffer counted_native;
+    VkCommandBuffer counted_snapshot;
+    VkBuffer counted_source;
+    struct vn_indirect_draw_layout counted_layout;

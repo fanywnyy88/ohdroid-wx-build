@@ -1,0 +1,199 @@
+diff --git a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
+index fc4e0d7..c2591d2 100644
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -410,6 +410,8 @@ vn_buffer_internal_usage(struct vn_device *dev, const VkBufferCreateInfo *info,
+       usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (dev->compute_statistics && (usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT))
+       usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++   if (dev->compute_statistics && (usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT))
++      usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (usage == info->usage)
+       return info;
+
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index a1f0c9e..e3e8c49 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -83,12 +83,18 @@ vn_cmd_xfb_publish_transfer(VkCommandBuffer handle);
+             for (unsigned _i = 0; _i < _count; _i++) {                         \
+                struct vn_command_buffer *_shadow =                             \
+                   vn_command_buffer_from_handle(_handles[_i]);                 \
+-               if (vn_cs_encoder_reserve(&_shadow->cs, _cmd_size))             \
++               if (vn_cs_encoder_reserve(&_shadow->cs, _cmd_size)) {           \
++                  const void *_shadow_start = _shadow->cs.cur;               \
+                   vn_encode_##cmd_name(&_shadow->cs, 0, _handles[_i],          \
+                                        ##__VA_ARGS__);                         \
+-               else                                                            \
++                  if (track_state && !_cmd->bcn.internal &&                   \
++                      _handles[_i] == _cmd->ordered_suffix)                   \
++                     vn_bcn_save_state(_shadow, _shadow_start,                \
++                                       _shadow->cs.cur - _shadow_start);      \
++               } else {                                                        \
+                   vk_command_buffer_set_error(&_cmd->base.vk,                  \
+                                               VK_ERROR_OUT_OF_HOST_MEMORY);    \
++               }                                                               \
+             }                                                                  \
+          }                                                                     \
+       } else {                                                                 \
+@@ -3574,14 +3580,8 @@ vn_CmdBeginQuery(VkCommandBuffer commandBuffer,
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return;
+    }
+-   if (++cmd->blend.active_queries == 1 && cmd->builder.ordered_record &&
+-       !cmd->builder.ordered_split && cmd->xfb.can_restart_rendering &&
+-       vn_query_pool_from_handle(queryPool)->type == VK_QUERY_TYPE_OCCLUSION) {
+-      cmd->builder.ordered_query_pool = queryPool;
+-      cmd->builder.ordered_query = query;
+-      cmd->builder.ordered_query_flags = flags;
++   if (vn_ordered_record_begin_query(commandBuffer, queryPool, query, flags))
+       return;
+-   }
+    VN_CMD_ENQUEUE(vkCmdBeginQuery, commandBuffer, queryPool, query, flags);
+ }
+
+@@ -3647,6 +3647,7 @@ static void
+ vn_cmd_xfb_flush_native_queries(VkCommandBuffer handle)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   vn_ordered_occlusion_flush(handle);
+    struct list_head *records = &cmd->builder.xfb_native_results;
+    if (list_is_empty(records))
+       return;
+@@ -3931,13 +3932,25 @@ vn_cmd_end_query(VkCommandBuffer handle, VkQueryPool pool, uint32_t query,
+       xfb->pending_pool = pool;
+       xfb->query = query;
+       xfb->indexed = indexed;
+-   } else if (indexed) {
++   } else if (indexed && cmd->builder.ordered_query_pool != pool) {
+       VN_CMD_EMIT_RAW(vkCmdEndQueryIndexedEXT, handle, false, pool, query, stream);
+    } else {
+       VN_CMD_EMIT_RAW(vkCmdEndQuery, handle, false, pool, query);
+    }
+
+-   if (state->xfb_inline)
++   if (state->ordered_occlusion && cmd->builder.ordered_query_pool == pool &&
++       cmd->builder.ordered_query == query) {
++      cmd->builder.ordered_query_open = false;
++      if (cmd->builder.ordered_occlusion_batch) {
++         cmd->builder.ordered_occlusion_finished = true;
++         if (!cmd->builder.in_render_pass && !cmd->builder.xfb_suspending)
++            vn_ordered_occlusion_flush(handle);
++         return;
++      }
++      cmd->builder.ordered_query_pool = VK_NULL_HANDLE;
++   }
++
++   if (state->xfb_inline || state->ordered_occlusion)
+       vn_cmd_xfb_record_native_query(handle, cmd, state, query);
+    else
+       vn_cmd_record_query(handle, pool, query, vn_cmd_get_query_count(handle), true);
+@@ -3960,7 +3973,7 @@ vn_CmdResetQueryPool(VkCommandBuffer commandBuffer,
+    const struct vn_query_pool *state = vn_query_pool_from_handle(queryPool);
+    if (!state->emulated_statistics)
+       VN_CMD_ENQUEUE(vkCmdResetQueryPool, commandBuffer, queryPool, firstQuery, queryCount);
+-   if (state->xfb_inline || state->emulated_statistics) {
++   if (state->xfb_inline || state->emulated_statistics || state->ordered_occlusion) {
+       const VkDeviceSize stride = vn_query_feedback_stride(state);
+       vn_cmd_xfb_before_transfer(commandBuffer);
+       VN_CMD_ENQUEUE(vkCmdFillBuffer, commandBuffer, state->fb_buf->buf_handle,
+@@ -4008,10 +4021,14 @@ vn_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
+                            VkQueryResultFlags flags)
+ {
+    const struct vn_query_pool *state = vn_query_pool_from_handle(queryPool);
+-   if (state->xfb_inline || state->emulated_statistics) {
++   if (state->xfb_inline || state->emulated_statistics || state->ordered_occlusion) {
+       if (!(flags & VK_QUERY_RESULT_WAIT_BIT)) {
+          struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+-         vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++         if (state->ordered_occlusion || state->emulated_statistics)
++            vn_ordered_copy_query_results(commandBuffer, state, firstQuery, queryCount,
++                                         dstBuffer, dstOffset, stride, flags);
++         else
++            vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+          return;
+       }
+       const VkDeviceSize src_stride = vn_query_feedback_stride(state);
+@@ -4236,7 +4253,8 @@ vn_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return;
+    }
+-   ++cmd->blend.active_queries;
++   if (vn_ordered_record_begin_query(commandBuffer, queryPool, query, flags))
++      return;
+    VN_CMD_ENQUEUE(vkCmdBeginQueryIndexedEXT, commandBuffer, queryPool, query,
+                   flags, index);
+ }
+diff --git a/src/virtio/vulkan/vn_command_buffer.h b/src/virtio/vulkan/vn_command_buffer.h
+index fed85c7..262cdf3 100644
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -113,6 +113,10 @@ struct vn_command_buffer_builder {
+    VkQueryPool ordered_query_pool;
+    uint32_t ordered_query;
+    VkQueryControlFlags ordered_query_flags;
++   bool ordered_query_inside;
++   bool ordered_query_open;
++   bool ordered_occlusion_finished;
++   struct vn_compute_statistics_batch *ordered_occlusion_batch;
+ };
+
+ struct vn_query_feedback_cmd;
+diff --git a/src/virtio/vulkan/vn_query_pool.c b/src/virtio/vulkan/vn_query_pool.c
+index 35940e2..4469b0f 100644
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -167,12 +167,19 @@ vn_CreateQueryPool(VkDevice device,
+    }
+
+    pool->xfb_inline = dev->xfb && pool->type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
++#ifdef VN_TESS_EXECUTION_BUILD
++   pool->ordered_occlusion = pool->type == VK_QUERY_TYPE_OCCLUSION &&
++      dev->compute_statistics && VN_DEBUG(TESS_EXECUTION) && VN_DEBUG(ORDERED_RECORD) &&
++      VN_DEBUG(ORDERED_SUBMIT) && VN_DEBUG(ORDERED_BATCH) && dev->has_sync2 &&
++      dev->base.vk.enabled_features.pipelineStatisticsQuery &&
++      dev->base.vk.enabled_features.drawIndirectFirstInstance;
++#endif
+    pool->emulated_statistics = statistics;
+    pool->statistics_stride = statistics ? slot_size : 0;
+    pool->statistics_prefix = prefix;
+-   if (pool->emulated_statistics)
++   if (pool->emulated_statistics || pool->ordered_occlusion)
+       pool->saturate_on_overflow = false;
+-   if (pool->xfb_inline || pool->emulated_statistics) {
++   if (pool->xfb_inline || pool->emulated_statistics || pool->ordered_occlusion) {
+       VkResult result = vn_query_feedback_buffer_init_once(dev, pool);
+       if (result == VK_SUCCESS && fragment)
+          result = vn_fragment_statistics_pool_init(dev, pool);
+@@ -463,11 +470,15 @@ vn_query_feedback_buffer_init_once(struct vn_device *dev,
+    }
+    const uint32_t fb_buf_size = slot_size * pool->query_count;
+    struct vn_feedback_buffer *fb_buf;
+-   result =
+-      vn_feedback_buffer_create(dev, fb_buf_size, pool->emulated_statistics ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0,
+-                                &pool->allocator, &fb_buf);
++   const VkBufferUsageFlags usage =
++      pool->emulated_statistics || pool->ordered_occlusion ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0;
++   if (usage && fb_buf_size > dev->physical_device->base.vk.properties.maxStorageBufferRange) {
++      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      goto out_unlock;
++   }
++   result = vn_feedback_buffer_create(dev, fb_buf_size, usage, &pool->allocator, &fb_buf);
+    if (result == VK_SUCCESS) {
+-      if (pool->xfb_inline || pool->emulated_statistics)
++      if (pool->xfb_inline || pool->emulated_statistics || pool->ordered_occlusion)
+          memset(fb_buf->data, 0, fb_buf_size);
+       pool->fb_buf = fb_buf;
+    }
+diff --git a/src/virtio/vulkan/vn_query_pool.h b/src/virtio/vulkan/vn_query_pool.h
+index 07cd810..c8a61fa 100644
+--- a/src/virtio/vulkan/vn_query_pool.h
++++ b/src/virtio/vulkan/vn_query_pool.h
+@@ -46,6 +46,7 @@ struct vn_query_pool {
+    uint32_t result_array_size;
+    bool saturate_on_overflow;
+    bool xfb_inline;
++   bool ordered_occlusion;
+    VkQueryPipelineStatisticFlags emulated_statistics;
+    VkDeviceSize statistics_stride;
+    VkDeviceSize statistics_prefix;

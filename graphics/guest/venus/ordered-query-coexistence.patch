@@ -1,0 +1,94 @@
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -56,7 +56,7 @@
+                           VkCommandTypeEXT opcode, bool track_state,
+                           VkCommandBuffer handles[2]);
+ static void
+-vn_ordered_record_flush_query(VkCommandBuffer handle);
++vn_ordered_record_flush_queries(VkCommandBuffer handle);
+ static void
+ vn_cmd_xfb_before_transfer(VkCommandBuffer handle);
+ static void
+@@ -129,8 +129,8 @@
+ #define VN_CMD_EMIT(cmd_name, commandBuffer, track_state, ...)               \
+    do {                                                                      \
+       vn_cmd_flush_xfb_order(commandBuffer);                                  \
+-      if (unlikely(vn_command_buffer_from_handle(commandBuffer)->builder.ordered_query_pool))       \
+-         vn_ordered_record_flush_query(commandBuffer);                                              \
++      if (unlikely(vn_command_buffer_from_handle(commandBuffer)->builder.ordered_record))       \
++         vn_ordered_record_flush_queries(commandBuffer);                                              \
+       VN_CMD_EMIT_RAW(cmd_name, commandBuffer, track_state, ##__VA_ARGS__);    \
+    } while (0)
+
+@@ -3922,7 +3922,7 @@
+    if (cmd->blend.active_queries)
+       --cmd->blend.active_queries;
+
+-   vn_ordered_record_flush_query(handle);
++   vn_ordered_record_flush_queries(handle);
+    vn_cmd_flush_xfb_order(handle);
+    if (xfb->active && !stream &&
+        vn_query_pool_from_handle(pool)->type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+@@ -3932,23 +3932,14 @@
+       xfb->pending_pool = pool;
+       xfb->query = query;
+       xfb->indexed = indexed;
+-   } else if (indexed && cmd->builder.ordered_query_pool != pool) {
++   } else if (indexed) {
+       VN_CMD_EMIT_RAW(vkCmdEndQueryIndexedEXT, handle, false, pool, query, stream);
+    } else {
+       VN_CMD_EMIT_RAW(vkCmdEndQuery, handle, false, pool, query);
+    }
+
+-   if (vn_ordered_range_query(state) && cmd->builder.ordered_query_pool == pool &&
+-       cmd->builder.ordered_query == query) {
+-      cmd->builder.ordered_query_open = false;
+-      if (cmd->builder.ordered_range_batch) {
+-         cmd->builder.ordered_range_finished = true;
+-         if (!cmd->builder.in_render_pass && !cmd->builder.xfb_suspending)
+-            vn_ordered_range_flush(handle);
+-         return;
+-      }
+-      cmd->builder.ordered_query_pool = VK_NULL_HANDLE;
+-   }
++   if (vn_ordered_range_end(handle, cmd, state, pool, query, stream))
++      return;
+
+    if (state->xfb_inline || state->ordered_occlusion)
+       vn_cmd_xfb_record_native_query(handle, cmd, state, query);
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -62,6 +62,20 @@
+  * - scrub ignored bits in VkCommandBufferBeginInfo
+  * - support asynchronization query optimization (query feedback)
+  */
++enum vn_ordered_query_kind {
++   VN_ORDERED_QUERY_OCCLUSION,
++   VN_ORDERED_QUERY_STREAM,
++   VN_ORDERED_QUERY_COUNT,
++};
++
++struct vn_ordered_query_scope {
++   VkQueryPool pool;
++   struct vn_compute_statistics_batch *batch;
++   uint32_t query;
++   VkQueryControlFlags flags;
++   bool inside, open, finished;
++};
++
+ struct vn_command_buffer_builder {
+    /* track the active legacy render pass */
+    const struct vn_render_pass *render_pass;
+@@ -108,11 +122,5 @@
+    const struct vn_pipeline *ordered_pipeline;
+-   VkQueryPool ordered_query_pool;
+-   uint32_t ordered_query;
+-   VkQueryControlFlags ordered_query_flags;
+-   bool ordered_query_inside;
+-   bool ordered_query_open;
+-   bool ordered_range_finished;
+-   struct vn_compute_statistics_batch *ordered_range_batch;
++   struct vn_ordered_query_scope ordered_queries[VN_ORDERED_QUERY_COUNT];
+ };
+
+ struct vn_query_feedback_cmd;

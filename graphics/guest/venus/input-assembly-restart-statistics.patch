@@ -1,0 +1,345 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -126,6 +126,14 @@
+   'venus_compute_statistics_shader',
+   input : 'compute-statistics.comp',
+   output : 'vn_compute_statistics.spv.h',
++  command : [bcn_glslc, '--target-env=vulkan1.1', '-O', '-mfmt=c', '-c',
++             '@INPUT@', '-o', '@OUTPUT@'],
++)
++
++statistics_restart_shader = custom_target(
++  'venus_statistics_restart_shader',
++  input : 'statistics-restart.comp',
++  output : 'vn_statistics_restart.spv.h',
+   command : [bcn_glslc, '--target-env=vulkan1.1', '-O', '-mfmt=c', '-c',
+              '@INPUT@', '-o', '@OUTPUT@'],
+ )
+@@ -172,7 +180,7 @@
+   'vn_renderer_internal.c',
+   'vn_renderer_util.c',
+ ) + [bcn_shaders, blend_transfer, blend_transfer_f32, blend_transfer_unorm, xfb_scatter,
+-     vertex_index_shader, vertex_restart_shader, vertex_indirect_shader, compute_statistics_shader]
++     vertex_index_shader, vertex_restart_shader, vertex_indirect_shader, compute_statistics_shader, statistics_restart_shader]
+
+ vn_incs = [
+   inc_include,
+diff --git a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -322,6 +322,8 @@
+    const bool simple = !(create_info->flags &
+       (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT));
+    buf->xfb_storage = simple && (usage & VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT);
++   buf->statistics_index = buf->xfb_storage && (usage & VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT) &&
++                           (usage & VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT);
+    buf->indirect_transfer_source = simple && (usage & VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT) &&
+                                  (usage & VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT);
+    if (simple && (usage & VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT))
+@@ -405,6 +407,8 @@
+       usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (dev->compute_statistics && (usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT))
+       usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++   if (dev->compute_statistics && (usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT))
++      usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (usage == info->usage)
+       return info;
+
+diff --git a/src/virtio/vulkan/vn_buffer.h b/src/virtio/vulkan/vn_buffer.h
+--- a/src/virtio/vulkan/vn_buffer.h
++++ b/src/virtio/vulkan/vn_buffer.h
+@@ -47,6 +47,7 @@
+    VkDeviceSize size;
+    bool xfb_storage;
+    bool indirect_transfer_source;
++   bool statistics_index;
+    VkBufferUsageFlags xfb_counter_usage;
+
+    struct {
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1579,7 +1579,7 @@
+       vn_CmdBindIndexBuffer2(commandBuffer, buffer, offset, VK_WHOLE_SIZE, indexType);
+       return;
+    }
+-   if (dev->vertex_replay)
++   if (dev->vertex_replay || dev->compute_statistics)
+       cmd->vertex_replay.index = (struct vn_vertex_replay_index) {
+          .buffer = buffer, .offset = offset, .type = indexType, .bound = true,
+       };
+@@ -1605,7 +1605,7 @@
+       if (VN_DEBUG(RESULT))
+          vn_log(dev->instance, "WINETONG_VENUS_NULL_INDEX type=%d", indexType);
+    }
+-   if (dev->vertex_replay)
++   if (dev->vertex_replay || dev->compute_statistics)
+       cmd->vertex_replay.index = (struct vn_vertex_replay_index) {
+          .buffer = buffer, .offset = offset, .size = size, .type = indexType, .bound = true, .sized = true,
+       };
+@@ -1971,7 +1971,7 @@
+
+ static bool
+ vn_cmd_assembly_state(const struct vn_command_buffer *cmd, bool indexed,
+-                      struct vn_statistics_draw *draw)
++                      struct vn_statistics_draw *draw, bool *restart)
+ {
+    const struct vn_command_buffer_builder *builder = &cmd->builder;
+    const struct vn_pipeline *pipeline = builder->assembly_pipeline;
+@@ -1979,9 +1979,7 @@
+       return false;
+
+    const struct vn_pipeline_assembly *assembly = &pipeline->assembly;
+-   const bool restart = assembly->dynamic_restart ? builder->dynamic_restart : assembly->restart;
+-   if (indexed && restart)
+-      return false;
++   *restart = indexed && (assembly->dynamic_restart ? builder->dynamic_restart : assembly->restart);
+
+    const VkPrimitiveTopology topology = assembly->dynamic_topology ?
+                                           builder->dynamic_topology : assembly->topology;
+@@ -1994,18 +1992,26 @@
+ }
+
+ static bool
+-vn_cmd_count_draw(struct vn_command_buffer *cmd, uint32_t vertices, uint32_t instances, bool indexed)
+-{
++vn_cmd_capture_restart(VkCommandBuffer handle, const struct vn_statistics_draw *metadata,
++                       uint32_t indices, uint32_t instances, uint32_t first_index);
++
++static bool
++vn_cmd_count_draw(VkCommandBuffer handle, uint32_t vertices, uint32_t instances, bool indexed, uint32_t first_index)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
+    struct vn_command_buffer_builder *builder = &cmd->builder;
+    if (!(builder->statistics_mask & VN_QUERY_STATISTICS_IA) || !vertices || !instances)
+       return true;
+
+-   struct vn_statistics_draw draw;
+-   if (!vn_cmd_assembly_state(cmd, indexed, &draw)) {
++   struct vn_statistics_draw draw = { .count_slot = UINT32_MAX };
++   bool restart;
++   if (!vn_cmd_assembly_state(cmd, indexed, &draw, &restart)) {
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return false;
+    }
+
++   if (restart)
++      return vn_cmd_capture_restart(handle, &draw, vertices, instances, first_index);
+    builder->ia_vertices += (uint64_t)vertices * instances;
+    if (vertices >= draw.first_primitive)
+       builder->ia_primitives += (uint64_t)(1 + (vertices - draw.first_primitive) / draw.primitive_step) * instances;
+@@ -2030,7 +2036,7 @@
+            uint32_t firstInstance)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+-   if (!vn_cmd_count_draw(cmd, vertexCount, instanceCount, false))
++   if (!vn_cmd_count_draw(commandBuffer, vertexCount, instanceCount, false, 0))
+       return;
+    if (unlikely(cmd->vertex_replay.pipeline)) {
+       struct vn_vertex_replay_draw draw = {
+@@ -2101,7 +2107,7 @@
+                   uint32_t firstInstance)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+-   if (!vn_cmd_count_draw(cmd, indexCount, instanceCount, true))
++   if (!vn_cmd_count_draw(commandBuffer, indexCount, instanceCount, true, firstIndex))
+       return;
+    if (unlikely(cmd->vertex_replay.pipeline)) {
+       struct vn_vertex_replay_draw draw = {
+@@ -2156,25 +2162,135 @@
+ }
+
+ static bool
++vn_cmd_can_capture_statistics(const struct vn_command_buffer *cmd)
++{
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   const uint32_t family = cmd->base.vk.pool->queue_family_index;
++   const VkQueueFlags queues = dev->physical_device->queue_family_properties[family].queueFamilyProperties.queueFlags;
++   return cmd->xfb.can_restart_rendering && !cmd->builder.is_simultaneous && (queues & VK_QUEUE_COMPUTE_BIT) &&
++          !(cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) &&
++          !cmd->xfb.active && !cmd->xfb.query_mask && !cmd->blend.active_queries && !cmd->blend.transform_feedback &&
++          !cmd->blend.pipeline;
++}
++
++static bool
++vn_cmd_statistics_index(const struct vn_command_buffer *cmd, struct vn_statistics_index *index)
++{
++   const struct vn_vertex_replay_index *binding = &cmd->vertex_replay.index;
++   if (!binding->bound)
++      return false;
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   const struct vk_properties *props = &dev->physical_device->base.vk.properties;
++   switch (binding->type) {
++   case VK_INDEX_TYPE_UINT8: index->push.index_size = 1; break;
++   case VK_INDEX_TYPE_UINT16: index->push.index_size = 2; break;
++   case VK_INDEX_TYPE_UINT32: index->push.index_size = 4; break;
++   default: return false;
++   }
++
++   const struct vn_buffer *source = vn_buffer_from_handle(binding->buffer);
++   if (!source || (binding->sized && !binding->size))
++      return true;
++   if (!source->statistics_index || binding->offset > source->size)
++      return false;
++
++   const VkDeviceSize available = source->size - binding->offset;
++   const VkDeviceSize size = binding->sized ? MIN2(available, binding->size) : available;
++   const VkDeviceSize alignment = MAX2(4, props->minStorageBufferOffsetAlignment);
++   const VkDeviceSize base = (binding->offset & ~(alignment - 1));
++   const VkDeviceSize bytes = binding->offset - base + size;
++   if (bytes > props->maxStorageBufferRange)
++      return false;
++
++   const VkDeviceSize max_range = MIN2(source->size - base, props->maxStorageBufferRange);
++   const VkDeviceSize range = MIN2(align64(bytes, 4), (max_range & ~(VkDeviceSize)3));
++   index->descriptor = (VkDescriptorBufferInfo) { binding->buffer, base, range };
++   index->tail_offset = base + range;
++   index->tail_size = bytes > range ? bytes - range : 0;
++   index->push.byte_offset = binding->offset - base;
++   index->push.index_count = size / index->push.index_size;
++   index->push.words = range / 4;
++   return true;
++}
++
++static void
++vn_cmd_scan_restart(VkCommandBuffer handle, struct vn_command_buffer *cmd,
++                    const struct vn_compute_statistics_batch *batch,
++                    const struct vn_statistics_index *index, uint32_t first, uint32_t count)
++{
++   if (index->tail_size) {
++      /* Copy the final partial word and define the unused high bytes. */
++      const VkDeviceSize tail = offsetof(struct vn_statistics_parameters, tail);
++      VN_CMD_ENQUEUE(vkCmdFillBuffer, handle, batch->buffer, tail, sizeof(uint32_t), 0);
++      vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                   VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
++      const VkBufferCopy copy = { .srcOffset = index->tail_offset,
++         .dstOffset = tail, .size = index->tail_size };
++      VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, index->descriptor.buffer, batch->buffer, 1, &copy);
++   }
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++   const struct vn_compute_statistics *state = dev->compute_statistics;
++   vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                                VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
++   VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_COMPUTE, state->restart_pipeline);
++   VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_COMPUTE, state->layout, 0, 1, &batch->set, 0, NULL);
++   struct vn_statistics_restart_push push = index->push;
++   push.first = first;
++   VN_CMD_ENQUEUE(vkCmdPushConstants, handle, state->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
++   VN_CMD_ENQUEUE(vkCmdDispatch, handle, count, 1, 1);
++   vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
++                                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
++   cmd->bcn.dirty = true;
++}
++
++static bool
++vn_cmd_capture_restart(VkCommandBuffer handle, const struct vn_statistics_draw *metadata,
++                       uint32_t indices, uint32_t instances, uint32_t first_index)
++{
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
++   struct vn_statistics_index index = { 0 };
++   if (!vn_cmd_can_capture_statistics(cmd) || !vn_cmd_statistics_index(cmd, &index)) {
++      vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return false;
++   }
++
++   const struct vn_query_pool *pool = vn_query_pool_from_handle(cmd->builder.statistics_pool);
++   struct vn_compute_statistics_batch *batch;
++   const VkResult result = vn_compute_statistics_batch(cmd, pool, true, &index, &batch);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->base.vk, result);
++      return false;
++   }
++   const uint32_t draw[] = { indices, instances, first_index, 0 };
++   VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
++   vn_cmd_xfb_before_transfer(handle);
++   VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, batch->buffer, 0, sizeof(draw), draw);
++   VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, batch->buffer, offsetof(struct vn_statistics_parameters, draws),
++                  sizeof(*metadata), metadata);
++   vn_cmd_scan_restart(handle, cmd, batch, &index, 0, 1);
++   batch->count = 1;
++   vn_cmd_xfb_restart_rendering(handle, &cmd->xfb);
++   return true;
++}
++
++static bool
+ vn_cmd_capture_assembly(VkCommandBuffer handle, const struct vn_xfb_indirect_draw *draw)
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(handle);
+    if (!(cmd->builder.statistics_mask & VN_QUERY_STATISTICS_IA) || !draw->count)
+       return true;
+
+-   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+-   const uint32_t family = cmd->base.vk.pool->queue_family_index;
+-   const VkQueueFlags queues = dev->physical_device->queue_family_properties[family].queueFamilyProperties.queueFlags;
+    const struct vn_buffer *source = vn_buffer_from_handle(draw->buffer);
+    const struct vn_buffer *count = vn_buffer_from_handle(draw->count_buffer);
+    const VkDeviceSize last = (VkDeviceSize)(draw->count - 1) * draw->stride;
+    const VkDeviceSize command_size =
+       draw->indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
+    struct vn_statistics_draw metadata;
+-   if (!cmd->xfb.can_restart_rendering || cmd->builder.is_simultaneous ||
+-       !(queues & VK_QUEUE_COMPUTE_BIT) || (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) ||
+-       cmd->xfb.active || cmd->xfb.query_mask || cmd->blend.active_queries || cmd->blend.transform_feedback ||
+-       cmd->blend.pipeline || !vn_cmd_assembly_state(cmd, draw->indexed, &metadata) ||
++   struct vn_statistics_index index = { 0 };
++   bool restart;
++   if (!vn_cmd_can_capture_statistics(cmd) || !vn_cmd_assembly_state(cmd, draw->indexed, &metadata, &restart) ||
++       (restart && !vn_cmd_statistics_index(cmd, &index)) ||
+        !source->indirect_transfer_source || draw->offset > source->size ||
+        last > source->size - draw->offset || command_size > source->size - draw->offset - last ||
+        (count && (!count->indirect_transfer_source || draw->count_offset > count->size ||
+@@ -2188,7 +2304,7 @@
+    vn_cmd_xfb_before_transfer(handle);
+    for (uint32_t recorded = 0; recorded < draw->count;) {
+       struct vn_compute_statistics_batch *batch;
+-      const VkResult result = vn_compute_statistics_batch(cmd, pool, true, &batch);
++      const VkResult result = vn_compute_statistics_batch(cmd, pool, true, restart ? &index : NULL, &batch);
+       if (result != VK_SUCCESS) {
+          vk_command_buffer_set_error(&cmd->base.vk, result);
+          return false;
+@@ -2203,7 +2319,7 @@
+          copies[i] = (VkBufferCopy) {
+             .srcOffset = draw->offset + (VkDeviceSize)(recorded + i) * draw->stride,
+             .dstOffset = (first + i) * sizeof(struct vn_compute_statistics_dispatch),
+-            .size = 2 * sizeof(uint32_t),
++            .size = (restart ? 3 : 2) * sizeof(uint32_t),
+          };
+          metadata.draw_index = recorded + i;
+          draws[i] = metadata;
+@@ -2212,13 +2328,15 @@
+       if (count) {
+          const VkBufferCopy copy = {
+             .srcOffset = draw->count_offset,
+-            .dstOffset = first * sizeof(struct vn_compute_statistics_dispatch) + 2 * sizeof(uint32_t),
++            .dstOffset = first * sizeof(struct vn_compute_statistics_dispatch) + 3 * sizeof(uint32_t),
+             .size = sizeof(uint32_t),
+          };
+          VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, draw->count_buffer, batch->buffer, 1, &copy);
+       }
+       const VkDeviceSize offset = offsetof(struct vn_statistics_parameters, draws) + first * sizeof(*draws);
+       VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, batch->buffer, offset, length * sizeof(*draws), draws);
++      if (restart)
++         vn_cmd_scan_restart(handle, cmd, batch, &index, first, length);
+       batch->count += length;
+       recorded += length;
+    }
+@@ -2342,7 +2460,7 @@
+
+    const struct vn_query_pool *pool = vn_query_pool_from_handle(cmd->builder.statistics_pool);
+    struct vn_compute_statistics_batch *batch;
+-   const VkResult result = vn_compute_statistics_batch(cmd, pool, false, &batch);
++   const VkResult result = vn_compute_statistics_batch(cmd, pool, false, NULL, &batch);
+    if (result != VK_SUCCESS)
+       return result;
+
+@@ -3169,7 +3287,7 @@
+                         first_word + 2 * (result->pool->result_array_size - 1),
+          .vertices_word = has_vertices ? first_word : UINT32_MAX,
+          .primitives_word = has_primitives ? first_word + 2 * has_vertices : UINT32_MAX,
+-         .count = batch->count,
++         .count = batch->count, .restart = batch->restart,
+       };
+       VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_COMPUTE,
+                      state->layout, 0, 1, &batch->set, 0, NULL);

@@ -1,0 +1,120 @@
+diff --git a/darwin/cpu/x86_64/gadgets/engine.S b/darwin/cpu/x86_64/gadgets/engine.S
+index 7b1b6da754dcd0318f95129d84831665cb522486..ea5ee756b58dfa9996ece1450f2c88fadbf1fe1f 100644
+--- a/darwin/cpu/x86_64/gadgets/engine.S
++++ b/darwin/cpu/x86_64/gadgets/engine.S
+@@ -110,3 +110,7 @@
+ #include "baked_tail.inc"
+ .purgem follow_block_link
+ 	gadget_region_end
++
++#ifdef __ELF__
++	.section .note.GNU-stack,"",%progbits
++#endif
+diff --git a/darwin/cpu/x86_64/gadgets/engine/common.inc b/darwin/cpu/x86_64/gadgets/engine/common.inc
+index f582d579206c06566c9ce2551e4b696cbd681a91..c61d0fed0b3c10c160ebbf1a74cd1a8ebd81b207 100644
+--- a/darwin/cpu/x86_64/gadgets/engine/common.inc
++++ b/darwin/cpu/x86_64/gadgets/engine/common.inc
+@@ -4,8 +4,6 @@
+ 
+ .arch armv8.2-a
+ 
+-#define CSYM(symbol) _##symbol
+-
+ _vcpu .req x20
+ _context .req x21
+ _stream .req x28
+@@ -20,7 +18,7 @@ _tlb .req x22
+ 	.set Lx86_simd_status_gadget, 0
+ 
+ .macro gadget name
+-	.globl CSYM(uml_x86_64_gadget_\name)
++	GADGET_GLOBAL(CSYM(uml_x86_64_gadget_\name))
+ 	.p2align 4
+ CSYM(uml_x86_64_gadget_\name):
+ 	.set Lx86_guest_memory_gadget, 0
+@@ -1538,7 +1536,7 @@ Lx86_indirect_follow\@:
+  *   out: w0 the event, x1 the instructions retired
+  */
+ .p2align 4
+-.globl CSYM(uml_x86_64_gadget_enter)
++GADGET_GLOBAL(CSYM(uml_x86_64_gadget_enter))
+ CSYM(uml_x86_64_gadget_enter):
+ 	gadget_host_frame_push UML_X86_64_FRAME_SLOTS
+ 	stp d8, d9, [sp, #(UML_X86_64_FRAME_VECTORS + 0x00)]
+diff --git a/darwin/cpu/x86_64/gadgets/engine/generate_baked.py b/darwin/cpu/x86_64/gadgets/engine/generate_baked.py
+index 1f7145800ca0e73a04814b1d4791e51e827db69f..73144130dd86c37ffbbbd232046714bf3bc8432f 100644
+--- a/darwin/cpu/x86_64/gadgets/engine/generate_baked.py
++++ b/darwin/cpu/x86_64/gadgets/engine/generate_baked.py
+@@ -128,9 +128,9 @@ class Out:
+         self.emit(f"gadget b_{name}")
+ 
+     def table(self, name, entries):
+-        self.emit("\t.pushsection __DATA,__const")
++        self.emit("\t.pushsection GADGET_SECTION_TABLE")
+         self.emit("\t.p2align 3")
+-        self.emit(f"\t.globl CSYM(uml_x86_64_baked_{name})")
++        self.emit(f"\tGADGET_GLOBAL(CSYM(uml_x86_64_baked_{name}))")
+         self.emit(f"CSYM(uml_x86_64_baked_{name}):")
+         for entry in entries:
+             self.emit(
+diff --git a/darwin/cpu/x86_64/gadgets/engine/region.inc b/darwin/cpu/x86_64/gadgets/engine/region.inc
+index f133669f213a65c071d102f93fb455371ba84f11..0f03568d4851f0b273c10989d2f286a91db28344 100644
+--- a/darwin/cpu/x86_64/gadgets/engine/region.inc
++++ b/darwin/cpu/x86_64/gadgets/engine/region.inc
+@@ -20,8 +20,21 @@
+  * island was new. Each slot then took 1 KiB beyond its group's phase and size,
+  * rounded up to a line. */
+ 
++#ifdef __ELF__
++#define CSYM(symbol) symbol
++#define GADGET_SECTION_BANK .text.uml_gadget.__x86_bank,"ax",%progbits
++#define GADGET_SECTION_COLD .text.uml_gadget.__x86_cold,"ax",%progbits
++#define GADGET_SECTION_TABLE .data.rel.ro.uml_x86_gadgets,"aw",%progbits
++#define GADGET_GLOBAL(name) .globl name; .hidden name
++#define GADGET_PRIVATE(name) GADGET_GLOBAL(name)
++#else
++#define CSYM(symbol) _##symbol
+ #define GADGET_SECTION_BANK __TEXT,__x86_bank,regular,pure_instructions
+ #define GADGET_SECTION_COLD __TEXT,__x86_cold,regular,pure_instructions
++#define GADGET_SECTION_TABLE __DATA,__const
++#define GADGET_GLOBAL(name) .globl name
++#define GADGET_PRIVATE(name) .private_extern name
++#endif
+ 
+ /* One row of the table: a group's phase and slot in the bank, then in the
+  * cold part. A group with no cold code has no cold slot. */
+@@ -104,16 +117,16 @@
+ 
+ /* The parts' offset-0 labels, which the order file names. The cold part's is
+  * also what a host sample of a cold path reads, its own labels being
+- * temporary. CSYM() is not defined until engine/common.inc. */
++ * temporary. */
+ .macro gadget_region_begin
+ 	.section GADGET_SECTION_BANK
+ 	.p2align 14
+-	.private_extern _uml_x86_64_gadget_region_bank
+-_uml_x86_64_gadget_region_bank:
++	GADGET_PRIVATE(CSYM(uml_x86_64_gadget_region_bank))
++CSYM(uml_x86_64_gadget_region_bank):
+ 	.pushsection GADGET_SECTION_COLD
+ 	.p2align 14
+-	.private_extern _uml_x86_64_gadget_cold_section_begin
+-_uml_x86_64_gadget_cold_section_begin:
++	GADGET_PRIVATE(CSYM(uml_x86_64_gadget_cold_section_begin))
++CSYM(uml_x86_64_gadget_cold_section_begin):
+ 	.popsection
+ .endm
+ 
+diff --git a/darwin/cpu/x86_64/gadgets/engine/x87_transcendental.inc b/darwin/cpu/x86_64/gadgets/engine/x87_transcendental.inc
+index 52a1555623d13399b3e5484f5621a415b10990a7..d82507a4866b3df5fe749c77085b8efd28eed46d 100644
+--- a/darwin/cpu/x86_64/gadgets/engine/x87_transcendental.inc
++++ b/darwin/cpu/x86_64/gadgets/engine/x87_transcendental.inc
+@@ -136,7 +136,7 @@ Lx86_x87_sincos_unreduced:
+ /* FPREM and FPREM1, whose helper sets C0 to C3: C2 for a partial remainder,
+  * else the quotient's low three bits in C0, C3 and C1. */
+ .macro x87_remainder name
+-	.globl CSYM(uml_x86_64_gadget_x87_\name\()_with_flags)
++	GADGET_GLOBAL(CSYM(uml_x86_64_gadget_x87_\name\()_with_flags))
+ 	.p2align 4
+ CSYM(uml_x86_64_gadget_x87_\name\()_with_flags):
+ 	sub sp, sp, #48

@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Fri, 20 Nov 2026 02:42:56 +0800
+Subject: [PATCH] um: expose orderly shutdown and restart through mconsole
+
+Queue the system poweroff or restart helper so a host can initiate the guest userspace shutdown sequence. The empty reply acknowledges the request. The existing halt and reboot commands retain their immediate semantics.
+---
+ arch/um/drivers/mconsole.h      |  2 ++
+ arch/um/drivers/mconsole_kern.c | 12 ++++++++++++
+ arch/um/drivers/mconsole_user.c |  2 ++
+ 3 files changed, 16 insertions(+)
+
+diff --git a/arch/um/drivers/mconsole.h b/arch/um/drivers/mconsole.h
+index ae489e643cd377f1d07f0336e2f36bbf8ec17d6b..b0c66d0a1fb9bb591503806dcadb66a0210b6c59 100644
+--- a/arch/um/drivers/mconsole.h
++++ b/arch/um/drivers/mconsole.h
+@@ -81,6 +81,8 @@ extern void mconsole_version(struct mc_request *req);
+ extern void mconsole_help(struct mc_request *req);
+ extern void mconsole_halt(struct mc_request *req);
+ extern void mconsole_reboot(struct mc_request *req);
++extern void mconsole_poweroff(struct mc_request *req);
++extern void mconsole_restart(struct mc_request *req);
+ extern void mconsole_config(struct mc_request *req);
+ extern void mconsole_remove(struct mc_request *req);
+ extern void mconsole_sysrq(struct mc_request *req);
+diff --git a/arch/um/drivers/mconsole_kern.c b/arch/um/drivers/mconsole_kern.c
+index 8ea8da2987580eab09eb6eb8ba042db5821115f6..54179b6aa9153dadf7b3a6539f670228d8604744 100644
+--- a/arch/um/drivers/mconsole_kern.c
++++ b/arch/um/drivers/mconsole_kern.c
+@@ -253,6 +253,18 @@ void mconsole_reboot(struct mc_request *req)
+ 	machine_restart(NULL);
+ }
+ 
++void mconsole_poweroff(struct mc_request *req)
++{
++	orderly_poweroff(false);
++	mconsole_reply(req, "", 0, 0);
++}
++
++void mconsole_restart(struct mc_request *req)
++{
++	orderly_reboot();
++	mconsole_reply(req, "", 0, 0);
++}
++
+ void mconsole_cad(struct mc_request *req)
+ {
+ 	mconsole_reply(req, "", 0, 0);
+diff --git a/arch/um/drivers/mconsole_user.c b/arch/um/drivers/mconsole_user.c
+index d55ae3ac7fde06c643eda8ad1d919ec54dc9628a..bd54f272ebca3ca297699601ef8c8bf800113862 100644
+--- a/arch/um/drivers/mconsole_user.c
++++ b/arch/um/drivers/mconsole_user.c
+@@ -22,6 +22,8 @@ static struct mconsole_command commands[] = {
+ 	{ "version", mconsole_version, MCONSOLE_PROC },
+ 	{ "halt", mconsole_halt, MCONSOLE_PROC },
+ 	{ "reboot", mconsole_reboot, MCONSOLE_PROC },
++	{ "poweroff", mconsole_poweroff, MCONSOLE_PROC },
++	{ "restart", mconsole_restart, MCONSOLE_PROC },
+ 	{ "config", mconsole_config, MCONSOLE_PROC },
+ 	{ "remove", mconsole_remove, MCONSOLE_PROC },
+ 	{ "sysrq", mconsole_sysrq, MCONSOLE_INTR },

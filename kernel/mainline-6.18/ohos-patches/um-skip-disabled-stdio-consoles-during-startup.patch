@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Fri, 20 Nov 2026 01:12:32 +0800
+Subject: [PATCH] um: skip disabled stdio consoles during startup
+
+The boot option con=none deliberately leaves lines disabled. Fresh lines have no channels or registered tty devices. Skip these lines during stdio initialization so setup_one_line does not report a failure for each of them. Keep errors for invalid channel configurations.
+---
+ arch/um/drivers/stdio_console.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/um/drivers/stdio_console.c b/arch/um/drivers/stdio_console.c
+index e02003d1da828ef6cf781f0d613eb1fa381ab2f5..585983bf3f1c88fa70f01973cb4cff37b23bfad7 100644
+--- a/arch/um/drivers/stdio_console.c
++++ b/arch/um/drivers/stdio_console.c
+@@ -162,6 +162,9 @@ static int stdio_init(void)
+ 			s = def_conf;
+ 		if (!s)
+ 			s = i ? CONFIG_CON_CHAN : CONFIG_CON_ZERO_CHAN;
++		/* An explicitly disabled console has no channel to set up. */
++		if (!strcmp(s, "none"))
++			continue;
+ 		if (setup_one_line(vts, i, s, &opts, &error))
+ 			printk(KERN_ERR "setup_one_line failed for "
+ 			       "device %d : %s\n", i, error);

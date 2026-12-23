@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Thu, 19 Nov 2026 21:19:30 +0800
+Subject: [PATCH] um: continue initrd reads after a positive short pread
+
+---
+ arch/um/kernel/load_file.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/um/kernel/load_file.c b/arch/um/kernel/load_file.c
+index bb2e5c4c756c28dae4193e7974a83aff98e47b94..c058374819d30eb92777ee9e6558d539cdc15bbb 100644
+--- a/arch/um/kernel/load_file.c
++++ b/arch/um/kernel/load_file.c
+@@ -27,14 +27,14 @@ static int __init __uml_load_file(const char *filename, void *buf,
+ 		int n = os_pread_file(fd, (char *)buf + completed, chunk,
+ 				      offset + completed);
+ 
+-		if (n != chunk) {
++		if (n <= 0) {
+ 			printk(KERN_ERR
+ 			       "Read of %d bytes at %llu from '%s' failed, err = %d\n",
+ 			       chunk, offset + completed, filename, -n);
+ 			os_close_file(fd);
+ 			return -1;
+ 		}
+-		completed += chunk;
++		completed += n;
+ 	}
+ 
+ 	os_close_file(fd);

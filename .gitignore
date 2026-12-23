@@ -1,0 +1,29 @@
+# Reference material and the research report live outside version control.
+.temp/
+.superpowers/
+
+# Local source replays, tool caches and build output.
+.build/
+
+# HarmonyOS build caches and local runtime state.
+.hvigor/
+app/.env
+app/.certs/
+app/.local/
+app/.hvigor/
+app/oh_modules/
+app/build/
+app/entry/build/
+app/entry/.cxx/
+app/entry/.preview/
+app/entry/oh_modules/
+
+# Build products.
+*.hap
+*.app
+
+.claude
+
+__pycache__
+
+docs/superpowers

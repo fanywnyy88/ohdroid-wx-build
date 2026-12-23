@@ -1,0 +1,38 @@
+--- a/ulix/entry/src/main/cpp/napi_session.cpp
++++ b/ulix/entry/src/main/cpp/napi_session.cpp
+@@ -7,9 +7,10 @@
+ #include <string>
+ #include <sys/stat.h>
++#include <unistd.h>
+ #include <vector>
+
+ namespace {
+
+-constexpr const char *DiskName = "ulix-debian.img";
++constexpr const char *DiskName = "ulix-wayland-probe.img";
+-constexpr std::uint64_t DiskSize = std::uint64_t{ULIX_DISK_SIZE_MIB} << 20;
++constexpr std::uint64_t DiskSize = 1536ULL << 20;
+ constexpr std::uint64_t GuestMemoryMin = 512ULL << 20;
+@@ -47,6 +48,6 @@
+ }
+
+-[[clang::no_destroy]] NativeFrontend frontend({"ULIX_GUEST_READY", {
+-    "ULIX_XFCE_STARTING", "ULIX_XFCE_READY", "ULIX_XFCE_START_FAILED", "ULIX_XFCE_ENDED",
++[[clang::no_destroy]] NativeFrontend frontend({"UML_WAYLAND_WESTON_READY", {
++    "ULIX_XFCE_STARTING", "UML_WAYLAND_WESTON_READY", "ULIX_XFCE_START_FAILED", "ULIX_XFCE_ENDED",
+ }});
+
+@@ -92,4 +93,13 @@
+     for (const auto &argument : guestArgs)
+         guestArgv.push_back(argument.c_str());
++
++    // Each diagnostic process boots the probe seed and owns no product disk.
++    static bool probeDiskPrepared = false;
++    if (!probeDiskPrepared) {
++        const std::string probeDisk = files + "/" + DiskName;
++        if (unlink(probeDisk.c_str()) != 0 && errno != ENOENT)
++            return Number(env, -errno);
++        probeDiskPrepared = true;
++    }
+
+     return Number(env, frontend.Start(cache, true, static_cast<std::uint32_t>(width),

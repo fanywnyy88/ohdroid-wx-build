@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) buffer Replay {
+    uint vertex_count;
+    uint instance_count;
+    uint vertex_offset;
+    uint first_instance;
+    uint indexed;
+    uint restart_indices;
+    uint capture_base;
+    uint draw_index;
+    uint base_instance;
+    uint shared_capture;
+    uint instance_capture_base;
+    uint scratch[];
+};
+
+layout(push_constant) uniform Control {
+    uint raw;
+    uint fetch;
+    uint replay;
+    uint indirect;
+    uint marker;
+    uint emit_indices;
+    uint instance_capture;
+} control;
+
+void main()
+{
+    uint ordinal = gl_GlobalInvocationID.x;
+    if (ordinal >= vertex_count)
+        return;
+
+    // The capture returns VertexIndex after vertexOffset. Undo the addition
+    // before detecting the restart index, retaining its original bit pattern.
+    uint index = scratch[control.raw + ordinal] - vertex_offset;
+    bool restart = index == control.marker;
+    uint fallback = control.indirect + 5;
+    if (control.emit_indices == 0) {
+        if (!restart)
+            atomicMin(scratch[fallback], index);
+        return;
+    }
+
+    uint safe_index = scratch[fallback];
+    scratch[control.fetch + ordinal] = restart ? safe_index : index;
+    scratch[control.replay + ordinal] = restart ? 0xffffffffu : ordinal;
+    if (ordinal == 0) {
+        scratch[control.indirect + 0] = safe_index == 0xffffffffu ? 0 : vertex_count;
+        scratch[control.indirect + 1] = shared_capture != 0 ? 1 : instance_count;
+        scratch[control.indirect + 2] = 0;
+        scratch[control.indirect + 3] = vertex_offset;
+        scratch[control.indirect + 4] = shared_capture != 0 ? 0 : first_instance;
+        if (safe_index == 0xffffffffu && control.instance_capture != 0)
+            scratch[control.instance_capture] = 0;
+    }
+}

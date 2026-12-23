@@ -1,0 +1,37 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -eu
+
+probes=/usr/local/libexec/winetong-gpu-smoke
+logs=$(mktemp -d)
+trap 'rm -r -- "$logs"' EXIT
+
+# Let the host switch from the launcher to the live desktop Surface.
+sleep 18
+if timeout 8 xdpyinfo -queryExtensions >"$logs/extensions" 2>&1; then
+    for extension in DRI3 Present; do
+        if grep -Eq "^[[:space:]]*$extension([[:space:]]|$)" "$logs/extensions"; then
+            printf 'WINETONG_GPU_X11_EXTENSION %s\n' "$extension"
+        fi
+    done
+fi
+
+status=0
+timeout 12 "$probes/glxinfo" -B >"$logs/glxinfo" 2>&1 || status=$?
+printf 'WINETONG_GPU_X11_GLXINFO status=%d %s\n' "$status" \
+    "$(grep -E '^(direct rendering:|OpenGL renderer string:)' "$logs/glxinfo" | paste -sd ' ' -)"
+
+printf 'WINETONG_GPU_X11_START glxgears\n'
+status=0
+timeout -k 5 24 stdbuf -oL "$probes/glxgears" -info -geometry 480x360+100+100 \
+    >"$logs/glxgears" 2>&1 || status=$?
+printf 'WINETONG_GPU_X11_RESULT glxgears status=%d %s\n' "$status" \
+    "$(grep -E 'frames in .* seconds|GL_RENDERER' "$logs/glxgears" | tail -n 4 | paste -sd ' ' -)"
+
+printf 'WINETONG_GPU_X11_START vkcube\n'
+status=0
+timeout -k 5 100 env VK_DRIVER_FILES="$probes/virtio_icd.json" LD_LIBRARY_PATH="$probes" \
+    stdbuf -oL "$probes/vkcube" --wsi xcb --width 500 --height 420 --c 900 \
+    >"$logs/vkcube" 2>&1 || status=$?
+printf 'WINETONG_GPU_X11_RESULT vkcube status=%d %s\n' "$status" \
+    "$(tail -c 600 "$logs/vkcube" | tr '\n' ' ')"

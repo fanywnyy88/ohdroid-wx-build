@@ -1,0 +1,59 @@
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -3526,8 +3526,9 @@
+            ((const VkBaseInStructure *)stage->pNext)->pNext)))
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+    for (uint32_t i = 0; i < info->stageCount; ++i) {
+-      if (info->pStages[i].stage != VK_SHADER_STAGE_VERTEX_BIT &&
+-          info->pStages[i].stage != VK_SHADER_STAGE_FRAGMENT_BIT)
++      const VkShaderStageFlagBits bit = info->pStages[i].stage;
++      if (bit != VK_SHADER_STAGE_VERTEX_BIT && bit != VK_SHADER_STAGE_FRAGMENT_BIT &&
++          !(optional && bit == VK_SHADER_STAGE_GEOMETRY_BIT))
+          return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+
+@@ -3588,7 +3589,7 @@
+       result = vn_create_compute_pipelines(device, cache, 1, &replay, NULL, &compute, true);
+    }
+    if (result == VK_SUCCESS) {
+-      VkPipelineShaderStageCreateInfo stages[2];
++      STACK_ARRAY(VkPipelineShaderStageCreateInfo, stages, info->stageCount);
+       typed_memcpy(stages, info->pStages, info->stageCount);
+       stages[vertex_index].pNext = NULL;
+       stages[vertex_index].module = vertex_module;
+@@ -3599,6 +3600,7 @@
+       if (result == VK_SUCCESS && counted)
+          vn_pipeline_create_fragment_statistics(dev, cache, &native, allocator,
+                                                 vn_pipeline_from_handle(*pipelines));
++      STACK_ARRAY_FINISH(stages);
+    }
+
+    vn_destroy_shader_module(dev, vertex_module, alloc);
+@@ -3641,7 +3643,7 @@
+ {
+    if (!dev->vertex_replay || !dev->base.vk.enabled_features.pipelineStatisticsQuery ||
+        pipeline->vertex_replay.compute || pipeline->viewport || pipeline->xfb ||
+-       pipeline->blend_render || !pipeline->assembly.vertex_only)
++       pipeline->blend_render || !pipeline->assembly.valid || pipeline->assembly.has_tessellation)
+       return;
+
+    for (uint32_t i = 0; i < info->stageCount; ++i) {
+@@ -3725,13 +3727,16 @@
+       const VkPipelineRasterizationStateStreamCreateInfoEXT *stream =
+          vk_find_struct_const(info->pRasterizationState->pNext, PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT);
+       const VkShaderModuleCreateInfo code = vn_pipeline_stage_code(last);
++      /* DXVK declares distance capabilities even when its selected stage
++       * exports only Position and user varyings. */
++      const uint32_t distances = vn_shader_output_distances(&code, last->stage, last->pName);
+       assembly->clipping_input = (assembly->primitive_output || assembly->vertex_only) &&
+-                                 !vn_shader_has_cull_distance(&code) &&
++                                 !(distances & VN_GEOMETRY_OUTPUT_CULL_DISTANCE) &&
+                                  (!stream || stream->rasterizationStream == 0);
+       assembly->rasterizer_discard = info->pRasterizationState->rasterizerDiscardEnable;
+       assembly->clipping_vertices = vn_xfb_primitive_vertices(&code, last->stage, last->pName);
+       assembly->clipping_output = assembly->primitive_output && assembly->clipping_input &&
+-                                  !vn_shader_has_clip_distance(&code) &&
++                                  !(distances & VN_GEOMETRY_OUTPUT_CLIP_DISTANCE) &&
+                                   (assembly->vertex_only || assembly->clipping_vertices);
+       const VkPipelineRasterizationDepthClipStateCreateInfoEXT *depth_clip =
+          vk_find_struct_const(info->pRasterizationState->pNext, PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT);

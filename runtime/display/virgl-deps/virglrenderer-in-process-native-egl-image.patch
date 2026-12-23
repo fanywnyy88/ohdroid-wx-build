@@ -1,0 +1,186 @@
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+index 097b16e..5d20ae7 100644
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -187,6 +187,17 @@ struct virgl_renderer_image_memory {
+    uint32_t row_pitch;
+ };
+ 
++struct virgl_renderer_gl_image_info {
++   uint32_t resource_id, format, width, height;
++   uint32_t stride, offset;
++};
++
++struct virgl_renderer_gl_image {
++   void *image;
++   void *lease;
++   void (*release)(void *lease);
++};
++
+ /* Configured for the lifetime of a same-process renderer. Exported FDs belong
+  * to the caller. The image callbacks are optional and form one allocator. */
+ struct virgl_renderer_native_memory {
+@@ -204,6 +215,9 @@ struct virgl_renderer_native_memory {
+    /* Acquires a lease to the NativeBuffer registered for this Virtio resource. */
+    bool (*acquire_image)(void *data, void *device, uint32_t resource_id, uint32_t format,
+                          uint32_t width, uint32_t height, struct virgl_renderer_image_memory *result);
++   /* Retains the native allocation until vrend deletes its GL texture. */
++   bool (*acquire_gl_image)(void *data, const struct virgl_renderer_gl_image_info *info,
++                            struct virgl_renderer_gl_image *result);
+ };
+ 
+ VIRGL_EXPORT void
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index aeb7284..d9bc857 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -58,6 +58,7 @@
+ #include "virgl_util.h"
+ 
+ #include "virgl_hw.h"
++#include "virgl_native_memory.h"
+ #include "virgl_resource.h"
+ #include "virglrenderer.h"
+ #include "virgl_protocol.h"
+@@ -9031,6 +9032,9 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+       glDeleteMemoryObjectsEXT(1, &res->memobj);
+    }
+ 
++   if (res->native_gl_image.release)
++      res->native_gl_image.release(res->native_gl_image.lease);
++
+ #ifdef ENABLE_GBM
+    if (res->egl_image) {
+       virgl_egl_image_destroy(egl, res->egl_image);
+@@ -13280,22 +13284,20 @@ void vrend_renderer_attach_res_ctx(struct vrend_context *ctx,
+ void vrend_renderer_detach_res_ctx(struct vrend_context *ctx,
+                                    struct virgl_resource *res)
+ {
+-   if (!res->pipe_resource) {
+-      if (ctx->untyped_resource_cache == res) {
+-         ctx->untyped_resource_cache = NULL;
+-      } else {
+-         struct vrend_untyped_resource *untyped =
+-            vrend_renderer_find_untyped_resource(ctx, res->res_id);
+-         if (untyped) {
+-            list_del(&untyped->head);
+-            free(untyped);
+-         }
++   /* Another GL context may have typed this resource since attachment. */
++   if (ctx->untyped_resource_cache == res) {
++      ctx->untyped_resource_cache = NULL;
++   } else {
++      struct vrend_untyped_resource *untyped =
++         vrend_renderer_find_untyped_resource(ctx, res->res_id);
++      if (untyped) {
++         list_del(&untyped->head);
++         free(untyped);
+       }
+-
+-      return;
+    }
+ 
+-   vrend_ctx_resource_remove(ctx->res_hash, res->res_id);
++   if (res->pipe_resource)
++      vrend_ctx_resource_remove(ctx->res_hash, res->res_id);
+ }
+ 
+ struct vrend_resource *vrend_renderer_ctx_res_lookup(struct vrend_context *ctx, int res_handle)
+@@ -13561,6 +13563,53 @@ struct pipe_resource *vrend_get_blob_pipe(struct vrend_context *ctx, uint64_t bl
+    return NULL;
+ }
+ 
++static struct pipe_resource *
++vrend_import_native_gl_image(uint32_t res_id,
++                             const struct vrend_renderer_resource_set_type_args *args,
++                             const struct vrend_renderer_resource_create_args *create_args)
++{
++   const struct virgl_renderer_native_memory *memory = virgl_native_memory;
++   /* Both linear (0) and unspecified modifiers use the registered layout. */
++   if (args->plane_count != 1 ||
++       (args->modifier != 0 && args->modifier != DRM_FORMAT_MOD_INVALID) ||
++       !memory || !memory->acquire_gl_image)
++      return NULL;
++
++   const struct virgl_renderer_gl_image_info info = {
++      .resource_id = res_id,
++      .format = args->format,
++      .width = args->width,
++      .height = args->height,
++      .stride = args->plane_strides[0],
++      .offset = args->plane_offsets[0],
++   };
++   struct virgl_renderer_gl_image image = { 0 };
++   if (!memory->acquire_gl_image(memory->image_export_data, &info, &image))
++      return NULL;
++   if (!image.release)
++      return NULL;
++   if (!image.image) {
++      image.release(image.lease);
++      return NULL;
++   }
++
++   struct vrend_resource *gr = (struct vrend_resource *)
++      vrend_renderer_resource_create(create_args, image.image, NULL);
++   if (!gr) {
++      image.release(image.lease);
++      return NULL;
++   }
++   /* EGLImage already supplies the native channel order. */
++   gr->native_gl_image = image;
++   GLenum error = glGetError();
++   if (error != GL_NO_ERROR) {
++      virgl_error("native EGL image texture binding failed: 0x%x\n", error);
++      vrend_renderer_resource_destroy(gr);
++      return NULL;
++   }
++   return &gr->base;
++}
++
+ int
+ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+                                       uint32_t res_id,
+@@ -13609,9 +13658,15 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+ #ifdef ENABLE_METAL
+       /* An Apple host has no dma-buf: a blob another context exported arrives
+        * as an anonymous shared-memory file. */
+       if (res->fd_type != VIRGL_RESOURCE_FD_SHM)
+          return EINVAL;
+ #else
++      if (res->fd_type == VIRGL_RESOURCE_FD_NATIVE_BUFFER) {
++         res->pipe_resource = vrend_import_native_gl_image(res_id, args, &create_args);
++         if (!res->pipe_resource)
++            return EINVAL;
++         goto attach;
++      }
+       if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF)
+          return EINVAL;
+ #endif
+@@ -13708,6 +13763,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+       res->pipe_resource = &gr->base;
+    }
+ 
++attach:
+    vrend_ctx_resource_insert(ctx->res_hash,
+                              res->res_id,
+                              (struct vrend_resource *)res->pipe_resource);
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index 8b59c2f..d421b7f 100644
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -38,6 +38,7 @@
+ #define VIRGL_GBM_MAX_PLANES 4
+ #endif
+ #include "virgl_hw.h"
++#include "virglrenderer.h"
+ #include <epoxy/gl.h>
+ #ifdef WIN32
+ #include <d3d11.h>
+@@ -103,6 +104,7 @@ struct vrend_resource {
+    uint32_t num_iovs;
+    uint64_t mipmap_offsets[VR_MAX_TEXTURE_2D_LEVELS];
+    void *gbm_bo, *egl_image;
++   struct virgl_renderer_gl_image native_gl_image;
+    void *aux_plane_egl_image[VIRGL_GBM_MAX_PLANES];
+    bool gbm_direct_transfer;
+ #ifdef WIN32

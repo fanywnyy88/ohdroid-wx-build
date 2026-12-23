@@ -1,0 +1,839 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Thu, 19 Nov 2026 21:19:30 +0800
+Subject: [PATCH] um: provide the OHOS ELF entry and POSIX descriptor adapters
+
+---
+ arch/um/kernel/mem.c       |   2 +
+ arch/um/kernel/um_arch.c   |   2 +
+ arch/um/os-OHOS/Makefile   |   4 +-
+ arch/um/os-OHOS/file.c     | 430 +++++++++++++++++++++++++++++++++++++
+ arch/um/os-OHOS/internal.h |  11 +
+ arch/um/os-OHOS/main.c     |  45 ++++
+ arch/um/os-OHOS/umid.c     |  64 ++++++
+ arch/um/os-OHOS/util.c     | 197 +++++++++++++++++
+ 8 files changed, 753 insertions(+), 2 deletions(-)
+ create mode 100644 arch/um/os-OHOS/file.c
+ create mode 100644 arch/um/os-OHOS/internal.h
+ create mode 100644 arch/um/os-OHOS/main.c
+ create mode 100644 arch/um/os-OHOS/umid.c
+ create mode 100644 arch/um/os-OHOS/util.c
+
+diff --git a/arch/um/kernel/mem.c b/arch/um/kernel/mem.c
+index b738d43898085bccf05a118af6426a9737e5159a..2888cb7641875b2818c6c18ece0e7ec81253c36f 100644
+--- a/arch/um/kernel/mem.c
++++ b/arch/um/kernel/mem.c
+@@ -71,7 +71,9 @@ void __init arch_mm_preinit(void)
+ 	/* Map in the area just after the brk now that kmalloc is about
+ 	 * to be turned on.
+ 	 */
++#ifndef UML_HOST_OHOS
+ 	brk_end = (unsigned long) UML_ROUND_UP(sbrk(0));
++#endif
+ #ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * The physical-memory alias is MAP_SHARED and must start on a native
+diff --git a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
+index fb8fabd56203ee10ceb6d06edf6b6521c45431aa..405afdcb24420322d0975ab804b882ee2f57260f 100644
+--- a/arch/um/kernel/um_arch.c
++++ b/arch/um/kernel/um_arch.c
+@@ -636,7 +636,9 @@ int __init __no_stack_protector linux_main(int argc, char **argv, char **envp)
+ 	get_host_cpu_features(parse_host_cpu_flags, parse_cache_line);
+ #endif
+ 
++#ifndef UML_HOST_OHOS
+ 	brk_start = (unsigned long) sbrk(0);
++#endif
+ #ifdef UML_HOST_EMBEDDED
+ 	/* libSystem's brk is unrelated to the embedded high-address ELF. */
+ 	brk_start = UML_ROUND_UP((unsigned long)&_end);
+diff --git a/arch/um/os-OHOS/Makefile b/arch/um/os-OHOS/Makefile
+index ed6d47006d3711062d77fd6824f113da50ba0200..32d9d542b8296f27262f76c6d23549c1eb674955 100644
+--- a/arch/um/os-OHOS/Makefile
++++ b/arch/um/os-OHOS/Makefile
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+-obj-y := clock.o memory.o fault_context.o start_up.o
+-USER_OBJS := clock.o memory.o fault_context.o start_up.o
++obj-y := clock.o file.o main.o memory.o fault_context.o start_up.o umid.o util.o
++USER_OBJS := $(obj-y)
+ 
+ include $(srctree)/arch/um/scripts/Makefile.rules
+diff --git a/arch/um/os-OHOS/file.c b/arch/um/os-OHOS/file.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..10a797e90780a0e6e07a2ee0f0ae2dd34c4fbebe
+--- /dev/null
++++ b/arch/um/os-OHOS/file.c
+@@ -0,0 +1,430 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Adapted from Kernarium 538de0dddaa0af5779bfbf7bb8e12e0938c3389a,
++ * replayed Linux source arch/um/os-Darwin/file.c.
++ */
++
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/eventfd.h>
++#include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <sys/un.h>
++#include <unistd.h>
++#include <os.h>
++
++static void copy_stat(struct uml_stat *out, const struct stat *st)
++{
++	*out = (struct uml_stat) {
++		.ust_dev = st->st_dev,
++		.ust_ino = st->st_ino,
++		.ust_mode = st->st_mode,
++		.ust_nlink = st->st_nlink,
++		.ust_uid = st->st_uid,
++		.ust_gid = st->st_gid,
++		.ust_size = st->st_size,
++		.ust_blksize = st->st_blksize,
++		.ust_blocks = st->st_blocks,
++		.ust_atime = st->st_atim.tv_sec,
++		.ust_mtime = st->st_mtim.tv_sec,
++		.ust_ctime = st->st_ctim.tv_sec,
++	};
++}
++
++int os_stat_fd(int fd, struct uml_stat *out)
++{
++	struct stat st;
++	int result;
++
++	CATCH_EINTR(result = fstat(fd, &st));
++	if (result < 0)
++		return -errno;
++	if (out)
++		copy_stat(out, &st);
++	return 0;
++}
++
++int os_stat_file(const char *path, struct uml_stat *out)
++{
++	struct stat st;
++	int result;
++
++	CATCH_EINTR(result = stat(path, &st));
++	if (result < 0)
++		return -errno;
++	if (out)
++		copy_stat(out, &st);
++	return 0;
++}
++
++int os_access(const char *path, int mode)
++{
++	int host_mode = (mode & OS_ACC_R_OK ? R_OK : 0) |
++			(mode & OS_ACC_W_OK ? W_OK : 0) |
++			(mode & OS_ACC_X_OK ? X_OK : 0);
++
++	return access(path, host_mode) < 0 ? -errno : 0;
++}
++
++int os_ioctl_generic(int fd, unsigned int command, unsigned long argument)
++{
++	int result = ioctl(fd, command, (void *)argument);
++
++	return result < 0 ? -errno : result;
++}
++
++int os_open_file(const char *path, struct openflags flags, int mode)
++{
++	int access_mode = flags.r && flags.w ? O_RDWR :
++			  flags.w ? O_WRONLY : O_RDONLY;
++	int host_flags = access_mode | (flags.s ? O_SYNC : 0) |
++			 (flags.c ? O_CREAT : 0) | (flags.t ? O_TRUNC : 0) |
++			 (flags.e ? O_EXCL : 0) | (flags.a ? O_APPEND : 0) |
++			 (flags.cl ? O_CLOEXEC : 0);
++	int fd;
++
++	CATCH_EINTR(fd = open(path, host_flags, mode));
++	return fd < 0 ? -errno : fd;
++}
++
++int os_dup_file(int fd)
++{
++	int result = dup(fd);
++
++	return result < 0 ? -errno : result;
++}
++
++void os_close_file(int fd)
++{
++	if (fd >= 0)
++		close(fd);
++}
++
++int os_seek_file(int fd, unsigned long long offset)
++{
++	if (offset > LLONG_MAX)
++		return -EOVERFLOW;
++	return lseek(fd, (off_t)offset, SEEK_SET) < 0 ? -errno : 0;
++}
++
++int os_read_file(int fd, void *buffer, int length)
++{
++	ssize_t result;
++
++	if (length < 0)
++		return -EINVAL;
++	result = read(fd, buffer, length);
++	return result < 0 ? -errno : (int)result;
++}
++
++int os_write_file(int fd, const void *buffer, int length)
++{
++	ssize_t result;
++
++	if (length < 0)
++		return -EINVAL;
++	result = write(fd, buffer, length);
++	return result < 0 ? -errno : (int)result;
++}
++
++int os_pread_file(int fd, void *buffer, int length, unsigned long long offset)
++{
++	ssize_t result;
++
++	if (length < 0)
++		return -EINVAL;
++	if (offset > LLONG_MAX)
++		return -EOVERFLOW;
++	CATCH_EINTR(result = pread(fd, buffer, length, (off_t)offset));
++	return result < 0 ? -errno : (int)result;
++}
++
++int os_pwrite_file(int fd, const void *buffer, int length,
++		   unsigned long long offset)
++{
++	ssize_t result;
++
++	if (length < 0)
++		return -EINVAL;
++	if (offset > LLONG_MAX)
++		return -EOVERFLOW;
++	result = pwrite(fd, buffer, length, (off_t)offset);
++	return result < 0 ? -errno : (int)result;
++}
++
++int os_error_is_would_block(int error)
++{
++	return error == -EAGAIN || error == -EWOULDBLOCK;
++}
++
++int os_error_is_disconnect(int error)
++{
++	return error == -EPIPE || error == -ECONNRESET || error == -ENOTCONN;
++}
++
++int os_sync_file(int fd)
++{
++	return fsync(fd) < 0 ? -errno : 0;
++}
++
++int os_file_size(const char *path, unsigned long long *size)
++{
++	struct uml_stat st;
++	int error = os_stat_file(path, &st);
++
++	if (error)
++		return error;
++	*size = st.ust_size;
++	return 0;
++}
++
++int os_file_mode(const char *path, struct openflags *mode)
++{
++	*mode = OPENFLAGS();
++	if (access(path, R_OK) == 0)
++		*mode = of_read(*mode);
++	else if (errno != EACCES)
++		return -errno;
++	if (access(path, W_OK) == 0)
++		*mode = of_write(*mode);
++	else if (errno != EACCES)
++		return -errno;
++	return 0;
++}
++
++int os_file_type(char *path)
++{
++	struct stat st;
++	int result;
++
++	CATCH_EINTR(result = lstat(path, &st));
++	if (result < 0)
++		return -errno;
++	if (S_ISDIR(st.st_mode))
++		return OS_TYPE_DIR;
++	if (S_ISLNK(st.st_mode))
++		return OS_TYPE_SYMLINK;
++	if (S_ISCHR(st.st_mode))
++		return OS_TYPE_CHARDEV;
++	if (S_ISBLK(st.st_mode))
++		return OS_TYPE_BLOCKDEV;
++	if (S_ISFIFO(st.st_mode))
++		return OS_TYPE_FIFO;
++	if (S_ISSOCK(st.st_mode))
++		return OS_TYPE_SOCK;
++	return OS_TYPE_FILE;
++}
++
++int os_set_exec_close(int fd)
++{
++	return fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ? -errno : 0;
++}
++
++int os_set_fd_block(int fd, int blocking)
++{
++	int flags = fcntl(fd, F_GETFL);
++
++	if (flags < 0)
++		return -errno;
++	flags = blocking ? flags & ~O_NONBLOCK : flags | O_NONBLOCK;
++	return fcntl(fd, F_SETFL, flags) < 0 ? -errno : 0;
++}
++
++int os_pipe(int *fds, int stream, int close_on_exec)
++{
++	int type = stream ? SOCK_STREAM : SOCK_DGRAM;
++
++	if (close_on_exec)
++		type |= SOCK_CLOEXEC;
++	return socketpair(AF_UNIX, type, 0, fds) < 0 ? -errno : 0;
++}
++
++static int unix_address(struct sockaddr_un *address, const char *path)
++{
++	size_t length = strlen(path);
++
++	if (!length)
++		return -EINVAL;
++	if (length >= sizeof(address->sun_path))
++		return -ENAMETOOLONG;
++	*address = (struct sockaddr_un) { .sun_family = AF_UNIX };
++	memcpy(address->sun_path, path, length + 1);
++	return offsetof(struct sockaddr_un, sun_path) + length + 1;
++}
++
++int os_connect_socket(const char *path)
++{
++	struct sockaddr_un address;
++	int length = unix_address(&address, path);
++	int fd, error;
++
++	if (length < 0)
++		return length;
++	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++	if (fd < 0)
++		return -errno;
++	if (connect(fd, (struct sockaddr *)&address, length) == 0)
++		return fd;
++	error = -errno;
++	close(fd);
++	return error;
++}
++
++int os_create_unix_socket(const char *path, int capacity, int close_on_exec)
++{
++	struct sockaddr_un address;
++	int length = unix_address(&address, path);
++	int type = close_on_exec ? SOCK_DGRAM | SOCK_CLOEXEC : SOCK_DGRAM;
++	int fd, error;
++
++	if (length < 0)
++		return length;
++	if (capacity <= 0 || length - (int)offsetof(struct sockaddr_un, sun_path) > capacity)
++		return -ENAMETOOLONG;
++	fd = socket(AF_UNIX, type, 0);
++	if (fd < 0)
++		return -errno;
++	if (bind(fd, (struct sockaddr *)&address, length) == 0)
++		return fd;
++	error = -errno;
++	close(fd);
++	return error;
++}
++
++int os_accept_connection(int fd)
++{
++	int result = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
++
++	return result < 0 ? -errno : result;
++}
++
++int os_shutdown_socket(int fd, int read_side, int write_side)
++{
++	int direction;
++
++	if (read_side && write_side)
++		direction = SHUT_RDWR;
++	else if (read_side)
++		direction = SHUT_RD;
++	else if (write_side)
++		direction = SHUT_WR;
++	else
++		return -EINVAL;
++	return shutdown(fd, direction) < 0 ? -errno : 0;
++}
++
++union fd_control {
++	unsigned char bytes[CMSG_SPACE(sizeof(int) * OS_SENDMSG_MAX_FDS)];
++	struct cmsghdr alignment;
++};
++
++ssize_t os_rcv_fd_msg(int fd, int *fds, unsigned int count,
++		      void *data, size_t length)
++{
++	union fd_control control;
++	struct iovec vector = { .iov_base = data, .iov_len = length };
++	struct msghdr message = {
++		.msg_iov = &vector,
++		.msg_iovlen = 1,
++		.msg_control = control.bytes,
++		.msg_controllen = sizeof(control.bytes),
++	};
++	int received[OS_SENDMSG_MAX_FDS];
++	unsigned int used = 0;
++	struct cmsghdr *header;
++	ssize_t result;
++
++	if (count > ARRAY_SIZE(received) || (count && !fds))
++		return -EINVAL;
++	result = recvmsg(fd, &message, MSG_CMSG_CLOEXEC);
++	if (result < 0)
++		return -errno;
++
++	for (header = CMSG_FIRSTHDR(&message); header;
++	     header = CMSG_NXTHDR(&message, header)) {
++		size_t bytes;
++
++		if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS)
++			continue;
++		bytes = header->cmsg_len - CMSG_LEN(0);
++		memcpy(received + used, CMSG_DATA(header), bytes);
++		used += bytes / sizeof(received[0]);
++	}
++	if (used > count || (message.msg_flags & MSG_CTRUNC)) {
++		while (used)
++			close(received[--used]);
++		return -EMSGSIZE;
++	}
++	if (used)
++		memcpy(fds, received, used * sizeof(received[0]));
++	return result;
++}
++
++int os_sendmsg_fds(int fd, const void *data, unsigned int length,
++		   const int *fds, unsigned int count)
++{
++	union fd_control control = { };
++	struct iovec vector = { .iov_base = (void *)data, .iov_len = length };
++	struct msghdr message = { .msg_iov = &vector, .msg_iovlen = 1 };
++	ssize_t result;
++
++	if (count > OS_SENDMSG_MAX_FDS || (count && !fds))
++		return -EINVAL;
++	if (count) {
++		struct cmsghdr *header;
++		size_t bytes = count * sizeof(*fds);
++
++		message.msg_control = control.bytes;
++		message.msg_controllen = CMSG_SPACE(bytes);
++		header = CMSG_FIRSTHDR(&message);
++		header->cmsg_level = SOL_SOCKET;
++		header->cmsg_type = SCM_RIGHTS;
++		header->cmsg_len = CMSG_LEN(bytes);
++		memcpy(CMSG_DATA(header), fds, bytes);
++	}
++	result = sendmsg(fd, &message, MSG_NOSIGNAL);
++	return result < 0 ? -errno : (int)result;
++}
++
++int os_lock_file(int fd, int exclusive)
++{
++	struct flock lock = {
++		.l_type = exclusive ? F_WRLCK : F_RDLCK,
++		.l_whence = SEEK_SET,
++	};
++
++	return fcntl(fd, F_SETLK, &lock) < 0 ? -errno : 0;
++}
++
++void os_flush_stdout(void)
++{
++	fflush(stdout);
++}
++
++unsigned int os_major(unsigned long long device)
++{
++	return major((dev_t)device);
++}
++
++unsigned int os_minor(unsigned long long device)
++{
++	return minor((dev_t)device);
++}
++
++unsigned long long os_makedev(unsigned int major_number, unsigned int minor_number)
++{
++	return makedev(major_number, minor_number);
++}
++
++int os_eventfd(unsigned int initial_value, int flags)
++{
++	int result = eventfd(initial_value, flags);
++
++	return result < 0 ? -errno : result;
++}
+diff --git a/arch/um/os-OHOS/internal.h b/arch/um/os-OHOS/internal.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f9c8ca77eb61545270571f1301c3ab430ff4e5c
+--- /dev/null
++++ b/arch/um/os-OHOS/internal.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_OS_OHOS_INTERNAL_H
++#define __UM_OS_OHOS_INTERNAL_H
++
++/*
++ * Wait until no carrier or helper can execute kernel text. Return zero if
++ * none was started or all have been joined. On error main must not return.
++ */
++int uml_ohos_join_carrier(void);
++
++#endif
+diff --git a/arch/um/os-OHOS/main.c b/arch/um/os-OHOS/main.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..9440da2d525649086ce085d690382fb105b25f1b
+--- /dev/null
++++ b/arch/um/os-OHOS/main.c
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Adapted from Kernarium 538de0dddaa0af5779bfbf7bb8e12e0938c3389a,
++ * replayed Linux source arch/um/os-Darwin/main.c.
++ */
++
++#include <errno.h>
++#include <signal.h>
++#include <unistd.h>
++#include <as-layout.h>
++#include <irq_user.h>
++#include <kern_util.h>
++#include <os.h>
++#include "internal.h"
++
++/* Calls __init linux_main once and remains mapped for shutdown. */
++int __attribute__((section(".ref.text"))) main(int argc, char **argv, char **envp)
++{
++	struct sigaction ignore = { .sa_handler = SIG_IGN };
++	struct sigaction previous;
++	int result, error;
++
++	sigemptyset(&ignore.sa_mask);
++	if (sigaction(SIGPIPE, &ignore, &previous) < 0) {
++		os_warn("OHOS UML: could not mask SIGPIPE: %d\n", errno);
++		return 2;
++	}
++
++	result = linux_main(argc, argv, envp);
++	error = uml_ohos_join_carrier();
++	if (error) {
++		os_warn("OHOS UML: failed to join the carrier: %d\n", error);
++		/* The loader would unmap the text of the live thread. */
++		_exit(2);
++	}
++	if (IS_ENABLED(CONFIG_UML_RTC))
++		uml_rtc_stop_alarm_thread();
++	os_timer_disable(0);
++	error = deactivate_all_fds();
++	if (sigaction(SIGPIPE, &previous, NULL) < 0 && !error)
++		error = -errno;
++	if (error)
++		os_warn("OHOS UML: cleanup failed: %d\n", error);
++	return result || error ? 2 : uml_exitcode;
++}
+diff --git a/arch/um/os-OHOS/umid.c b/arch/um/os-OHOS/umid.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..043e51d5d3af714f052c57cdf32983867b2089d0
+--- /dev/null
++++ b/arch/um/os-OHOS/umid.c
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Adapted from Kernarium 538de0dddaa0af5779bfbf7bb8e12e0938c3389a,
++ * replayed Linux source arch/um/os-Darwin/umid.c.
++ */
++
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++#include <init.h>
++#include <os.h>
++
++static char umid[64] = "ohos";
++static char uml_dir[256];
++
++char *get_umid(void)
++{
++	return umid;
++}
++
++int set_umid(char *name)
++{
++	size_t length;
++
++	if (!name || !*name)
++		return -EINVAL;
++	length = strlen(name);
++	if (length >= sizeof(umid))
++		return -ENAMETOOLONG;
++	memcpy(umid, name, length + 1);
++	return 0;
++}
++
++int umid_file_name(char *name, char *buffer, int length)
++{
++	int used;
++
++	if (!*uml_dir)
++		return -ENOENT;
++	if (length <= 0)
++		return -ENAMETOOLONG;
++	used = snprintf(buffer, length, "%s/%s", uml_dir, name);
++	return used >= 0 && used < length ? 0 : -ENAMETOOLONG;
++}
++
++static int __init set_uml_dir(char *name, int *add)
++{
++	size_t length = strlen(name);
++
++	*add = 0;
++	uml_dir[0] = '\0';
++	while (length > 1 && name[length - 1] == '/')
++		length--;
++	if (!length || length >= sizeof(uml_dir)) {
++		os_warn("OHOS UML: invalid uml_dir\n");
++		return 0;
++	}
++	memcpy(uml_dir, name, length);
++	uml_dir[length] = '\0';
++	return 0;
++}
++
++__uml_setup("uml_dir=", set_uml_dir,
++	    "uml_dir=<directory>\n    Private directory for UML host sockets.\n\n");
+diff --git a/arch/um/os-OHOS/util.c b/arch/um/os-OHOS/util.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a3e20361b7acf9a903eae570b039a06802098e2
+--- /dev/null
++++ b/arch/um/os-OHOS/util.c
+@@ -0,0 +1,197 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Adapted from Kernarium 538de0dddaa0af5779bfbf7bb8e12e0938c3389a,
++ * replayed Linux sources arch/um/os-Darwin/util.c and arch/um/os-Darwin/compat.c.
++ */
++
++#include <errno.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/random.h>
++#include <sys/utsname.h>
++#include <termios.h>
++#include <unistd.h>
++#include <init.h>
++#include <os.h>
++
++int vscnprintf(char *buffer, size_t size, const char *format, va_list args);
++
++void stack_protections(unsigned long address)
++{
++	if (mprotect((void *)address, UM_THREAD_SIZE, PROT_READ | PROT_WRITE) < 0)
++		panic("protecting stack failed, errno = %d", errno);
++}
++
++static int stack_contains(void *base, size_t size, unsigned long sp,
++			  unsigned long *low, unsigned long *high)
++{
++	unsigned long bottom = (unsigned long)base;
++
++	if (sp < bottom || sp - bottom >= size)
++		return 0;
++	*low = bottom;
++	*high = bottom + size;
++	return 1;
++}
++
++int os_host_stack_bounds(unsigned long sp, unsigned long *low,
++			 unsigned long *high)
++{
++	stack_t alternate;
++	pthread_attr_t attr;
++	void *base;
++	size_t size;
++	int error;
++
++	if (sigaltstack(NULL, &alternate) == 0 && !(alternate.ss_flags & SS_DISABLE) &&
++	    stack_contains(alternate.ss_sp, alternate.ss_size, sp, low, high))
++		return 0;
++	error = pthread_getattr_np(pthread_self(), &attr);
++	if (error)
++		return -error;
++	error = pthread_attr_getstack(&attr, &base, &size);
++	pthread_attr_destroy(&attr);
++	if (error)
++		return -error;
++	return stack_contains(base, size, sp, low, high) ? 0 : -ENOENT;
++}
++
++int raw(int fd)
++{
++	struct termios terminal;
++	int result;
++
++	CATCH_EINTR(result = tcgetattr(fd, &terminal));
++	if (result < 0)
++		return -errno;
++	cfmakeraw(&terminal);
++	CATCH_EINTR(result = tcsetattr(fd, TCSANOW, &terminal));
++	return result < 0 ? -errno : 0;
++}
++
++void setup_machinename(char *machine)
++{
++	memcpy(machine, "aarch64", sizeof("aarch64"));
++}
++
++void setup_hostinfo(char *buffer, int length)
++{
++	struct utsname host;
++
++	if (length <= 0)
++		return;
++	if (uname(&host) < 0) {
++		buffer[0] = '\0';
++		return;
++	}
++	snprintf(buffer, length, "%s %s", host.sysname, host.release);
++}
++
++int os_getpid(void)
++{
++	return getpid();
++}
++
++ssize_t os_getrandom(void *buffer, size_t length, unsigned int flags)
++{
++	return getrandom(buffer, length, flags);
++}
++
++void os_dump_core(void)
++{
++	struct sigaction action = { .sa_handler = SIG_DFL };
++	sigset_t unblock;
++
++	/* A call to abort() would link to the kernel's own implementation. */
++	sigemptyset(&action.sa_mask);
++	sigaction(SIGABRT, &action, NULL);
++	sigemptyset(&unblock);
++	sigaddset(&unblock, SIGABRT);
++	pthread_sigmask(SIG_UNBLOCK, &unblock, NULL);
++	raise(SIGABRT);
++	_exit(128 + SIGABRT);
++}
++
++static int host_write(int fd, const char *buffer, int length)
++{
++	int offset = 0;
++
++	while (offset < length) {
++		ssize_t result;
++
++		CATCH_EINTR(result = write(fd, buffer + offset, length - offset));
++		if (result <= 0)
++			return -1;
++		offset += result;
++	}
++	return offset;
++}
++
++void um_early_printk(const char *string, unsigned int length)
++{
++	host_write(STDERR_FILENO, string, length);
++}
++
++static int quiet_info;
++
++static int __init quiet_cmd_param(char *value, int *add)
++{
++	(void)value;
++	(void)add;
++	quiet_info = 1;
++	return 0;
++}
++
++__uml_setup("quiet", quiet_cmd_param,
++	    "quiet\n    Turns off host information messages during boot.\n\n");
++
++static void host_message(const char *format, va_list args)
++{
++	char buffer[512];
++	int length = vscnprintf(buffer, sizeof(buffer), format, args);
++
++	host_write(STDERR_FILENO, buffer, length);
++}
++
++void os_info(const char *format, ...)
++{
++	va_list args;
++
++	if (quiet_info)
++		return;
++	va_start(args, format);
++	host_message(format, args);
++	va_end(args);
++}
++
++void os_warn(const char *format, ...)
++{
++	va_list args;
++
++	va_start(args, format);
++	host_message(format, args);
++	va_end(args);
++}
++
++int printf(const char *format, ...)
++{
++	char buffer[1024];
++	va_list args;
++	int length;
++
++	va_start(args, format);
++	length = vscnprintf(buffer, sizeof(buffer), format, args);
++	va_end(args);
++	return host_write(STDOUT_FILENO, buffer, length);
++}
++
++void exit(int status)
++{
++	/* Command-line early exits and fatal exits own this Native worker. */
++	_exit(status);
++}

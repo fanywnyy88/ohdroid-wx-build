@@ -1,0 +1,236 @@
+diff --git a/darwin/cpu/x86_64/gadgets/README.md b/darwin/cpu/x86_64/gadgets/README.md
+index cbd02428b93fbac97e718ba29a4af0074adf3190..6063b1b9195ff964078bc0687114d1774fc7e6a3 100644
+--- a/darwin/cpu/x86_64/gadgets/README.md
++++ b/darwin/cpu/x86_64/gadgets/README.md
+@@ -78,11 +78,13 @@ change together) handles plain 64-bit forms without segment, address-size or
+   singly.
+ - Faulting stores leave registers, flags and x87/MXCSR state unchanged (except
+   prior iterations of a repeated string instruction).
+-- The engine requires host `FEAT_LSE2`. Cross-granule/page locked operands use
+-  `../split_operand_lock.hpp`; a failed split `CMPXCHG` checks write
+-  permissions without writing back. A split locked operand checks write
+-  access in operand order before it reads, so it reports every fault as a
+-  write, at the first page it cannot write.
++- On OHOS the engine runs on hosts with FEAT_LSE even without FEAT_LSE2.
++  Without FEAT_LSE2 each executor keeps its own translations and unaligned
++  locked operands use `../split_operand_lock.hpp`. Cross-granule and
++  cross-page locked operands use that lock on all hosts. A failed split
++  `CMPXCHG` checks write permissions without writing back. A split locked
++  operand checks write access in operand order before it reads and reports
++  a write fault at the first inaccessible byte.
+ - Every gadget touching guest memory exits through `dmb ish` for TSO
+   (`x86_marks_guest_memory` in `engine/common.inc` is textual, so any new
+   memory path must mark itself).
+diff --git a/darwin/cpu/x86_64/gadgets/engine/common.inc b/darwin/cpu/x86_64/gadgets/engine/common.inc
+index c61d0fed0b3c10c160ebbf1a74cd1a8ebd81b207..e7f513bab6162c4a4ad0c97fdaa37a28c757df25 100644
+--- a/darwin/cpu/x86_64/gadgets/engine/common.inc
++++ b/darwin/cpu/x86_64/gadgets/engine/common.inc
+@@ -1316,11 +1316,12 @@ Lx86_vector_source_loaded\@:
+  * address.  A naturally aligned operand stays inside one page, so it goes
+  * straight to the exclusive path, which needs no page-crossing check.
+  *
+- * Anything else reaches `split_operand`.  The host implements FEAT_LSE2, which
+- * the runtime requires before it runs x86 code, so it takes an exclusive
+- * access at any alignment inside one 16-byte granule, and an operand that fits
+- * in one rejoins the exclusive path.  The rest -- an operand across a granule
+- * or a page -- takes the gadget's ordinary load and store under the
++ * Anything else reaches `split_operand`.  When the host completes a misaligned
++ * atomic access inside one 16-byte granule (FEAT_LSE2; the context's
++ * UML_X86_64_CONTEXT_UNALIGNED_ATOMICS), an operand that fits in one rejoins
++ * the exclusive path at that alignment.  The rest -- an operand across a
++ * granule or a page, and on a host without FEAT_LSE2 every operand that is not
++ * naturally aligned -- takes the gadget's ordinary load and store under the
+  * process-wide split lock.  That keeps it atomic against every other operand
+  * on that path, which covers the same instruction running on the other vCPUs,
+  * but not against an exclusive loop or a plain store that overlaps it.
+@@ -1353,13 +1354,26 @@ Lx86_vector_source_loaded\@:
+ .endm
+ 
+ /* The head of a locked gadget's fallback: x7 still holds the guest address,
+- * and \exclusive is the gadget's exclusive path.  x9 is clobbered.
++ * and \exclusive is the gadget's exclusive path.  x9 is clobbered.  An operand
++ * across a 16-byte granule takes the split lock; one inside it takes the
++ * exclusive path when it is naturally aligned or the host completes a
++ * misaligned atomic there, and the split lock otherwise.  A naturally aligned
++ * operand costs one flag test over the former form of this head.
+  */
+ .macro split_operand size, exclusive
+ 	add x9, x7, #((\size) - 1)
+ 	eor x9, x9, x7
+ 	tst x9, #0xfffffffffffffff0
++	b.ne Lx86_split_lock\@
++	.if (\size) == 1
++	b \exclusive
++	.else
++	tst x7, #((\size) - 1)
+ 	b.eq \exclusive
++	ldrb w9, [_context, #UML_X86_64_CONTEXT_UNALIGNED_ATOMICS]
++	cbnz w9, \exclusive
++	.endif
++Lx86_split_lock\@:
+ 	split_lock_enter
+ .endm
+ 
+diff --git a/darwin/cpu/x86_64/gadgets/executor.cpp b/darwin/cpu/x86_64/gadgets/executor.cpp
+index 6044bac5493c7dad0099e5695fc3e538e3a097d9..b93658d3e64c19393724860f9ba53519577559a6 100644
+--- a/darwin/cpu/x86_64/gadgets/executor.cpp
++++ b/darwin/cpu/x86_64/gadgets/executor.cpp
+@@ -80,10 +80,14 @@ using Announcement = gadget_cache::ExecutorAnnouncement;
+  * bodies, link records, indirect sites and target tables are the address
+  * space's, held once, and each executor keeps only its own slots. A shared
+  * space bounds the freed arena it accumulates under process churn by renewal
+- * (Space::renewal_due), which is what lets sharing be the default. Read as
+- * each executor is made. */
++ * (Space::renewal_due), which is what lets sharing be the default. A link is
++ * retargeted by one aligned pair that must be a single access for the vCPU
++ * following it, which takes FEAT_LSE2; a host without it keeps every
++ * executor's translations to itself. Read as each executor is made. */
+ [[nodiscard]] bool shared_bodies_enabled() noexcept
+ {
++	if (!host_completes_misaligned_atomics())
++		return false;
+ 	const char *value = std::getenv("DARWIN_UML_GADGET_SHARED_BODIES");
+ 	return value == nullptr || std::strcmp(value, "0") != 0;
+ }
+diff --git a/darwin/cpu/x86_64/gadgets/native_entry.hpp b/darwin/cpu/x86_64/gadgets/native_entry.hpp
+index 4a378a8b8da8d971d87bad6c316355d615efc612..2d25b7684b5c39cb477e97dcab23b3e57eebe04b 100644
+--- a/darwin/cpu/x86_64/gadgets/native_entry.hpp
++++ b/darwin/cpu/x86_64/gadgets/native_entry.hpp
+@@ -38,6 +38,12 @@ struct NativeExecutionContext final {
+ 	 * publication. It sits in the padding after `split_lock`; no offset the
+ 	 * assembly names moves. */
+ 	std::uint8_t write_reached{};
++	/* The host completes a misaligned atomic, exclusive or ordered access
++	 * inside one 16-byte block (FEAT_LSE2), so a locked operand that is not
++	 * naturally aligned may take the exclusive path; without it that operand
++	 * takes the split lock. Read by the locked gadgets' split head. It sits in
++	 * the padding after `write_reached`; no offset the assembly names moves. */
++	std::uint8_t unaligned_atomics{};
+ 	std::size_t instruction_limit{};
+ 	IndirectLink *indirect_miss{};
+ 	const TargetLinkEntry *target_links{};
+@@ -86,6 +92,8 @@ static_assert((UML_X86_64_WRITE_CODE_PENDING & 1U) == 1U &&
+ 	(UML_X86_64_WRITE_CODE_PUBLISHED & 1U) == 0U);
+ static_assert(offsetof(NativeExecutionContext, split_lock) ==
+ 	UML_X86_64_CONTEXT_SPLIT_LOCK);
++static_assert(offsetof(NativeExecutionContext, unaligned_atomics) ==
++	UML_X86_64_CONTEXT_UNALIGNED_ATOMICS);
+ static_assert(offsetof(NativeExecutionContext, instruction_limit) ==
+ 	UML_X86_64_CONTEXT_INSTRUCTION_LIMIT);
+ static_assert(offsetof(NativeExecutionContext, indirect_miss) ==
+@@ -129,6 +137,11 @@ extern "C" void uml_x86_64_gadget_split_lock_enter(
+ 	NativeExecutionContext *context) noexcept;
+ extern "C" void uml_x86_64_gadget_split_lock_leave(
+ 	NativeExecutionContext *context) noexcept;
++/* Whether the host completes a misaligned atomic, exclusive or ordered access
++ * inside one 16-byte block (FEAT_LSE2). A locked operand that is not naturally
++ * aligned keeps the exclusive loop only then; otherwise it takes the split
++ * lock. Decided once per process; defined in the x86-64 runtime. */
++[[nodiscard]] bool host_completes_misaligned_atomics() noexcept;
+ extern "C" std::uint32_t uml_x86_64_gadget_code_link_safe(
+ 	NativeExecutionContext *context) noexcept;
+ extern "C" std::uint32_t uml_x86_64_gadget_cross_page_vector_load(
+diff --git a/darwin/cpu/x86_64/gadgets/program.cpp b/darwin/cpu/x86_64/gadgets/program.cpp
+index c9af6b5505be7d36df925b870408b67cba609a82..af42bb162972bfc323a36dca1c3d1c696acdefe5 100644
+--- a/darwin/cpu/x86_64/gadgets/program.cpp
++++ b/darwin/cpu/x86_64/gadgets/program.cpp
+@@ -510,6 +510,8 @@ template<bool WatchFloating, bool Checked = false>
+ 		.tlb_entries = tlb,
+ 		.program_begin = program.address(),
+ 		.program_end = program.address() + program.byte_count(),
++		.unaligned_atomics = host_completes_misaligned_atomics()
++			? std::uint8_t{1} : std::uint8_t{0},
+ 		.instruction_limit = std::min<std::size_t>(limit, 4096),
+ 		.target_links = executor.target_links(program.execution_mode()),
+ 		.execution_context = executor.execution_context(),
+diff --git a/darwin/cpu/x86_64/layout/assembly_offsets.h b/darwin/cpu/x86_64/layout/assembly_offsets.h
+index 7421ba3882cbf6e15650fe4288b3484e141faa39..817a3c714c9c80b84399126c5dec38f3e4adf978 100644
+--- a/darwin/cpu/x86_64/layout/assembly_offsets.h
++++ b/darwin/cpu/x86_64/layout/assembly_offsets.h
+@@ -78,6 +78,7 @@
+ #define UML_X86_64_CONTEXT_PROGRAM_END 24
+ #define UML_X86_64_CONTEXT_WRITE_CODE 48
+ #define UML_X86_64_CONTEXT_SPLIT_LOCK 49
++#define UML_X86_64_CONTEXT_UNALIGNED_ATOMICS 51
+ #define UML_X86_64_CONTEXT_INSTRUCTION_LIMIT 56
+ #define UML_X86_64_CONTEXT_INDIRECT_MISS 64
+ #define UML_X86_64_CONTEXT_TARGET_LINKS 72
+diff --git a/darwin/runtime/x86_gadget_runtime.cpp b/darwin/runtime/x86_gadget_runtime.cpp
+index fdbf101f5789088e8d408f41324ee7879b7da8a5..c214890dbdf016f3069cb86363b6fc63fde40633 100644
+--- a/darwin/runtime/x86_gadget_runtime.cpp
++++ b/darwin/runtime/x86_gadget_runtime.cpp
+@@ -21,8 +21,37 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <memory>
+ 
++namespace uml::cpu::x86_64::gadgets {
++
++/* Whether the host completes a misaligned atomic, exclusive or ordered access
++ * inside one 16-byte block (FEAT_LSE2). With it a locked operand that is not
++ * naturally aligned keeps the exclusive loop inside one granule, and the
++ * executors of one address space share its translations, since a retargeted
++ * link is then one access for the vCPU following it. Without it that operand
++ * takes the split lock and every executor keeps its own translations. Either
++ * way x86 code runs here. UML_X86_FORCE_NO_LSE2 makes a capable host take the
++ * path of one without the feature, for a test of it. Decided once. */
++[[nodiscard]] bool host_completes_misaligned_atomics() noexcept
++{
++	static const bool present = [] {
++#ifdef __OHOS__
++		const char *const forced = std::getenv("UML_X86_FORCE_NO_LSE2");
++		if (forced != nullptr && *forced != '\0' && std::strcmp(forced, "0") != 0)
++			return false;
++		return (getauxval(AT_HWCAP) & HWCAP_USCAT) != 0;
++#else
++		return ::uml::platform::apple::probed_host_capabilities().has(
++			::uml::platform::ArmFeature::lse2);
++#endif
++	}();
++	return present;
++}
++
++} // namespace uml::cpu::x86_64::gadgets
++
+ namespace uml::runtime {
+ namespace {
+ 
+@@ -112,27 +141,6 @@ void trace_fatal(const char *stage, const x86_64::CpuState &cpu,
+ 	std::fflush(stderr);
+ }
+ 
+-/* The engine keeps an unaligned locked operand inside one 16-byte granule on
+- * its exclusive path, which needs FEAT_LSE2. Every Apple-silicon Mac has it;
+- * on a host without it no x86 code runs. Decided, and reported, once. */
+-[[nodiscard]] bool host_runs_x86_engine() noexcept
+-{
+-	static const bool supported = [] {
+-#ifdef __OHOS__
+-		const bool lse2 = (getauxval(AT_HWCAP) & HWCAP_USCAT) != 0;
+-#else
+-		const bool lse2 =
+-			::uml::platform::apple::probed_host_capabilities().has(
+-				::uml::platform::ArmFeature::lse2);
+-#endif
+-		if (!lse2)
+-			std::fputs("Darwin x86 runtime: the host lacks FEAT_LSE2, "
+-				"which the x86-64 engine requires\n", stderr);
+-		return lse2;
+-	}();
+-	return supported;
+-}
+-
+ /* The #GP error code of the instruction at RIP. INT n that user mode may
+  * not use names its IDT entry, (n << 3) | 2, as the hardware pushes when
+  * the gate refuses it; every other #GP the engine raises has none. */
+@@ -196,8 +204,6 @@ X86RunResult run_x86_gadgets(x86_64::CpuState &cpu,
+ 	X86RunResult run{};
+ 	auto &result = run.execution;
+ 	result.reason = ::uml::cpu::ExitReason::fatal;
+-	if (!host_runs_x86_engine())
+-		return run;
+ 	/* Before anything of the run: the executors let go of the address spaces
+ 	 * of generations the kernel has destroyed since they last looked. No
+ 	 * translated code of theirs is running, and each prepares again below. */

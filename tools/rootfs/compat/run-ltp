@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -eu
+export LTPROOT=${1:-/opt/ltp}
+export PATH="$LTPROOT/testcases/bin:$PATH"
+probe_dir=$(dirname -- "$0")
+if [ -f "$probe_dir/kernel.config" ]; then
+    export KCONFIG_PATH="${KCONFIG_PATH:-$probe_dir/kernel.config}"
+fi
+tab=$(printf '\t')
+failed=0
+while IFS="$tab" read -r case_name limit; do
+    if [ ! -x "$LTPROOT/testcases/bin/$case_name" ]; then
+        printf 'ULIX_LTP %s missing\n' "$case_name"
+        failed=1
+        continue
+    fi
+    result=0
+    timeout "$limit" "$LTPROOT/testcases/bin/$case_name" || result=$?
+    printf 'ULIX_LTP %s %s\n' "$case_name" "$result"
+    [ "$result" -eq 0 ] || failed=1
+done < "$probe_dir/cases.tsv"
+exit "$failed"

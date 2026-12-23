@@ -1,0 +1,247 @@
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -2200,8 +2200,138 @@
+    return result;
+ }
+
+-VKAPI_ATTR VkResult VKAPI_CALL
+-vn_CreateGraphicsPipelines(VkDevice device,
++struct vn_int64_pipeline_fix {
++   const VkAllocationCallbacks *alloc;
++   void *infos;
++   VkPipelineShaderStageCreateInfo *stages;
++   struct vn_int64_inline_shader *shaders;
++};
++
++static const VkPipelineShaderStageCreateInfo *
++vn_int64_pipeline_stages(enum vn_pipeline_type type, const void *infos,
++                         uint32_t index, uint32_t *count)
++{
++   switch (type) {
++   case VN_PIPELINE_TYPE_GRAPHICS: {
++      const VkGraphicsPipelineCreateInfo *graphics = infos;
++      const VkGraphicsPipelineCreateInfo *info = &graphics[index];
++      const VkPipelineCreateFlags2 flags = vn_pipeline_create_flags2(info->pNext, info->flags);
++      struct vn_graphics_pipeline_library_state gpl = { 0 };
++      vn_graphics_pipeline_library_state_update(info, flags, &gpl);
++      if (!gpl.pre_raster_shaders && !gpl.fragment_shader) {
++         *count = 0;
++         return NULL;
++      }
++      *count = info->stageCount;
++      return info->pStages;
++   }
++   case VN_PIPELINE_TYPE_COMPUTE: {
++      const VkComputePipelineCreateInfo *compute = infos;
++      *count = 1;
++      return &compute[index].stage;
++   }
++   case VN_PIPELINE_TYPE_RAY_TRACING: {
++      const VkRayTracingPipelineCreateInfoKHR *ray = infos;
++      *count = ray[index].stageCount;
++      return ray[index].pStages;
++   }
++   }
++   UNREACHABLE("Invalid pipeline type");
++}
++
++static void
++vn_int64_set_pipeline_stages(enum vn_pipeline_type type, void *infos,
++                             uint32_t index, const VkPipelineShaderStageCreateInfo *stages)
++{
++   switch (type) {
++   case VN_PIPELINE_TYPE_GRAPHICS:
++      ((VkGraphicsPipelineCreateInfo *)infos)[index].pStages = stages;
++      break;
++   case VN_PIPELINE_TYPE_COMPUTE:
++      ((VkComputePipelineCreateInfo *)infos)[index].stage = *stages;
++      break;
++   case VN_PIPELINE_TYPE_RAY_TRACING:
++      ((VkRayTracingPipelineCreateInfoKHR *)infos)[index].pStages = stages;
++      break;
++   }
++}
++
++static VkResult
++vn_int64_fix_inline_pipelines(struct vn_device *dev, enum vn_pipeline_type type,
++                              uint32_t count, const void *infos,
++                              const VkAllocationCallbacks *alloc,
++                              struct vn_int64_pipeline_fix *fix)
++{
++   if (!VN_DEBUG(INT64_LOWER))
++      return VK_SUCCESS;
++
++   fix->alloc = alloc ? alloc : &dev->base.vk.alloc;
++   static const size_t info_sizes[] = {
++      [VN_PIPELINE_TYPE_GRAPHICS] = sizeof(VkGraphicsPipelineCreateInfo),
++      [VN_PIPELINE_TYPE_COMPUTE] = sizeof(VkComputePipelineCreateInfo),
++      [VN_PIPELINE_TYPE_RAY_TRACING] = sizeof(VkRayTracingPipelineCreateInfoKHR),
++   };
++   size_t total = 0;
++   bool has_inline = false;
++   for (uint32_t i = 0; i < count; i++) {
++      uint32_t stages_count;
++      const VkPipelineShaderStageCreateInfo *stages =
++         vn_int64_pipeline_stages(type, infos, i, &stages_count);
++      if (stages_count > SIZE_MAX / sizeof(*stages) - total)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      total += stages_count;
++      for (uint32_t j = 0; !has_inline && j < stages_count; j++)
++         has_inline = vn_int64_inline_module(&stages[j]) != NULL;
++   }
++   if (!has_inline)
++      return VK_SUCCESS;
++
++   const size_t info_size = info_sizes[type];
++   if (count > SIZE_MAX / info_size)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   fix->infos = vk_alloc(fix->alloc, count * info_size, VN_DEFAULT_ALIGN,
++                          VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   fix->stages = vk_alloc(fix->alloc, total * sizeof(*fix->stages), VN_DEFAULT_ALIGN,
++                           VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   if (!fix->infos || !fix->stages)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   memcpy(fix->infos, infos, count * info_size);
++
++   const bool scalar_layout = dev->base.vk.enabled_features.scalarBlockLayout;
++   VkPipelineShaderStageCreateInfo *next = fix->stages;
++   for (uint32_t i = 0; i < count; i++) {
++      uint32_t stages_count;
++      const VkPipelineShaderStageCreateInfo *stages =
++         vn_int64_pipeline_stages(type, infos, i, &stages_count);
++      if (!stages_count)
++         continue;
++
++      memcpy(next, stages, stages_count * sizeof(*next));
++      for (uint32_t j = 0; j < stages_count; j++) {
++         VkResult result = vn_int64_lower_inline_stage(&next[j], scalar_layout, &fix->shaders);
++         if (result != VK_SUCCESS && result != VK_NOT_READY)
++            return result;
++      }
++      vn_int64_set_pipeline_stages(type, fix->infos, i, next);
++      next += stages_count;
++   }
++   return VK_SUCCESS;
++}
++
++static void
++vn_int64_pipeline_fix_finish(struct vn_int64_pipeline_fix *fix)
++{
++   if (!fix->alloc)
++      return;
++
++   /* The Venus encoder consumes shader bytes before each pipeline call returns. */
++   vn_int64_free_inline_shaders(fix->shaders);
++   vk_free(fix->alloc, fix->stages);
++   vk_free(fix->alloc, fix->infos);
++}
++
++static VkResult
++vn_dispatch_graphics_pipelines(VkDevice device,
+                            VkPipelineCache pipelineCache,
+                            uint32_t createInfoCount,
+                            const VkGraphicsPipelineCreateInfo *pCreateInfos,
+@@ -2227,8 +2357,8 @@
+                                        pAllocator, pPipelines, false);
+ }
+
+-VKAPI_ATTR VkResult VKAPI_CALL
+-vn_CreateComputePipelines(VkDevice device,
++static VkResult
++vn_create_compute_pipelines(VkDevice device,
+                           VkPipelineCache pipelineCache,
+                           uint32_t createInfoCount,
+                           const VkComputePipelineCreateInfo *pCreateInfos,
+@@ -2313,8 +2443,8 @@
+    vk_free(alloc, pipeline);
+ }
+
+-VKAPI_ATTR VkResult VKAPI_CALL
+-vn_CreateRayTracingPipelinesKHR(
++static VkResult
++vn_create_ray_tracing_pipelines(
+    VkDevice device,
+    VkDeferredOperationKHR deferredOperation,
+    VkPipelineCache pipelineCache,
+@@ -2384,6 +2514,80 @@
+ }
+
+ VKAPI_ATTR VkResult VKAPI_CALL
++vn_CreateGraphicsPipelines(VkDevice device,
++                           VkPipelineCache pipelineCache,
++                           uint32_t createInfoCount,
++                           const VkGraphicsPipelineCreateInfo *pCreateInfos,
++                           const VkAllocationCallbacks *pAllocator,
++                           VkPipeline *pPipelines)
++{
++   struct vn_device *dev = vn_device_from_handle(device);
++   struct vn_int64_pipeline_fix fix = { 0 };
++   VkResult result = vn_int64_fix_inline_pipelines(dev, VN_PIPELINE_TYPE_GRAPHICS,
++                                                  createInfoCount, pCreateInfos, pAllocator, &fix);
++   if (result == VK_SUCCESS) {
++      const VkGraphicsPipelineCreateInfo *infos = fix.infos ? fix.infos : pCreateInfos;
++      result = vn_dispatch_graphics_pipelines(device, pipelineCache, createInfoCount,
++                                              infos, pAllocator, pPipelines);
++   } else {
++      memset(pPipelines, 0, sizeof(*pPipelines) * createInfoCount);
++      result = vn_error(dev->instance, result);
++   }
++   vn_int64_pipeline_fix_finish(&fix);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_CreateComputePipelines(VkDevice device,
++                          VkPipelineCache pipelineCache,
++                          uint32_t createInfoCount,
++                          const VkComputePipelineCreateInfo *pCreateInfos,
++                          const VkAllocationCallbacks *pAllocator,
++                          VkPipeline *pPipelines)
++{
++   struct vn_device *dev = vn_device_from_handle(device);
++   struct vn_int64_pipeline_fix fix = { 0 };
++   VkResult result = vn_int64_fix_inline_pipelines(dev, VN_PIPELINE_TYPE_COMPUTE,
++                                                  createInfoCount, pCreateInfos, pAllocator, &fix);
++   if (result == VK_SUCCESS) {
++      const VkComputePipelineCreateInfo *infos = fix.infos ? fix.infos : pCreateInfos;
++      result = vn_create_compute_pipelines(device, pipelineCache, createInfoCount,
++                                           infos, pAllocator, pPipelines);
++   } else {
++      memset(pPipelines, 0, sizeof(*pPipelines) * createInfoCount);
++      result = vn_error(dev->instance, result);
++   }
++   vn_int64_pipeline_fix_finish(&fix);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_CreateRayTracingPipelinesKHR(
++   VkDevice device,
++   VkDeferredOperationKHR deferredOperation,
++   VkPipelineCache pipelineCache,
++   uint32_t createInfoCount,
++   const VkRayTracingPipelineCreateInfoKHR *pCreateInfos,
++   const VkAllocationCallbacks *pAllocator,
++   VkPipeline *pPipelines)
++{
++   struct vn_device *dev = vn_device_from_handle(device);
++   struct vn_int64_pipeline_fix fix = { 0 };
++   VkResult result = vn_int64_fix_inline_pipelines(dev, VN_PIPELINE_TYPE_RAY_TRACING,
++                                                  createInfoCount, pCreateInfos, pAllocator, &fix);
++   if (result == VK_SUCCESS) {
++      const VkRayTracingPipelineCreateInfoKHR *infos = fix.infos ? fix.infos : pCreateInfos;
++      result = vn_create_ray_tracing_pipelines(device, deferredOperation, pipelineCache,
++                                               createInfoCount, infos, pAllocator, pPipelines);
++   } else {
++      memset(pPipelines, 0, sizeof(*pPipelines) * createInfoCount);
++      result = vn_error(dev->instance, result);
++   }
++   vn_int64_pipeline_fix_finish(&fix);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
+ vn_GetRayTracingCaptureReplayShaderGroupHandlesKHR(VkDevice device,
+                                                    VkPipeline pipeline,
+                                                    uint32_t firstGroup,

@@ -1,0 +1,159 @@
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -9,6 +9,8 @@
+  */
+
+ #include "vn_query_pool.h"
++
++#include "util/u_atomic.h"
+
+ #include "venus-protocol/vn_protocol_driver_query_pool.h"
+
+@@ -261,14 +263,15 @@
+    const uint64_t *src = (const uint64_t *)pool->fb_buf->data +
+       slot_array_size * firstQuery + vn_query_feedback_prefix(pool) / sizeof(uint64_t);
+
+-   uint32_t dst_index = 0;
+-   uint32_t src_index = 0;
++   VkDeviceSize dst_index = 0;
++   VkDeviceSize src_index = 0;
++   /* The GPU publishes availability after making the counters visible. */
+    if (flags & VK_QUERY_RESULT_64_BIT) {
+       uint64_t *dst = pData;
+-      uint32_t index_stride = stride / sizeof(uint64_t);
++      const VkDeviceSize index_stride = stride / sizeof(uint64_t);
+       for (uint32_t i = 0; i < queryCount; i++) {
+          /* Copy the result if its available */
+-         const uint64_t avail = src[src_index + pool->result_array_size];
++         const uint64_t avail = p_atomic_read(&src[src_index + pool->result_array_size]);
+          if (avail) {
+             memcpy(&dst[dst_index], &src[src_index],
+                    pool->result_array_size * sizeof(uint64_t));
+@@ -289,11 +292,11 @@
+       }
+    } else {
+       uint32_t *dst = pData;
+-      uint32_t index_stride = stride / sizeof(uint32_t);
++      const VkDeviceSize index_stride = stride / sizeof(uint32_t);
+       for (uint32_t i = 0; i < queryCount; i++) {
+          /* Copy the result if its available, converting down to uint32_t */
+          const uint32_t avail =
+-            (uint32_t)src[src_index + pool->result_array_size];
++            (uint32_t)p_atomic_read(&src[src_index + pool->result_array_size]);
+          if (avail) {
+             for (uint32_t j = 0; j < pool->result_array_size; j++) {
+                const uint64_t src_val = src[src_index + j];
+@@ -321,7 +324,7 @@
+    return result;
+ }
+
+-static void
++static VkResult
+ vn_query_feedback_wait_ready(struct vn_device *dev,
+                              struct vn_query_pool *pool,
+                              uint32_t first_query,
+@@ -338,12 +341,19 @@
+
+    struct vn_relax_state relax_state =
+       vn_relax_init(dev->instance, VN_RELAX_REASON_QUERY);
+-   for (uint32_t i = 0, j = 0; i < query_count; i++, j += step) {
+-      while (!avail[j]) {
++   VkResult result = VK_SUCCESS;
++   for (uint32_t i = 0; i < query_count; i++, avail += step) {
++      while (!p_atomic_read(avail)) {
++         if (vk_device_is_lost_no_report(&dev->base.vk)) {
++            result = VK_ERROR_DEVICE_LOST;
++            goto out;
++         }
+          vn_relax(&relax_state);
+       }
+    }
++out:
+    vn_relax_fini(&relax_state);
++   return result;
+ }
+
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -366,13 +376,14 @@
+    const bool result_always_written =
+       flags & (VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_PARTIAL_BIT);
+
+-   /* Get results from feedback buffers
+-    * Not possible for VK_QUERY_RESULT_PARTIAL_BIT
+-    */
+    if (pool->fb_buf) {
+-      /* If wait bit is set, wait poll until query is ready */
+-      if (flags & VK_QUERY_RESULT_WAIT_BIT)
+-         vn_query_feedback_wait_ready(dev, pool, firstQuery, queryCount);
++      if (vk_device_is_lost_no_report(&dev->base.vk))
++         return vn_error(dev->instance, VK_ERROR_DEVICE_LOST);
++      if (flags & VK_QUERY_RESULT_WAIT_BIT) {
++         result = vn_query_feedback_wait_ready(dev, pool, firstQuery, queryCount);
++         if (result != VK_SUCCESS)
++            return vn_error(dev->instance, result);
++      }
+
+       result = vn_get_query_pool_feedback(pool, firstQuery, queryCount, pData,
+                                           stride, flags);
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -3657,8 +3657,21 @@
+       const VkDeviceSize stride = vn_xfb_query_slot_size(pool);
+       VN_CMD_ENQUEUE(vkCmdCopyQueryPoolResults, handle, vn_query_pool_to_handle((struct vn_query_pool *)pool),
+                      record->query, record->query_count, pool->fb_buf->buf_handle,
+-                     record->query * stride, stride, VK_QUERY_RESULT_64_BIT |
+-                        VK_QUERY_RESULT_WITH_AVAILABILITY_BIT | VK_QUERY_RESULT_WAIT_BIT);
++                     record->query * stride, stride, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
++   }
++   /* A host polling the feedback can observe individual transfer writes.
++    * Publish the availability word only after the counters are host-visible.
++    */
++   vn_cmd_xfb_publish_transfer(handle);
++   const uint64_t available = 1;
++   list_for_each_entry(struct vn_cmd_query_record, record, records, head) {
++      const struct vn_query_pool *pool = record->query_pool;
++      const VkDeviceSize stride = vn_xfb_query_slot_size(pool);
++      for (uint32_t i = 0; i < record->query_count; i++) {
++         const VkDeviceSize offset = (record->query + i) * stride + stride - sizeof(available);
++         VN_CMD_ENQUEUE(vkCmdUpdateBuffer, handle, pool->fb_buf->buf_handle,
++                        offset, sizeof(available), &available);
++      }
+    }
+    vn_cmd_xfb_publish_transfer(handle);
+    vn_cmd_pool_free_query_records(vn_cmd_pool(cmd), records);
+--- a/src/virtio/vulkan/vn_feedback.c
++++ b/src/virtio/vulkan/vn_feedback.c
+@@ -636,18 +636,24 @@
+        * Set VK_QUERY_RESULT_64_BIT as we can convert it to 32 bit if app
+        * requested that.
+        *
+-       * Per spec: "vkCmdCopyQueryPoolResults is considered to be a transfer
+-       * operation, and its writes to buffer memory must be synchronized using
+-       * VK_PIPELINE_STAGE_TRANSFER_BIT and VK_ACCESS_TRANSFER_WRITE_BIT
+-       * before using the results."
+-       *
+-       * So we can reuse the flush barrier after this copy cmd.
++       * Record a separate availability write so the CPU can poll without
++       * observing a ready slot until the transfer of all counters is visible.
+        */
+       vn_CmdCopyQueryPoolResults(cmd_handle, pool_handle, query, count,
+                                  pool->fb_buf->buf_handle, offset, slot_size,
+-                                 VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+-                                    VK_QUERY_RESULT_64_BIT |
+-                                    VK_QUERY_RESULT_WAIT_BIT);
++                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
++
++      VkBufferMemoryBarrier counters = buf_barrier_before;
++      counters.dstAccessMask |= VK_ACCESS_HOST_READ_BIT;
++      vn_CmdPipelineBarrier(cmd_handle, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
++                            0, 0, NULL, 1, &counters, 0, NULL);
++      const uint64_t available = 1;
++      for (uint32_t i = 0; i < count; i++) {
++         const VkDeviceSize ready = offset + (i + 1) * slot_size - sizeof(available);
++         vn_CmdUpdateBuffer(cmd_handle, pool->fb_buf->buf_handle,
++                            ready, sizeof(available), &available);
++      }
+    } else {
+       vn_CmdFillBuffer(cmd_handle, pool->fb_buf->buf_handle, offset, buf_size,
+                        0);

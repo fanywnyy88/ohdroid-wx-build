@@ -1,0 +1,17 @@
+winehq-stable:amd64=11.0.0.0~resolute-1
+gstreamer1.0-plugins-base
+gstreamer1.0-plugins-good
+gstreamer1.0-libav
+fonts-dejavu-core
+libxcursor1
+libxi6
+libxrandr2
+libxrender1
+x11-utils
+seatd
+weston
+xwayland
+xkb-data
+udev
+libxcb-imdkit1
+fonts-wqy-zenhei

@@ -1,0 +1,39 @@
+From Kernarium bed988d66df0b767f0b508db6bada10fbda86707
+dependencies/patches/virglrenderer/venus-end-the-context-on-a-required-handle-that-arrives-as-object-id.patch
+The pipeline-cache backport uses this common validation helper.
+
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -166,6 +166,31 @@
+    return ctx->cs_fatal_error;
+ }
+ 
++/* The codec yields NULL for a non-dispatchable handle that the guest sends as
++ * object id 0, and refuses only an id that names no object of the type (and,
++ * for the first argument of a command, id 0 as well).  A handle the
++ * specification does not allow to be VK_NULL_HANDLE therefore reaches its
++ * handler as a null pointer, which the renderer reads or the driver
++ * dereferences.  A handler that needs such a handle asks here: a null one ends
++ * the context, as an id that names no object does.  `slot` says which handle
++ * of the command it was. */
++static inline bool
++vkr_context_refuse_null_handle(struct vkr_context *ctx,
++                               const void *handle,
++                               const char *command,
++                               const char *slot)
++{
++   if (handle)
++      return false;
++
++   vkr_log("%s: %s is the null handle", command, slot);
++   vkr_context_set_fatal(ctx);
++   return true;
++}
++
++#define VKR_REFUSE_NULL_HANDLE(ctx, handle)                                              \
++   vkr_context_refuse_null_handle((ctx), (handle), __func__, #handle)
++
+ static inline bool
+ vkr_context_validate_object_id_locked(struct vkr_context *ctx, vkr_object_id id)
+ {

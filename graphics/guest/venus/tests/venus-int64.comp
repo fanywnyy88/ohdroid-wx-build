@@ -1,0 +1,259 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifdef ADDRESS_STORAGE
+#extension GL_EXT_buffer_reference : require
+#endif
+#ifdef VECTOR_INTRINSICS
+#extension GL_EXT_spirv_intrinsics : require
+spirv_instruction(id = 77) uint64_t extract_lane(u64vec4 value, uint index);
+spirv_instruction(id = 78) u64vec4 insert_lane(u64vec4 value, uint64_t lane, uint index);
+spirv_instruction(id = 124) u64vec2 bitcast_u64vec2(uvec4 value);
+spirv_instruction(id = 124) uvec4 bitcast_uvec4(u64vec2 value);
+#endif
+layout(local_size_x = 64) in;
+
+#ifdef SPECIALIZATION_VALUES
+layout(constant_id = 0) const uint spec_seed = 9;
+layout(constant_id = 1) const uint64_t spec_delta = 0x56781234abcdeff0ul;
+layout(constant_id = 5) const int64_t spec_signed = -4294967301l;
+#endif
+
+#ifdef SPECIALIZATION_EXPRESSIONS
+const uint spec_shift = spec_seed & 63u;
+const uint64_t spec_mul = spec_delta * 0xf1dac003fffefffdul;
+const uint64_t spec_divisor = (spec_delta >> 31u) | 0x100000000ul;
+const uint64_t spec_numerator = (spec_mul ^ (spec_delta << spec_shift)) + 0xff123456cdef0123ul;
+const uint64_t spec_q = spec_numerator / spec_divisor;
+const uint64_t spec_r = spec_numerator % spec_divisor;
+const u64vec2 spec_lanes = u64vec2(spec_delta, spec_mul) + u64vec2(spec_q, spec_r);
+const u64vec2 spec_swapped = spec_lanes.yx;
+const bool spec_unsigned_low = spec_delta < 0x8000000000000000ul;
+const uint64_t spec_result = spec_unsigned_low ? (spec_swapped.x ^ spec_q) :
+                                                (spec_swapped.y ^ (spec_r << 32u));
+const int64_t spec_signed_div = spec_signed / 268435459l;
+const int64_t spec_signed_mod = spec_signed % 16777217l;
+const int spec_signed_low = int(spec_signed);
+const int64_t spec_signed_result = spec_signed_div + spec_signed_mod +
+    int64_t(spec_signed_low) - (spec_signed >> spec_shift);
+#endif
+
+#if defined(WIDE_STORAGE) || defined(EXTERNAL_VECTORS)
+struct WideInput {
+#ifdef EXTERNAL_VECTORS
+    u64vec3 values;
+    uint64_t tail;
+#else
+    uint64_t a;
+    int64_t b;
+    uint shift;
+    uint padding;
+#endif
+};
+#ifdef ADDRESS_STORAGE
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Data {
+#else
+layout(set = 0, binding = 0, std430) buffer Data {
+#endif
+    WideInput inputs[64];
+#ifdef EXTERNAL_VECTORS
+    u64vec2 results[];
+#else
+    uint64_t results[];
+#endif
+}
+#ifndef ADDRESS_STORAGE
+data
+#endif
+;
+layout(push_constant, std430) uniform Parameters {
+#ifdef EXTERNAL_VECTORS
+    u64vec4 words;
+#else
+#ifdef ADDRESS_STORAGE
+    uint64_t address;
+#endif
+    layout(offset = 8) uint64_t delta;
+#endif
+} params;
+#ifdef EXTERNAL_VECTORS
+layout(set = 0, binding = 1, std140) uniform WideUniform {
+    u64vec3 values;
+    uint64_t tail;
+} uniforms;
+#define STORE(index, value) data.results[(index) / 2u][(index) % 2u] = (value)
+#define STORE_PAIR(index, first, second) data.results[(index) / 2u] = u64vec2(first, second)
+#else
+#define STORE(index, value) data.results[index] = (value)
+#endif
+#else
+layout(set = 0, binding = 0, std430) buffer Data {
+    uvec2 words[];
+} data;
+#define STORE(index, value) data.words[192 + (index)] = unpackUint2x32(value)
+#endif
+
+#ifndef STORE_PAIR
+#define STORE_PAIR(index, first, second) STORE(index, first); STORE((index) + 1u, second)
+#endif
+
+#ifdef FUNCTION_SIGNATURES
+uint64_t unsigned_constant() {
+    return 0x70001000ffffabcdul;
+}
+
+int64_t signed_constant() {
+    return -30l;
+}
+
+uvec2 native_constant() {
+    return uvec2(0x01234567u, 0x24681357u);
+}
+
+uint64_t add_scalar(uint64_t lhs, uint64_t rhs) {
+    return lhs + rhs;
+}
+
+u64vec2 swap_lanes(u64vec2 value) {
+    return value.yx;
+}
+#endif
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint out_base = 18 * i;
+#ifdef EXTERNAL_VECTORS
+    u64vec4 args = params.words;
+#ifdef ADDRESS_STORAGE
+    Data data = Data(args.x);
+    uint64_t address_difference = uint64_t(data) ^ args.x;
+#else
+    uint64_t address_difference = args.x;
+#endif
+    u64vec3 input_values = data.inputs[i].values;
+    uint64_t tail_difference = data.inputs[i].tail - (0xcafe5000cafe0000ul + uint64_t(i));
+    uint64_t a = input_values.x + tail_difference;
+    uint64_t b = input_values.y;
+    int64_t sb = int64_t(b);
+    uint shift = uint(input_values.z);
+    u64vec3 uniform_values = uniforms.values;
+    uint64_t delta = args.y + args.z + args.w + address_difference +
+        (uniform_values.x ^ uniform_values.z) + (uniform_values.y ^ uniforms.tail);
+#elif defined(WIDE_STORAGE)
+#ifdef ADDRESS_STORAGE
+    Data data = Data(params.address);
+    uint64_t delta = params.delta + (uint64_t(data) ^ params.address);
+#else
+    uint64_t delta = params.delta;
+#endif
+    uint64_t a = data.inputs[i].a;
+    int64_t sb = data.inputs[i].b;
+    uint64_t b = uint64_t(sb);
+    uint shift = data.inputs[i].shift;
+#else
+    uint base = 3 * i;
+    uint64_t a = packUint2x32(data.words[base]);
+    uint64_t b = packUint2x32(data.words[base + 1]);
+    int64_t sb = int64_t(b);
+    uint shift = data.words[base + 2].x;
+    uint64_t delta = 0x12345678fffffffful;
+#endif
+    int64_t sa = int64_t(a);
+#ifdef FUNCTION_SIGNATURES
+    a = add_scalar(a, 0xfffffffful) - 0xfffffffful;
+    delta += unsigned_constant() + packUint2x32(native_constant()) -
+        (0x70001000ffffabcdul + 0x2468135701234567ul);
+    int64_t signed_offset = signed_constant();
+#else
+    int64_t signed_offset = -30l;
+#endif
+    uint convert_source = shift;
+#ifdef SPECIALIZATION_VALUES
+#ifdef SPECIALIZATION_EXPRESSIONS
+    delta += spec_result;
+#else
+    delta += spec_delta;
+#endif
+    convert_source += spec_seed;
+#endif
+#ifdef VECTOR_ARITHMETIC
+#ifdef VECTOR_INTRINSICS
+    u64vec2 left = bitcast_u64vec2(uvec4(unpackUint2x32(a), unpackUint2x32(b)));
+#else
+    u64vec2 left = u64vec2(a, b);
+#endif
+#ifdef FUNCTION_SIGNATURES
+    u64vec2 swapped = swap_lanes(left);
+#else
+    u64vec2 swapped = left.yx;
+#endif
+    u64vec3 left3 = u64vec3(left, delta);
+    u64vec3 right3 = u64vec3(swapped, a);
+    i64vec2 signed_left = i64vec2(left);
+    u64vec4 sum = u64vec4(left3, a) + u64vec4(right3, b);
+    uint64_t sum_z = sum.z;
+#ifdef VECTOR_INTRINSICS
+    sum = insert_lane(sum, sum.x, shift & 3u);
+    STORE(out_base, extract_lane(sum, shift & 3u));
+#else
+    sum[shift & 3u] = sum.x;
+    STORE(out_base, sum[shift & 3u]);
+#endif
+    STORE(out_base + 1, (left3 - right3).x);
+    STORE(out_base + 2, (left3 * right3).x);
+    STORE(out_base + 3, (left << uvec2(shift, 1)).x);
+    STORE(out_base + 4, (left >> uvec2(shift, 1)).x);
+    STORE(out_base + 5, uint64_t((signed_left >> uvec2(shift, 1)).x));
+    STORE(out_base + 6, uint64_t((-signed_left).x));
+    STORE(out_base + 7, (left ^ ((swapped | ~left) & swapped)).x);
+    STORE(out_base + 8, mix(swapped, left, lessThan(signed_left, signed_left.yx)).x);
+    int64_t converted = i64vec2(ivec2(int(convert_source), 0)).x;
+    STORE(out_base + 10, packUint2x32(uvec2(
+        uint(lessThanEqual(left, swapped).x) + 2 * uint(greaterThan(left, swapped).x) +
+        4 * uint(equal(left, swapped).x) + 8 * uint(notEqual(left, swapped).x),
+        uint(lessThanEqual(signed_left, signed_left.yx).x) +
+        2 * uint(greaterThan(signed_left, signed_left.yx).x) +
+        4 * uint(greaterThanEqual(signed_left, signed_left.yx).x))));
+    STORE(out_base + 11, sum_z);
+    STORE(out_base + 12, (u64vec2(uvec2(shift, 4)) * left).x);
+#ifdef VECTOR_INTRINSICS
+    STORE(out_base + 13, packUint2x32(bitcast_uvec4(left).xz));
+#else
+    STORE(out_base + 13, packUint2x32(uvec2(left)));
+#endif
+    u64vec2 divisor = u64vec2(b, 1u);
+    i64vec2 signed_divisor = i64vec2(sb, 1);
+    STORE_PAIR(out_base + 14, (left / divisor).x, (left % divisor).x);
+    STORE(out_base + 16, uint64_t((signed_left / signed_divisor).x));
+    STORE(out_base + 17, uint64_t((signed_left % signed_divisor).x));
+#else
+    STORE(out_base, a + b);
+    STORE(out_base + 1, a - b);
+    STORE(out_base + 2, a * b);
+    STORE(out_base + 3, a << shift);
+    STORE(out_base + 4, a >> shift);
+    STORE(out_base + 5, uint64_t(sa >> shift));
+    STORE(out_base + 6, uint64_t(-sa));
+    STORE(out_base + 7, a ^ ((b | ~a) & b));
+    STORE(out_base + 8, sa < sb ? a : b);
+    int64_t converted = int64_t(int(convert_source));
+    STORE(out_base + 10, packUint2x32(uvec2(uint(a <= b) + 2 * uint(a > b) +
+        4 * uint(a == b) + 8 * uint(a != b),
+        uint(sa <= sb) + 2 * uint(sa > sb) + 4 * uint(sa >= sb))));
+    STORE(out_base + 11, a + delta);
+    STORE(out_base + 12, uint64_t(shift) * a);
+    STORE(out_base + 13, packUint2x32(uvec2(uint(a), uint(int(sb)))));
+    STORE_PAIR(out_base + 14, a / b, a % b);
+    STORE(out_base + 16, uint64_t(sa / sb));
+    STORE(out_base + 17, uint64_t(sa % sb));
+#endif
+    converted += signed_offset;
+#ifdef SPECIALIZATION_VALUES
+#ifdef SPECIALIZATION_EXPRESSIONS
+    converted += spec_signed_result;
+#else
+    converted += spec_signed;
+#endif
+#endif
+    STORE(out_base + 9, uint64_t(converted));
+}

@@ -1,0 +1,172 @@
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -155,6 +155,7 @@
+    VN_DEBUG_TESS_EXECUTION = 1ull << 35,
+    VN_DEBUG_MSAA_SECONDARY_REPLAY = 1ull << 36,
+    VN_DEBUG_ORDERED_COUNT = 1ull << 37,
++   VN_DEBUG_ORDERED_COUNT_INSTANCES = 1ull << 38,
+ };
+
+ enum vn_perf {
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -49,6 +49,7 @@
+    { "tess_execution", VN_DEBUG_TESS_EXECUTION },
+    { "msaa_secondary_replay", VN_DEBUG_MSAA_SECONDARY_REPLAY },
+    { "ordered_count", VN_DEBUG_ORDERED_COUNT },
++   { "ordered_count_instances", VN_DEBUG_ORDERED_COUNT_INSTANCES },
+    { "null_index", VN_DEBUG_NULL_INDEX },
+    { "load_none", VN_DEBUG_LOAD_NONE },
+    { "compute_statistics", VN_DEBUG_COMPUTE_STATISTICS },
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -164,6 +164,7 @@
+    struct vn_indirect_draw_layout counted_layout;
+    uint32_t counted_max_draws;
+    VkQueryPool ordinary_statistics;
++   struct vn_vertex_replay_limits ordinary_instance_limits;
+    VkQueryPipelineStatisticFlags statistics;
+    bool tessellation;
+ #endif
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -3380,11 +3380,18 @@
+ ;
+
+ static bool
+-vn_vertex_replay_indirect_instance_restricted(const struct vk_properties *props,
+-                                               const VkGraphicsPipelineCreateInfo *info)
+-{
+-   if (props->supportsNonZeroFirstInstance)
+-      return false;
++vn_vertex_replay_per_vertex_inputs(const VkPipelineVertexInputStateCreateInfo *input)
++{
++   for (uint32_t i = 0; input && i < input->vertexBindingDescriptionCount; ++i) {
++      if (input->pVertexBindingDescriptions[i].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE)
++         return false;
++   }
++   return true;
++}
++
++static bool
++vn_vertex_replay_nonunit_divisors(const VkGraphicsPipelineCreateInfo *info)
++{
+    const VkPipelineDynamicStateCreateInfo *dynamic = info->pDynamicState;
+    for (uint32_t i = 0; dynamic && i < dynamic->dynamicStateCount; ++i) {
+       if (dynamic->pDynamicStates[i] == VK_DYNAMIC_STATE_VERTEX_INPUT_EXT)
+@@ -3693,6 +3700,7 @@
+    struct vn_pipeline *pipeline = vn_pipeline_from_handle(*pipelines);
+    assert(!pipeline->layout);
+    pipeline->layout = vn_pipeline_layout_ref(dev, layout);
++   const bool nonunit_divisors = vn_vertex_replay_nonunit_divisors(info);
+    pipeline->vertex_replay = (struct vn_vertex_replay_pipeline) {
+       .compute = compute, .capture = capture, .layout = layout->vertex_replay_layout, .app_layout = info->layout,
+       .index_capture = index_capture,
+@@ -3703,7 +3711,13 @@
+       .primitive_restart = primitive_restart, .dynamic_restart = dynamic_restart,
+       .counted = counted, .optional = optional,
+       .indirect_instance_restricted = (primitive_restart || dynamic_restart) &&
+-         vn_vertex_replay_indirect_instance_restricted(&dev->physical_device->base.vk.properties, info),
++         !dev->physical_device->base.vk.properties.supportsNonZeroFirstInstance && nonunit_divisors,
++      /* Changing firstInstance changes native vertex fetch for non-unit
++       * divisors. Split only when the fetched attributes stay identical.
++       */
++      .can_batch_instances = !nonunit_divisors,
++      .per_vertex_inputs = !shaders.input_words_per_vertex ||
++                           vn_vertex_replay_per_vertex_inputs(info->pVertexInputState),
+    };
+    if (VN_DEBUG(VERTEX_REPLAY))
+       vn_log(dev->instance, "WINETONG_VENUS_VERTEX_REPLAY_PIPELINE sets=0x%x output_words=%u input_words=%u",
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -2165,6 +2165,7 @@
+    VkDeviceSize offset;
+    uint32_t draw_index;
+    VkDescriptorSet draw_index_set;
++   struct vn_vertex_replay_limits *instance_limits;
+ };
+
+ static void
+@@ -2180,12 +2181,12 @@
+         .size = control->indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand) },
+       { .srcOffset = offsetof(struct vn_tess_count_indirect, draw_index),
+         .dstOffset = commands + offsetof(struct vn_vertex_indirect_commands, dispatch),
+-        .size = sizeof(uint32_t) },
++        .size = 3 * sizeof(uint32_t) },
+    };
+    vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VN_CMD_ENQUEUE(vkCmdCopyBuffer, handle, source->buffer, job->buffer,
+-                  source->draw_index_set ? 2 : 1, copies);
++                  (source->draw_index_set || source->instance_limits) ? 2 : 1, copies);
+    vn_cmd_vertex_replay_barrier(handle, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_COMPUTE, dev->vertex_indirect_pipeline);
+@@ -2379,7 +2380,16 @@
+    VkDeviceSize commands_offset = 0;
+    if (source) {
+       indirect.draw_index = source->draw_index;
+-      indirect.draw_index_from_buffer = source->draw_index_set != VK_NULL_HANDLE;
++      indirect.draw_index_from_buffer = source->draw_index_set != VK_NULL_HANDLE || source->instance_limits;
++      indirect.base_instance_from_buffer = source->instance_limits != NULL;
++      indirect.shared_capture = source->instance_limits != NULL && draw->indexed && pipeline->per_vertex_inputs;
++      if (source->instance_limits) {
++         *source->instance_limits = (struct vn_vertex_replay_limits) {
++            .records = indirect.max_records,
++            .groups_x = indirect.max_groups_x,
++            .groups_y = indirect.max_groups_y,
++         };
++      }
+       commands_offset = indirect.commands * sizeof(uint32_t);
+       vn_cmd_prepare_indirect_vertex_draw(handle, dev, source, job, &indirect);
+    } else {
+@@ -2480,6 +2490,15 @@
+    const uint32_t instances = source ? UINT32_MAX : draw->instance_count;
+    if (!replay_clipping && !vn_cmd_begin_geometry_output(handle, cmd, elements, instances, &geometry))
+       return true;
++   if (source && source->instance_limits && geometry && geometry->type == VN_STATISTICS_CLIPPING_OUTPUT) {
++      const struct vn_pipeline_assembly *assembly = &builder->assembly_pipeline->assembly;
++      const struct vk_properties *props = &dev->physical_device->base.vk.properties;
++      struct vn_vertex_replay_limits *limits = source->instance_limits;
++      limits->topology = assembly->dynamic_topology ? builder->dynamic_topology : assembly->topology;
++      limits->clip_capacity = geometry->clipping.primitive_capacity;
++      limits->clip_amplification = assembly->has_geometry ?
++         MAX2(1, (uint64_t)assembly->geometry_invocations * props->maxGeometryOutputVertices) : 1;
++   }
+    if (use_restart) {
+       VN_CMD_ENQUEUE(vkCmdBindIndexBuffer, handle, job->buffer, vn_vertex_restart_byte_offset(restart.replay),
+                      VK_INDEX_TYPE_UINT32);
+@@ -3742,19 +3761,28 @@
+       .count = 1,
+       .indexed = indexed,
+    };
++   if (!vn_cmd_prepare_indirect_statistics(handle, &draw) || !cmd->vertex_replay.pipeline)
++      goto unsupported;
++   const struct vn_vertex_replay_pipeline *pipeline = cmd->vertex_replay.pipeline;
++   /* Indexed instancing that fetches per-instance attributes still needs
++    * native capture for each instance. Leave oversized draws on fallback. */
++   const bool batch_instances = VN_DEBUG(ORDERED_COUNT_INSTANCES) && pipeline->can_batch_instances &&
++                                (!indexed || pipeline->per_vertex_inputs);
+    const struct vn_vertex_indirect_source indirect = {
+       .buffer = draw.buffer, .offset = draw.offset, .draw_index_set = cut->instance_set,
++      .instance_limits = batch_instances ? &cut->ordinary_instance_limits : NULL,
+    };
+    struct vn_vertex_replay_draw replay = { .indexed = indexed };
+-   if (!vn_cmd_prepare_indirect_statistics(handle, &draw) || !cmd->vertex_replay.pipeline ||
+-       !vn_cmd_replay_vertex_draw(handle, &replay, 0, &indirect) || builder->statistics_unavailable) {
+-      result = vk_command_buffer_get_record_result(&cmd->base.vk);
+-      return result == VK_SUCCESS ? VK_ERROR_FEATURE_NOT_PRESENT : result;
+-   }
++   if (!vn_cmd_replay_vertex_draw(handle, &replay, 0, &indirect) || builder->statistics_unavailable)
++      goto unsupported;
+
+    vn_CmdEndQuery(handle, cut->ordinary_statistics, 0);
+    vn_CmdEndRendering(handle);
+    return vn_EndCommandBuffer(handle);
++
++unsupported:
++   result = vk_command_buffer_get_record_result(&cmd->base.vk);
++   return result == VK_SUCCESS ? VK_ERROR_FEATURE_NOT_PRESENT : result;
+ }
+
+ static bool

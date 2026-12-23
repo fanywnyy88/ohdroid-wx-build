@@ -1,0 +1,9 @@
+/.env
+/.certs/
+/.local/
+/build/
+/oh_modules/
+/entry/build/
+/entry/oh_modules/
+/entry/.preview/
+/entry/.cxx/

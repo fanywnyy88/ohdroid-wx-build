@@ -1,0 +1,171 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Start the Xfce desktop. systemd runs this as ulix-desktop.service with
+# /dev/hvc0 as its output, so the markers and the X log reach the host's
+# console overlay. The host passes the effective DPI on the kernel command
+# line (ulix.dpi=N). The compositor can follow new display modes after boot.
+set -eu
+
+config=/etc/ulix
+state=/var/lib/ulix
+user=user
+home=/home/$user
+channels=$home/.config/xfce4/xfconf/xfce-perchannel-xml
+
+# Anything failing before the X server starts must reach the host as
+# ULIX_XFCE_START_FAILED; the boot splash has no other deadline.
+reported=0
+trap '[ "$reported" = 1 ] || printf "%s\n" ULIX_XFCE_START_FAILED' EXIT
+
+# The host accepts the desktop markers only after this line.
+printf '%s\n' ULIX_GUEST_READY
+
+dpi=$(sed -n 's/.*ulix\.dpi=\([0-9][0-9]*\).*/\1/p' /proc/cmdline | tail -n 1)
+case "$dpi" in ''|*[!0-9]*) dpi=160 ;; esac
+[ "$dpi" -ge 48 ] || dpi=48
+[ "$dpi" -le 960 ] || dpi=960
+# GTK scales controls in whole steps: S = round(D / 96) is the window scale,
+# D / S lays out text before that scale applies, and logical sizes (panel and
+# desktop icons) are divided by S. The physical ratio stays D / 96 throughout.
+window_scale=$(( (dpi + 48) / 96 ))
+[ "$window_scale" -ge 1 ] || window_scale=1
+[ "$window_scale" -le 4 ] || window_scale=4
+
+scaled() { # <base at 96 DPI> -> logical size
+    awk -v b="$1" -v d="$dpi" -v s="$window_scale" 'BEGIN { printf "%d", int(b * d / (96 * s) + 0.5) }'
+}
+
+physical() { # <base at 96 DPI> -> physical size
+    awk -v b="$1" -v d="$dpi" 'BEGIN { printf "%d", int(b * d / 96 + 0.5) }'
+}
+
+# Virgl takes the glamor Xorg config; plain 2D keeps the framebuffer one.
+xorg_config="$config/uml-xorg.conf"
+for features in /sys/bus/virtio/drivers/virtio_gpu/virtio*/features; do
+    [ -r "$features" ] || continue
+    # Virtio lists feature bit zero (VIRGL) first.
+    case "$(cat "$features")" in 1*) xorg_config="$config/uml-xorg-glamor.conf" ;; esac
+done
+
+mkdir -p "$state"
+install -d -o "$user" -g "$user" -m 0755 "$home/.config" "$home/.config/xfce4" \
+    "$home/.config/xfce4/xfconf" "$channels"
+
+# Ship the channel defaults when they change. The marker holds the digest of
+# the seed files; re-seeding also drops the DPI marker so the new files get
+# the current DPI below.
+seeds='xfce4-desktop.xml xfwm4.xml xsettings.xml'
+digest=$( { for seed in $seeds; do cat "$config/$seed"; done; } | sha256sum)
+digest=${digest%% *}
+if [ "$(cat "$state/desktop-defaults" 2>/dev/null)" != "$digest" ]; then
+    for seed in $seeds; do
+        install -o "$user" -g "$user" -m 0644 "$config/$seed" "$channels/$seed"
+    done
+    printf '%s\n' "$digest" > "$state/desktop-defaults"
+    rm -f "$state/desktop-dpi"
+fi
+
+apply_leaf() { # <channel file> <leaf name> <value>
+    awk -v name="$2" -v value="$3" '
+        index($0, "<property name=\"" name "\" type=") { sub(/ value="[^"]*"/, " value=\"" value "\"") }
+        { print }' "$1" > "$1.ulix"
+    cat "$1.ulix" > "$1"
+    rm "$1.ulix"
+}
+
+set_prop() { # <channel file> <leaf name> <value>
+    apply_leaf "$@"
+    if [ "$(channel_value "$1" "$2")" != "$3" ]; then
+        # The leaf is gone (an xfconf Reset rewrites the file without it):
+        # restore the shipped channel and apply again.
+        install -o "$user" -g "$user" -m 0644 "$config/$(basename "$1")" "$1"
+        apply_leaf "$@"
+    fi
+}
+
+channel_value() { # <channel file> <leaf name>
+    sed -n "s/.*name=\"$2\" type=\"[a-z]*\" value=\"\([^\"]*\)\".*/\1/p" "$1"
+}
+
+# Panel sizes are logical and therefore divided by the window scale. The
+# stock values come from the panel layout the image ships: scaling the live
+# values instead would compound on every DPI change. The user's channel file
+# is the layout xfce4-panel reads; it starts as a copy of the stock layout.
+scale_panels() {
+    stock=/etc/xdg/xfce4/panel/default.xml
+    [ -r "$stock" ] || return 0
+    file=$channels/xfce4-panel.xml
+    [ -r "$file" ] || install -o "$user" -g "$user" -m 0644 "$stock" "$file" || return 0
+    stocks=$(awk '
+        /<property name="panel-[0-9]+"/ {
+            match($0, /panel-[0-9]+/); panel = substr($0, RSTART + 6, RLENGTH - 6); icon = ""
+        }
+        panel && /<property name="icon-size" type="uint" value="[0-9]+"/ {
+            match($0, /value="[0-9]+"/); icon = substr($0, RSTART + 7, RLENGTH - 8)
+        }
+        panel && /<property name="size" type="uint" value="[0-9]+"/ {
+            match($0, /value="[0-9]+"/); print panel ":" substr($0, RSTART + 7, RLENGTH - 8) ":" icon
+            panel = ""
+        }' "$stock")
+    [ -n "$stocks" ] || return 0
+    awk -v stocks="$stocks" -v d="$dpi" -v s="$window_scale" '
+        function scaled(base) { return int(base * d / (96 * s) + 0.5) }
+        BEGIN {
+            n = split(stocks, rows, " ")
+            for (i = 1; i <= n; i++) { split(rows[i], f, ":"); size[f[1]] = f[2]; icon[f[1]] = f[3] }
+        }
+        /<property name="panel-[0-9]+"/ {
+            match($0, /panel-[0-9]+/); panel = substr($0, RSTART + 6, RLENGTH - 6); depth = index($0, "<")
+        }
+        panel && index($0, "<property name=\"size\" type=\"uint\" value=\"") {
+            if (size[panel] != "") sub(/ value="[0-9]+"/, " value=\"" scaled(size[panel]) "\"")
+        }
+        panel && index($0, "<property name=\"icon-size\" type=\"uint\" value=\"") {
+            if (icon[panel] != "") sub(/ value="[0-9]+"/, " value=\"" scaled(icon[panel]) "\"")
+        }
+        panel && index($0, "</property>") && index($0, "<") == depth { panel = "" }
+        { print }' "$file" > "$file.ulix"
+    cat "$file.ulix" > "$file"
+    rm "$file.ulix"
+}
+
+# xfconfd loads the channel files when the session bus starts, so the DPI is
+# applied here, before it exists. Only the leaves Ulix owns change; a user
+# theme or layout survives. The marker skips all of this on every boot where
+# the DPI did not change.
+if [ "$(cat "$state/desktop-dpi" 2>/dev/null)" != "$dpi" ]; then
+    cursor_theme=$(channel_value "$channels/xsettings.xml" CursorThemeName)
+    case "$cursor_theme" in ''|default) cursor_theme=Adwaita ;; esac
+    set_prop "$channels/xsettings.xml" DPI "$dpi"
+    set_prop "$channels/xsettings.xml" WindowScalingFactor "$window_scale"
+    set_prop "$channels/xsettings.xml" UnscaledDPI "$(( (dpi * 1024 + window_scale / 2) / window_scale ))"
+    set_prop "$channels/xsettings.xml" CursorThemeSize "$(physical 28)"
+    set_prop "$channels/xsettings.xml" CursorThemeName "$cursor_theme"
+    set_prop "$channels/xfce4-desktop.xml" icon-size "$(scaled 48)"
+    wm_theme=$(channel_value "$channels/xfwm4.xml" theme)
+    case "$wm_theme" in
+        ''|Default|Default-hdpi|Default-xhdpi)
+            if [ "$((dpi * 4))" -lt 480 ]; then wm_theme=Default
+            elif [ "$((dpi * 4))" -lt 672 ]; then wm_theme=Default-hdpi
+            else wm_theme=Default-xhdpi
+            fi
+            set_prop "$channels/xfwm4.xml" theme "$wm_theme"
+            ;;
+    esac
+    scale_panels
+    printf '%s\n' "$dpi" > "$state/desktop-dpi"
+fi
+
+# This launcher is the ulix-desktop.service process. The X server stays root
+# and keeps the DRM/VT access; ulix-session hands the desktop to the user.
+printf '%s\n' ULIX_XFCE_STARTING
+reported=1
+if ! (
+    exec startx /usr/local/sbin/ulix-session "$dpi" -- :0 vt1 \
+        -nolisten tcp -novtswitch -config "$xorg_config" -dpi "$dpi"
+); then
+    printf '%s\n' ULIX_XFCE_START_FAILED
+    exit 1
+fi
+printf '%s\n' ULIX_XFCE_ENDED

@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Mon, 23 Nov 2026 18:12:50 +0800
+Subject: [PATCH] drm/virtio: preserve byte size of non-mappable host blobs
+
+---
+ drivers/gpu/drm/virtio/virtgpu_vram.c | 21 +++++++++++++++------
+ 1 file changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/virtio/virtgpu_vram.c b/drivers/gpu/drm/virtio/virtgpu_vram.c
+index 1c5e420eb2876881e3a467497315a4c4eacf4cc7..314cc3ad6d1f9148d904bf8d6e96434ba78cdcbb 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_vram.c
++++ b/drivers/gpu/drm/virtio/virtgpu_vram.c
+@@ -206,12 +206,23 @@ int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
+ 	struct virtio_gpu_object_array *objs = NULL;
+ 	struct drm_gem_object *obj;
+ 	struct virtio_gpu_object_vram *vram;
++	bool mappable = params->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE;
++	size_t alignment = mappable ?
++		max_t(size_t, PAGE_SIZE, VIRTIO_GPU_HOST_VISIBLE_ALIGNMENT) : PAGE_SIZE;
++	size_t gem_size;
+ 	int ret;
+ 
+-	if (!params->size ||
+-	    params->size > ULONG_MAX - (VIRTIO_GPU_HOST_VISIBLE_ALIGNMENT - 1))
++	if (!params->size || params->size > ULONG_MAX - (alignment - 1))
+ 		return -EINVAL;
+ 
++	/*
++	 * GEM accounts in pages. Only a mapped blob needs that padding on
++	 * the wire: a device-local image has an exact allocation on the host.
++	 */
++	gem_size = ALIGN(params->size, alignment);
++	if (mappable)
++		params->size = gem_size;
++
+ 	vram = kzalloc(sizeof(*vram), GFP_KERNEL);
+ 	if (!vram)
+ 		return -ENOMEM;
+@@ -219,9 +230,7 @@ int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
+ 	obj = &vram->base.base.base;
+ 	obj->funcs = &virtio_gpu_vram_funcs;
+ 
+-	params->size = ALIGN(params->size,
+-			     VIRTIO_GPU_HOST_VISIBLE_ALIGNMENT);
+-	drm_gem_private_object_init(vgdev->ddev, obj, params->size);
++	drm_gem_private_object_init(vgdev->ddev, obj, gem_size);
+ 
+ 	if (wait_created) {
+ 		ret = -ENOMEM;
+@@ -256,7 +265,7 @@ int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
+ 		drm_gem_object_put(obj);
+ 		return ret;
+ 	}
+-	if (params->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE) {
++	if (mappable) {
+ 		ret = virtio_gpu_vram_map(&vram->base);
+ 		if (ret) {
+ 			/* The object may still be in the command's array. */

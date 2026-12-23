@@ -1,0 +1,416 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+if [ "$#" -ne 1 ] && { [ "$#" -ne 2 ] || [ "$1" != arm-full ]; }; then
+    printf 'usage: %s arm | arm-full [ONLINE_CPUS] | arm64-abi | arm64-tbi-off | user-memory | smp | hotplug | mmu-stress | shared-memory | futex-vmas | ubd-memory | ext4-reclaim-4k | ext4-reclaim-1k | vsock | linux-config | linux-hardening | x86 | x86-exceptions | x86-memory | x86-slice | x86-accounting | x86-tso\n' "$0" >&2
+    exit 2
+fi
+cd "$(dirname -- "$0")" || exit 2
+
+cpus=${2-1}
+case "$1" in
+    arm64-abi|arm64-tbi-off|user-memory|ubd-memory|vsock|linux-config) cpus=2 ;;
+    smp|hotplug|shared-memory|futex-vmas|ext4-reclaim-4k|ext4-reclaim-1k|linux-hardening|x86-memory|x86-slice|x86-accounting|x86-tso) cpus=4 ;;
+    mmu-stress|x86-exceptions) cpus=10 ;;
+esac
+case "$cpus" in
+    [1-9]|[1-5][0-9]|6[0-4]) ;;
+    *) printf 'expected a vCPU count from 1 to 64\n' >&2; exit 2 ;;
+esac
+expected=0
+if [ "$cpus" -gt 1 ]; then
+    expected=0-$((cpus - 1))
+fi
+online=$(cat /sys/devices/system/cpu/online) || exit 2
+machine=$(uname -m) || exit 2
+printf 'UML_KERNARIUM_ABI_ENV=%s,%s\n' "$machine" "$online"
+if [ "$online" != "$expected" ]; then
+    printf 'expected online guest vCPUs %s\n' "$expected" >&2
+    exit 2
+fi
+
+check_filesystem_reopen()
+(
+    fs=$1
+    mountpoint=$(mktemp -d "$PWD/mount.XXXXXXXX") || exit 1
+    loop_device=
+    trap 'umount "$mountpoint" 2>/dev/null; [ -z "$loop_device" ] || losetup -d "$loop_device"; rmdir "$mountpoint"' EXIT
+    loop_device=$(losetup --find --show "$fs.img") || exit 1
+    printf 'INFO %s loop device %s\n' "$fs" "$loop_device"
+    mount -t "$fs" "$loop_device" "$mountpoint" || exit 1
+    test "$(findmnt -n -o FSTYPE --target "$mountpoint")" = "$fs" || exit 1
+    printf 'UML %s write and reopen\n' "$fs" >"$mountpoint/payload.tmp" || exit 1
+    mv "$mountpoint/payload.tmp" "$mountpoint/payload" || exit 1
+    sync -f "$mountpoint" && umount "$mountpoint" || exit 1
+    mount -t "$fs" -o ro "$loop_device" "$mountpoint" || exit 1
+    printf 'UML %s write and reopen\n' "$fs" | cmp - "$mountpoint/payload" || exit 1
+    test ! -e "$mountpoint/payload.tmp" && umount "$mountpoint" || exit 1
+    printf 'PASS %s-mount-reopen\n' "$fs"
+)
+
+check_ipi_wakeup()
+{
+    status=0
+    timeout -k 5 180 python3 -B guest_ipi_wakeup.py "$cpus" >"$output" 2>&1 || status=$?
+    cat "$output"
+    [ "$status" -eq 0 ] &&
+        grep -qx "IPI_WAKEUP_OK $((cpus * 2000))" "$output" &&
+        grep -qx "IPI_WAKEUP_OK $((cpus * 8000))" "$output"
+}
+
+case "$1:$machine" in
+    arm:aarch64)
+        failed=0
+        output=$(mktemp) || exit 2
+        trap 'rm -f -- "$output"' EXIT
+        # The upstream 32-bit tracer expects its tracee's text at 0x10000.
+        # The separate 4 KiB layout is tested with the upstream leaf mode.
+        for mode in default extra tracer; do
+            case "$mode" in
+                default) set --; minimum=60 ;;
+                extra) set -- extra; minimum=50 ;;
+                tracer) set -- tracer; minimum=15 ;;
+            esac
+            printf 'UML_KERNARIUM_ARM_BEGIN=arm-64k,%s\n' "$mode"
+            timeout -k 5 300 ./arm-64k "$@" </dev/null >"$output" 2>&1
+            status=$?
+            cat "$output"
+            printf 'UML_KERNARIUM_ARM_EXIT=arm-64k,%s,%s\n' "$mode" "$status"
+            if [ "$status" -ne 0 ] || ! awk -v minimum="$minimum" '
+                /^a32-probe: 0 failure\(s\) in [0-9]+ check/ && $5 >= minimum { passed = 1 }
+                END { exit !passed }' "$output"; then
+                failed=1
+            fi
+        done
+        printf 'UML_KERNARIUM_ARM_BEGIN=arm-4k,leaf\n'
+        timeout -k 5 300 ./arm-4k leaf </dev/null
+        status=$?
+        printf 'UML_KERNARIUM_ARM_EXIT=arm-4k,leaf,%s\n' "$status"
+        if [ "$status" -ne 37 ]; then
+            failed=1
+        fi
+        printf 'UML_KERNARIUM_ARM_FAILURE=%s\n' "$failed"
+        exit "$failed"
+        ;;
+    arm-full:aarch64)
+        for tool in python3 as ld; do
+            if ! command -v "$tool" >/dev/null; then
+                printf 'missing guest tool %s\n' "$tool" >&2
+                exit 2
+            fi
+        done
+        dpkg-query -W python3 binutils
+        output=$(mktemp) || exit 2
+        trap 'rm -f -- "$output"' EXIT
+        timeout -k 5 900 python3 -B aarch32_guest_probe.py --elf ./arm-64k \
+            --elf-4k ./arm-4k --aarch64-helper aarch64_dirty.s --deadline 880 \
+            </dev/null >"$output" 2>&1
+        status=$?
+        cat "$output"
+        printf 'UML_KERNARIUM_ARM_FULL_EXIT=%s\n' "$status"
+        if [ "$status" -ne 0 ] || ! grep -qx 'aarch32-probe: 0 failure(s)' "$output"; then
+            exit 1
+        fi
+        /bin/true || exit 1
+        printf 'UML_KERNARIUM_ARM_FULL_ALIVE=yes\n'
+        ;;
+    arm64-abi:aarch64|arm64-tbi-off:aarch64|user-memory:aarch64|linux-hardening:aarch64)
+        mode=$1
+        mount -t tmpfs -o mode=1777 tmpfs /tmp || exit 2
+        trap 'umount /tmp' EXIT
+        case "$mode" in
+            arm64-abi) set -- ptrace_pstate ptrace_syscall_args signal_restart signal_unwind tagged_addr vdso vdso_libc native_window_unmap ;;
+            arm64-tbi-off) set -- tagged_addr ;;
+            user-memory) set -- user_strings stack_pointer ;;
+            linux-hardening)
+                # Check kernel policy before running ABI and signal workloads.
+                output=$(mktemp) || exit 2
+                trap 'rm -f -- "$output"; umount /tmp' EXIT
+                status=0
+                timeout -k 5 60 unshare --pid --fork --mount-proc ./kernel-config-hardening \
+                    </dev/null >"$output" 2>&1 || status=$?
+                cat "$output"
+                [ "$status" -eq 0 ] && grep -qx 'linux-hardening: 0 failure(s)' "$output" || exit 1
+                for check in hardening-config stack-config checkpoint-map-size checkpoint-kcmp checkpoint-ns-last-pid; do
+                    [ "$(grep -c "^PASS $check:" "$output")" -eq 1 ] || exit 1
+                done
+                set -- user_strings stack_pointer signal_restart signal_unwind
+                ;;
+        esac
+        failed=0
+        for probe do
+            status=0
+            printf 'UML_KERNARIUM_ARM64_ABI_BEGIN=%s\n' "$probe"
+            case "$probe" in
+                ptrace_pstate) timeout -k 5 60 python3 -B ptrace_pstate_probe.py ;;
+                ptrace_syscall_args) timeout -k 5 240 ./ptrace_syscall_args ;;
+                signal_restart) timeout -k 5 120 python3 -B signal_restart_probe.py ;;
+                signal_unwind) timeout -k 5 150 ./signal_unwind ;;
+                tagged_addr)
+                    tbi=on
+                    if [ "$mode" = arm64-tbi-off ]; then tbi=off; fi
+                    timeout -k 5 240 ./tagged_addr "--tbi=$tbi"
+                    ;;
+                vdso) timeout -k 5 150 ./vdso --seal=open ;;
+                vdso_libc) timeout -k 5 150 ./vdso_libc ;;
+                native_window_unmap) timeout -k 5 120 python3 -B native_window_unmap_probe.py ;;
+                user_strings) timeout -k 5 120 python3 -B user_strings_probe.py ;;
+                stack_pointer)
+                    if [ "$mode" = linux-hardening ]; then
+                        timeout -k 5 120 taskset -c 1 ./stack_pointer
+                    else
+                        timeout -k 5 120 ./stack_pointer
+                    fi
+                    ;;
+            esac </dev/null || status=$?
+            printf 'UML_KERNARIUM_ARM64_ABI_EXIT=%s,%s\n' "$probe" "$status"
+            if [ "$status" -ne 0 ]; then failed=1; fi
+        done
+        /bin/true || exit 1
+        printf 'UML_KERNARIUM_ARM64_ABI_ALIVE=yes\n'
+        if [ "$mode" = linux-hardening ] && [ "$failed" -eq 0 ]; then
+            printf 'UML_KERNARIUM_LINUX_HARDENING=pass\n'
+        fi
+        exit "$failed"
+        ;;
+    smp:aarch64)
+        # The upstream code-change test waits on a fault in a remote copy.
+        # Check both guest syscalls before starting its multi-process handshake.
+        python3 -B - <<'PY' || exit 2
+import ctypes
+import os
+
+libc = ctypes.CDLL(None, use_errno=True)
+fd = libc.syscall(282, 0)  # AArch64 userfaultfd
+if fd < 0:
+    raise SystemExit(f"userfaultfd: {os.strerror(ctypes.get_errno())}")
+os.close(fd)
+if libc.syscall(271, os.getpid(), 0, 0, 0, 0, 0) != 0:  # AArch64 process_vm_writev
+    raise SystemExit(f"process_vm_writev: {os.strerror(ctypes.get_errno())}")
+PY
+        output=$(mktemp) || exit 2
+        trap 'rm -f -- "$output"' EXIT
+        check_ipi_wakeup || exit 1
+        for probe in code_change fork_flush; do
+            case "$probe" in
+                code_change) rounds=3; verdict=code-change ;;
+                fork_flush) rounds=2; verdict=fork-flush ;;
+            esac
+            for round in $(seq "$rounds"); do
+                printf 'UML_KERNARIUM_SMP_BEGIN=%s,%s\n' "$probe" "$round"
+                status=0
+                timeout -k 5 120 "./$probe" >"$output" 2>&1 || status=$?
+                cat "$output"
+                if [ "$status" -ne 0 ] ||
+                    ! grep -Eq "^$verdict: abi=a64 checks=[1-9][0-9]* failed=0 verdict=ok$" "$output"; then
+                    exit 1
+                fi
+            done
+        done
+        printf 'UML_KERNARIUM_SMP_ALIVE=yes\n'
+        ;;
+    hotplug:aarch64)
+        output=$(mktemp) || exit 2
+        trap 'rm -f -- "$output"' EXIT
+        timeout -k 5 120 python3 -B check-cpu-hotplug.py || exit 1
+        check_ipi_wakeup || exit 1
+        printf 'UML_KERNARIUM_HOTPLUG_ALIVE=yes\n'
+        ;;
+    mmu-stress:aarch64)
+        output=$(mktemp) || exit 2
+        trap 'rm -f -- "$output"' EXIT
+        for probe in shared_mmap_stress fork_cow_coherence; do
+            case "$probe" in
+                shared_mmap_stress) verdict='^OK$' ;;
+                fork_cow_coherence) verdict='^FORK-COW OK ' ;;
+            esac
+            printf 'UML_KERNARIUM_MMU_BEGIN=%s\n' "$probe"
+            status=0
+            timeout -k 5 240 "./$probe" >"$output" 2>&1 || status=$?
+            sed "s/^/$probe: /" "$output"
+            printf 'UML_KERNARIUM_MMU_EXIT=%s,%s\n' "$probe" "$status"
+            if [ "$status" -ne 0 ] || [ "$(grep -Ec "$verdict" "$output")" -ne 1 ]; then
+                exit 1
+            fi
+        done
+        printf 'UML_KERNARIUM_MMU_ALIVE=yes\n'
+        ;;
+    shared-memory:aarch64)
+        # The upstream probe sends loopback packets and uses 4 KiB guest pages.
+        ip link set lo up && [ "$(getconf PAGESIZE)" = 4096 ] || exit 2
+        output=$(mktemp) || exit 2
+        trap 'rm -f -- "$output"' EXIT
+        status=0
+        timeout -k 5 420 python3 -B bpf_callbacks_probe.py </dev/null >"$output" 2>&1 || status=$?
+        cat "$output"
+        printf 'UML_KERNARIUM_BPF_CALLBACKS_EXIT=%s\n' "$status"
+        failed=0
+        if [ "$status" -ne 0 ] || ! grep -qx '0 failure(s)' "$output" ||
+            ! grep -q '^PASS no-jit:' "$output" || grep -q '^FAIL ' "$output"; then
+            failed=1
+        fi
+
+        status=0
+        timeout -k 5 600 ./shared_memory_probe all </dev/null >"$output" 2>&1 || status=$?
+        cat "$output"
+        printf 'UML_KERNARIUM_SHARED_MEMORY_EXIT=%s\n' "$status"
+        results=$(awk '$1 == "RESULT" && $3 == "PASS" {print $2}' "$output" | LC_ALL=C sort)
+        if [ "$status" -ne 0 ] || grep -q '^RESULT .* FAIL ' "$output" ||
+            [ "$results" != "$(cat shared-memory.expected)" ]; then
+            failed=1
+        fi
+        /bin/true || exit 1
+        printf 'UML_KERNARIUM_SHARED_MEMORY_ALIVE=yes\n'
+        exit "$failed"
+        ;;
+    futex-vmas:aarch64)
+        [ "$(getconf PAGESIZE)" = 4096 ] || exit 2
+        output=$(mktemp) || exit 2
+        trap 'rm -f -- "$output"' EXIT
+        status=0
+        timeout -k 5 95 ./futex_atomic </dev/null >"$output" 2>&1 || status=$?
+        cat "$output"
+        printf 'UML_KERNARIUM_FUTEX_EXIT=%s\n' "$status"
+        failed=0
+        if [ "$status" -ne 0 ] || ! grep -qx 'UML_FUTEX_ATOMIC: PASS' "$output"; then
+            failed=1
+        fi
+
+        status=0
+        timeout -k 5 300 ./exit_shared_vmas 20000 10000 </dev/null >"$output" 2>&1 || status=$?
+        cat "$output"
+        printf 'UML_KERNARIUM_EXIT_SHARED_VMAS_EXIT=%s\n' "$status"
+        if [ "$status" -ne 0 ] || [ "$(grep -c '^RESULT exit-shared-vmas ' "$output")" -ne 1 ] ||
+            ! grep -q '^RESULT exit-shared-vmas PASS ' "$output"; then
+            failed=1
+        fi
+        /bin/true || exit 1
+        printf 'UML_KERNARIUM_FUTEX_VMAS_ALIVE=yes\n'
+        exit "$failed"
+        ;;
+    ubd-memory:aarch64|ext4-reclaim-4k:aarch64|ext4-reclaim-1k:aarch64)
+        # Match the upstream disposable raw disks and keep the root UBD separate.
+        case "$1" in
+            ubd-memory) sectors=131072; limit=300; set -- ubd_request_memory_probe.py /dev/ubdb ;;
+            ext4-reclaim-4k) sectors=2097152; limit=900; set -- ext4_prealloc_reclaim_probe.py /dev/ubdb 4096 ;;
+            ext4-reclaim-1k) sectors=2097152; limit=900; set -- ext4_prealloc_reclaim_probe.py /dev/ubdb 1024 ;;
+        esac
+        [ "$(cat /sys/block/ubdb/size)" = "$sectors" ] && [ -b /dev/ubdb ] || exit 2
+        if grep -Eq '^/dev/ubdb[0-9]* |^[^ ]+ /mnt ' /proc/mounts; then exit 2; fi
+        mount -t tmpfs -o mode=1777 tmpfs /tmp || exit 2
+        output=$(mktemp) || exit 2
+        trap 'rm -f -- "$output"; umount /tmp' EXIT
+        status=0
+        timeout -k 5 "$limit" python3 -B "$@" </dev/null > "$output" 2>&1 || status=$?
+        cat "$output"
+        printf 'UML_KERNARIUM_STORAGE_EXIT=%s,%s\n' "$1" "$status"
+        [ "$status" -eq 0 ] || exit 1
+        awk -v probe="$1" '
+            /^(UBD_(REQUESTS|ALLOCATIONS|DATA)|EXT4_PA_(RECLAIM|FREE|CONTENT|FSCK)) / {
+                count[$1]++
+                for (i = 2; i <= NF; i++) {
+                    split($i, field, "=")
+                    value[$1, field[1]] = field[2]
+                }
+            }
+            END {
+                if (probe == "ubd_request_memory_probe.py") {
+                    exit !(count["UBD_REQUESTS"] == 1 && count["UBD_ALLOCATIONS"] == 1 &&
+                        count["UBD_DATA"] == 1 && value["UBD_REQUESTS", "reads"] > 0 &&
+                        value["UBD_REQUESTS", "writes"] > 0 && value["UBD_REQUESTS", "discards"] > 0 &&
+                        value["UBD_REQUESTS", "flushes"] > 0 && value["UBD_ALLOCATIONS", "submissions"] > 0 &&
+                        value["UBD_ALLOCATIONS", "driver"] == "0" && value["UBD_ALLOCATIONS", "lost"] == "0" &&
+                        value["UBD_DATA", "mismatches"] == "0")
+                }
+                exit !(count["EXT4_PA_RECLAIM"] == 1 && count["EXT4_PA_FREE"] == 1 &&
+                    count["EXT4_PA_CONTENT"] == 1 && count["EXT4_PA_FSCK"] == 1 &&
+                    value["EXT4_PA_RECLAIM", "releases"] >= 200 && value["EXT4_PA_RECLAIM", "nofail_in_release"] == "0" &&
+                    value["EXT4_PA_FREE", "before"] > 0 && value["EXT4_PA_FREE", "before"] == value["EXT4_PA_FREE", "after"] &&
+                    value["EXT4_PA_CONTENT", "mismatches"] == "0" && value["EXT4_PA_FSCK", "rc"] == "0")
+            }' "$output" || exit 1
+        printf 'UML_KERNARIUM_STORAGE_VERDICT=pass\n'
+        ;;
+    linux-config:aarch64)
+        output=$(mktemp) || exit 2
+        trap 'rm -f -- "$output"' EXIT
+        status=0
+        timeout -k 5 120 unshare --net ./kernel-config-linux </dev/null >"$output" 2>&1 || status=$?
+        cat "$output"
+        [ "$status" -eq 0 ] && grep -qx 'linux: 0 failure(s)' "$output" || exit 1
+        for check in igmp-proc multicast-join multicast-listed multicast-loop no-rds no-port-16385-listener \
+            sysv-ipc nfs-client xfs-btrfs-smb sctp virtio-drivers vsock-loopback macvlan xfrm-spi \
+            ra-rt-table-default ra-rt-table-route; do
+            [ "$(grep -c "^PASS $check:" "$output")" -eq 1 ] || exit 1
+        done
+        grep -Eq '^PASS ra-rt-table-route: .*\(expected \[254\], IPv6 multiple tables off\)$' "$output" || exit 1
+        grep -Eq '^PASS vsock-loopback: one byte through CID 1 port [0-9]+$' "$output" || exit 1
+        check_filesystem_reopen xfs && check_filesystem_reopen btrfs || exit 1
+        printf 'UML_KERNARIUM_LINUX_CONFIG=pass\n'
+        ;;
+    vsock:aarch64)
+        # A virtio device with a bound driver must exist in addition to AF_VSOCK.
+        bound=no
+        for device in /sys/bus/virtio/devices/*; do
+            if [ -L "$device/driver" ] && grep -Fxq 0x0013 "$device/device"; then
+                bound=yes
+                break
+            fi
+        done
+        [ "$bound" = yes ] || exit 1
+        timeout -k 5 240 python3 -u vsock_server.py 5000 </dev/null >./vsock-server.log 2>&1 &
+        server=$!
+        sleep 1
+        if ! kill -0 "$server" 2>/dev/null; then
+            cat ./vsock-server.log
+            exit 1
+        fi
+        printf 'UML_KERNARIUM_VSOCK_GUEST_READY=yes\n'
+        ;;
+    x86:x86_64|x86-exceptions:x86_64)
+        timeout -k 5 300 ./exception-probe ./exception-probe32 </dev/null
+        status=$?
+        printf 'UML_KERNARIUM_X86_EXIT=%s\n' "$status"
+        exit "$status"
+        ;;
+    x86-memory:x86_64|x86-slice:x86_64)
+        status=0
+        if [ "$1" = x86-slice ]; then
+            timeout -k 5 300 ./exception-probe ./exception-probe32 </dev/null || status=$?
+        fi
+        if [ "$status" -eq 0 ]; then ./run-kernarium-x86-memory || status=$?; fi
+        if [ "$1" = x86-slice ] && [ "$status" -eq 0 ]; then
+            ./run-kernarium-x86-slice || status=$?
+        fi
+        printf 'UML_KERNARIUM_X86_EXIT=%s\n' "$status"
+        exit "$status"
+        ;;
+    x86-accounting:x86_64)
+        printf 'UML_X86_ACCOUNTING_READY\n'
+        IFS= read -r mode || exit 2
+        status=0
+        case "$mode" in
+            bare|text|rwx) timeout -k 5 180 ./fork-flush-probe "$mode" 1000 </dev/null || status=$? ;;
+            data|code) timeout -k 5 120 ./page-cache-flush-probe "$mode" </dev/null || status=$? ;;
+            *) printf 'unknown x86 accounting mode %s\n' "$mode" >&2; exit 2 ;;
+        esac
+        printf 'UML_X86_ACCOUNTING_GUEST_DONE=%s,%s\n' "$mode" "$status"
+        exit "$status"
+        ;;
+    x86-tso:x86_64)
+        printf 'UML_X86_TSO_READY\n'
+        while read -r probe scenario; do
+            case "$probe" in
+                tso-litmus-probe|tso-litmus-probe32) ;;
+                *) printf 'unknown x86 TSO probe %s\n' "$probe" >&2; exit 2 ;;
+            esac
+            status=0
+            printf 'UML_X86_TSO_BEGIN=%s,%s\n' "$probe" "$scenario"
+            timeout -k 5 900 "./$probe" "$scenario" 1000000 </dev/null || status=$?
+            printf 'UML_X86_TSO_DONE=%s,%s,%s\n' "$probe" "$scenario" "$status"
+        done
+        ;;
+    *)
+        printf 'unexpected test ABI or guest architecture\n' >&2
+        exit 2
+        ;;
+esac

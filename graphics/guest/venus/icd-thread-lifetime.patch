@@ -1,0 +1,16 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -189,5 +189,11 @@ vn_link_args = [
+   ld_args_gc_sections,
+   vulkan_icd_link_args,
+ ]
+-
++
++if host_machine.system() == 'linux'
++  # vn_tls_free remains registered until each client thread exits, and
++  # the Vulkan loader can close the ICD after destroying the last instance.
++  vn_link_args += ['-Wl,-z,nodelete']
++endif
++
+ vn_libs = []

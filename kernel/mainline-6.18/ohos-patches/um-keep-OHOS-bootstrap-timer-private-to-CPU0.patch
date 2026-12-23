@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Sat, 21 Nov 2026 13:53:11 +0800
+Subject: [PATCH] um: keep OHOS bootstrap timer private to CPU0
+
+Generic UML registers a clockevent on every secondary CPU, including
+after hotplug. Those registrations replaced the process timer ID
+reserved for the boot CPU and left extra host timers behind.
+
+Keep each carrier timerfd across clockevent registrations and disarm
+it before registration. CPU 0 creates the POSIX timer during early boot
+and releases it when switching to the cooperative timer.
+---
+ arch/um/os-OHOS/time.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/arch/um/os-OHOS/time.c b/arch/um/os-OHOS/time.c
+index f927342e92ebe1c35774e44311471459f75c9731..bf75590ad68cd69247ff6ead8429b218170d0de4 100644
+--- a/arch/um/os-OHOS/time.c
++++ b/arch/um/os-OHOS/time.c
+@@ -34,6 +34,8 @@ static int boot_timer_open;
+ static int timer_fds[CONFIG_NR_CPUS] = { [0 ... CONFIG_NR_CPUS - 1] = -1 };
+ static struct itimerspec boot_schedule;
+ 
++static int program_timer(int cpu, const struct itimerspec *schedule);
++
+ _Static_assert(sizeof(int) == 4 && sizeof(struct timespec) == 16 &&
+ 	       offsetof(struct timespec, tv_nsec) == 8,
+ 	       "unexpected arm64 kernel timer ABI");
+@@ -80,7 +82,18 @@ static void close_boot_timer(void)
+ int os_timer_create(void)
+ {
+ 	struct sigevent event = { .sigev_notify = SIGEV_THREAD_ID, .sigev_signo = SIGALRM };
+-	pid_t tid = gettid();
++	const struct itimerspec disabled = { };
++	int cpu = uml_curr_cpu();
++	pid_t tid;
++
++	/*
++	 * The carrier keeps its timerfd across Linux clockevent registrations.
++	 * A re-onlined CPU starts with the same disarmed state as on first boot.
++	 */
++	if (cpu || timer_fds[0] >= 0)
++		return program_timer(cpu, &disabled);
++
++	tid = gettid();
+ 
+ 	/*
+ 	 * The Linux LP64 sigevent UAPI puts the target TID at offset 16.

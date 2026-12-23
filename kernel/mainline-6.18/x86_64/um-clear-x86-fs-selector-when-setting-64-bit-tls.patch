@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Tue, 24 Nov 2026 17:58:23 +0800
+Subject: [PATCH] um: clear x86 FS selector when setting 64-bit TLS
+
+Native Linux clears the FS selector on ARCH_SET_FS and 64-bit CLONE_SETTLS. UML kept the old selector, so set_thread_area could then overwrite the independently installed base when updating that GDT entry. WoW64 updates its 32-bit thread area during pthread startup and could leave Linux code addressing the Windows TEB instead of its thread descriptor.
+---
+ arch/arm64/um/tls.c             | 8 ++++++--
+ arch/arm64/um/x86_64_syscalls.c | 1 +
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/um/tls.c b/arch/arm64/um/tls.c
+index b18a097e862abd9fb5893f912a0d490d281c8cb5..8c38380f7aa8490657c9c4d39824b0cebcad63a0 100644
+--- a/arch/arm64/um/tls.c
++++ b/arch/arm64/um/tls.c
+@@ -15,9 +15,13 @@ void clear_flushed_tls(struct task_struct *task)
+ 
+ int arch_set_tls(struct task_struct *task, unsigned long tls)
+ {
+-	if (upt_x86_32_task_mode(&task->thread.regs.regs))
++	struct uml_pt_regs *regs = &task->thread.regs.regs;
++
++	if (upt_x86_32_task_mode(regs))
+ 		return uml_x86_32_set_task_tls(task, tls);
+-	UPT_X86_64_FS_BASE(&task->thread.regs.regs) = tls;
++	/* CLONE_SETTLS installs a 64-bit base independent of the parent's GDT. */
++	upt_x86_64_set_segment_selector(regs, 4, 0);
++	UPT_X86_64_FS_BASE(regs) = tls;
+ 	return 0;
+ }
+ 
+diff --git a/arch/arm64/um/x86_64_syscalls.c b/arch/arm64/um/x86_64_syscalls.c
+index 5aa081370420d7d19899a17b77f6acac61c68cfe..10f9470a86a997fffb9a0b8a5ec66ce2b3e7e7d1 100644
+--- a/arch/arm64/um/x86_64_syscalls.c
++++ b/arch/arm64/um/x86_64_syscalls.c
+@@ -629,6 +629,7 @@ long uml_x86_64_arch_prctl(struct uml_pt_regs *regs)
+ 
+ 	switch (operation) {
+ 	case UML_ARCH_SET_FS:
++		upt_x86_64_set_segment_selector(regs, 4, 0);
+ 		UPT_X86_64_FS_BASE(regs) = address;
+ 		return 0;
+ 	case UML_ARCH_SET_GS:

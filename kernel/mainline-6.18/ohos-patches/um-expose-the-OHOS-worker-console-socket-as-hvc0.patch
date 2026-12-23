@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Fri, 20 Nov 2026 00:03:28 +0800
+Subject: [PATCH] um: expose the OHOS worker console socket as hvc0
+
+---
+ arch/um/drivers/Kconfig     |  8 ++++++++
+ arch/um/drivers/Makefile    |  2 ++
+ arch/um/drivers/ohos_hvc.c  | 35 +++++++++++++++++++++++++++++++++++
+ arch/um/include/shared/os.h |  2 ++
+ arch/um/os-OHOS/Makefile    |  1 +
+ arch/um/os-OHOS/hvc.c       | 25 +++++++++++++++++++++++++
+ 6 files changed, 73 insertions(+)
+ create mode 100644 arch/um/drivers/ohos_hvc.c
+ create mode 100644 arch/um/os-OHOS/hvc.c
+
+diff --git a/arch/um/drivers/Kconfig b/arch/um/drivers/Kconfig
+index 49647d75057b9e4627bda164b35332c5d7aaec61..2296ff9cb7451df13c02d498ff13a51e440b8cf7 100644
+--- a/arch/um/drivers/Kconfig
++++ b/arch/um/drivers/Kconfig
+@@ -11,6 +11,14 @@ config UML_STDIO_CONSOLE
+ 	  this when the standard Linux virtual-terminal and framebuffer-console
+ 	  stack owns the tty major instead.
+ 
++config UML_OHOS_HVC
++	bool "OHOS worker socket console on hvc0"
++	depends on TTY && "$(UML_HOST_OS)" = "OHOS"
++	select HVC_DRIVER
++	help
++	  Use the Native worker's inherited socket for a local guest console
++	  with a controlling tty and job control.
++
+ config STDERR_CONSOLE
+ 	bool "stderr console"
+ 	default y
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index 391e5e0231c11a023fbc3f6b1c6a8239eb6d81e7..5c1a66142e6112bc220bc83b7018c3c7c4edeaa8 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -28,6 +28,8 @@ vfio_uml-objs := vfio_kern.o vfio_user.o
+ 
+ obj-y := fd.o chan_kern.o chan_user.o line.o
+ obj-$(CONFIG_UML_STDIO_CONSOLE) += stdio_console.o
++obj-$(CONFIG_UML_OHOS_HVC) += ohos_hvc.o
++CFLAGS_ohos_hvc.o += -I$(srctree)/drivers/tty/hvc
+ obj-$(CONFIG_SSL) += ssl.o
+ obj-$(CONFIG_STDERR_CONSOLE) += stderr_console.o
+ 
+diff --git a/arch/um/drivers/ohos_hvc.c b/arch/um/drivers/ohos_hvc.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6f8d34679aa6b896ffc1a4e4f2b81f8b3236b82
+--- /dev/null
++++ b/arch/um/drivers/ohos_hvc.c
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <linux/err.h>
++#include <linux/init.h>
++#include <linux/tty.h>
++#include <os.h>
++
++#include "hvc_console.h"
++
++static ssize_t ohos_hvc_read(u32 term, u8 *buffer, size_t count)
++{
++	return os_ohos_hvc_read(buffer, count);
++}
++
++static ssize_t ohos_hvc_write(u32 term, const u8 *buffer, size_t count)
++{
++	return os_ohos_hvc_write(buffer, count);
++}
++
++static const struct hv_ops ohos_hvc_ops = {
++	.get_chars = ohos_hvc_read,
++	.put_chars = ohos_hvc_write,
++};
++
++static int __init ohos_hvc_console_init(void)
++{
++	return hvc_instantiate(0, 0, &ohos_hvc_ops);
++}
++console_initcall(ohos_hvc_console_init);
++
++static int __init ohos_hvc_init(void)
++{
++	return PTR_ERR_OR_ZERO(hvc_alloc(0, 0, &ohos_hvc_ops, 256));
++}
++device_initcall(ohos_hvc_init);
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index e6fd29c6e3401c43d51221a77f5e4fd0f0e686ec..b9c50d4a1d20921d1e2c764ff7f305256e901dbf 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -152,6 +152,8 @@ extern int os_write_file(int fd, const void *buf, int count);
+ extern int os_error_is_would_block(int error);
+ extern int os_error_is_disconnect(int error);
+ extern int os_sync_file(int fd);
++extern int os_ohos_hvc_read(void *buffer, int length);
++extern int os_ohos_hvc_write(const void *buffer, int length);
+ extern int os_file_size(const char *file, unsigned long long *size_out);
+ extern int os_pread_file(int fd, void *buf, int len, unsigned long long offset);
+ extern int os_pwrite_file(int fd, const void *buf, int count, unsigned long long offset);
+diff --git a/arch/um/os-OHOS/Makefile b/arch/um/os-OHOS/Makefile
+index ba391f11d0cb2888d99e29a1fb9b08415d33d26a..5dd45fa7b619839175073eac7151f5ee3580a087 100644
+--- a/arch/um/os-OHOS/Makefile
++++ b/arch/um/os-OHOS/Makefile
+@@ -2,6 +2,7 @@
+ 
+ obj-y := carrier.o clock.o file.o irq.o main.o memory.o fault_context.o \
+ 	 signal.o skas_mem.o start_up.o time.o umid.o util.o
++obj-$(CONFIG_UML_OHOS_HVC) += hvc.o
+ USER_OBJS := $(obj-y)
+ CFLAGS_file.o += $(if $(CONFIG_BLK_DEV_UBD),-DUML_OHOS_UBD)
+ 
+diff --git a/arch/um/os-OHOS/hvc.c b/arch/um/os-OHOS/hvc.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e8c05eb5402756ff185c4748d2e0546266d4128
+--- /dev/null
++++ b/arch/um/os-OHOS/hvc.c
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <errno.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#include <os.h>
++
++int os_ohos_hvc_read(void *buffer, int length)
++{
++	ssize_t result;
++
++	CATCH_EINTR(result = recv(STDIN_FILENO, buffer, length, MSG_DONTWAIT));
++	if (result < 0)
++		return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -errno;
++	return result == 0 ? -EPIPE : result;
++}
++
++int os_ohos_hvc_write(const void *buffer, int length)
++{
++	ssize_t result;
++
++	CATCH_EINTR(result = send(STDOUT_FILENO, buffer, length,
++				  MSG_DONTWAIT | MSG_NOSIGNAL));
++	return result < 0 ? -errno : result;
++}

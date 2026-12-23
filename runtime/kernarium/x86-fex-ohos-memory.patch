@@ -1,0 +1,82 @@
+diff --git a/FEXCore/Source/Utils/Allocator.cpp b/FEXCore/Source/Utils/Allocator.cpp
+index dccd74b97efcc5a93de9f1af3fb0f24bde543367..f9d461fd9346a9414ff7ba118fe5e99d3e040fd0 100644
+--- a/FEXCore/Source/Utils/Allocator.cpp
++++ b/FEXCore/Source/Utils/Allocator.cpp
+@@ -39,7 +39,7 @@ std::pmr::memory_resource* get_default_resource() {
+ } // namespace fextl::pmr
+ 
+ namespace FEXCore::Allocator {
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__OHOS__)
+ namespace {
+   ExecutableMemoryHooks ExecutableHooks {};
+   thread_local uint32_t ExecutableWriteDepth {};
+diff --git a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+index b20209542abc8ff019829ffc04fe24e0ab3038b5..88162333b458ea7900fb5f94e2644ad091b6033b 100644
+--- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
++++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+@@ -132,7 +132,7 @@ FEX_DEFAULT_VISIBILITY extern void VirtualName(const char* Name, void* Ptr, size
+ 
+ // All commit parameters are ignored here, they are unnecessary as Linux supports overcommit
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__OHOS__)
+ /* Darwin forbids writable-and-executable mappings for a hardened process and
+  * gives JIT memory per-thread write protection instead. An embedding host owns
+  * that memory: it installs these hooks before it creates a context, and
+@@ -163,16 +163,16 @@ FEX_DEFAULT_VISIBILITY void EndExecutableWrite();
+ #endif
+ 
+ /* Brackets every write to executable memory. On Darwin it opens the thread's
+- * JIT write window for its lifetime; elsewhere it costs nothing. */
++ * JIT write window for its lifetime. OHOS uses the embedder's policy. */
+ class ScopedExecutableWrite final {
+ public:
+   ScopedExecutableWrite() {
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__OHOS__)
+     BeginExecutableWrite();
+ #endif
+   }
+   ~ScopedExecutableWrite() {
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__OHOS__)
+     EndExecutableWrite();
+ #endif
+   }
+@@ -185,7 +185,7 @@ public:
+  * branched to and flushed. */
+ template<typename T>
+ inline T* WritableAlias(T* Executable) {
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__OHOS__)
+   return static_cast<T*>(GetExecutableMemoryHooks().WritableAlias(Executable));
+ #else
+   return Executable;
+@@ -193,7 +193,7 @@ inline T* WritableAlias(T* Executable) {
+ }
+ 
+ inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true) {
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__OHOS__)
+   if (Execute) {
+     const ExecutableMemoryHooks& Hooks = GetExecutableMemoryHooks();
+     if (!Hooks.Allocate) {
+@@ -208,7 +208,7 @@ inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true)
+ }
+ 
+ inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__OHOS__)
+   if (Execute) {
+     // The embedder's allocator places executable memory, never FEXCore.
+     return Base == nullptr ? VirtualAlloc(Size, true, Commit) : nullptr;
+@@ -270,7 +270,7 @@ inline void VirtualTHPControl(const void* Ptr, size_t Size, THPControl Control)
+ 
+ /* Frees memory that VirtualAlloc returned with Execute set. */
+ inline void VirtualFreeExecutable(void* Ptr, size_t Size) {
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__OHOS__)
+   GetExecutableMemoryHooks().Free(Ptr, Size);
+ #else
+   VirtualFree(Ptr, Size);

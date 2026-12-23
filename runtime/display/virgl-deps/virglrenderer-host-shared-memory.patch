@@ -1,0 +1,116 @@
+diff --git a/src/meson.build b/src/meson.build
+index 6fc7f7d..1758658 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -32,6 +32,7 @@ endif
+ virgl_sources = [
+    'virgl_context.c',
+    'virgl_fence.c',
++   'virgl_host_memory.c',
+    'virgl_iov.c',
+    'virgl_resource.c',
+    'virgl_util.c',
+diff --git a/src/virgl_host_memory.c b/src/virgl_host_memory.c
+new file mode 100644
+index 0000000..394da84
+--- /dev/null
++++ b/src/virgl_host_memory.c
+@@ -0,0 +1,68 @@
++/*
++ * Copyright 2026 The linux-um-darwin Authors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "virgl_host_memory.h"
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "util/anon_file.h"
++
++struct virgl_host_shm *
++virgl_host_shm_alloc(uint64_t size, uint64_t alignment)
++{
++   const uint64_t page_size = (uint64_t)getpagesize();
++   if (alignment < page_size)
++      alignment = page_size;
++   if (!alignment || size > UINT64_MAX - alignment + 1)
++      return NULL;
++
++   const uint64_t remainder = size % alignment;
++   const uint64_t aligned_size = remainder ? size + alignment - remainder : size;
++   if (!aligned_size || aligned_size > SIZE_MAX || aligned_size > INT64_MAX)
++      return NULL;
++
++   int fd = os_create_anonymous_file((off_t)aligned_size, "virgl-host-mem");
++   if (fd < 0)
++      return NULL;
++
++   void *ptr = mmap(NULL, (size_t)aligned_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++   if (ptr == MAP_FAILED) {
++      close(fd);
++      return NULL;
++   }
++
++   if ((uintptr_t)ptr % alignment) {
++      munmap(ptr, (size_t)aligned_size);
++      close(fd);
++      return NULL;
++   }
++
++   struct virgl_host_shm *shm = calloc(1, sizeof(*shm));
++   if (!shm) {
++      munmap(ptr, (size_t)aligned_size);
++      close(fd);
++      return NULL;
++   }
++
++   shm->fd = fd;
++   shm->ptr = ptr;
++   shm->size = (size_t)aligned_size;
++   return shm;
++}
++
++void
++virgl_host_shm_free(struct virgl_host_shm *shm)
++{
++   if (!shm)
++      return;
++   if (shm->ptr)
++      munmap(shm->ptr, shm->size);
++   if (shm->fd >= 0)
++      close(shm->fd);
++   free(shm);
++}
+diff --git a/src/virgl_host_memory.h b/src/virgl_host_memory.h
+new file mode 100644
+index 0000000..f487a20
+--- /dev/null
++++ b/src/virgl_host_memory.h
+@@ -0,0 +1,24 @@
++/*
++ * Copyright 2026 The linux-um-darwin Authors
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef VIRGL_HOST_MEMORY_H
++#define VIRGL_HOST_MEMORY_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++struct virgl_host_shm {
++   int fd;
++   void *ptr;
++   size_t size;
++};
++
++struct virgl_host_shm *
++virgl_host_shm_alloc(uint64_t size, uint64_t alignment);
++
++void
++virgl_host_shm_free(struct virgl_host_shm *shm);
++
++#endif /* VIRGL_HOST_MEMORY_H */

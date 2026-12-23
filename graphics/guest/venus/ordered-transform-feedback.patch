@@ -1,0 +1,27 @@
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -4279,7 +4279,8 @@
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+-   if (dev->xfb || dev->vertex_replay || (dev->compute_statistics && dev->compute_statistics->geometry_output)) {
++   if (dev->xfb || dev->vertex_replay || cmd->builder.ordered_record ||
++       (dev->compute_statistics && dev->compute_statistics->geometry_output)) {
+       for (uint32_t i = 0; i < bindingCount && firstBinding + i < VN_XFB_STREAM_BUFFER_COUNT; ++i) {
+          cmd->xfb.targets[firstBinding + i] = (struct vn_xfb_target) {
+             .buffer = pBuffers[i], .offset = pOffsets[i], .size = pSizes ? pSizes[i] : VK_WHOLE_SIZE,
+@@ -4387,6 +4388,7 @@
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+    if (VN_DEBUG(BLEND_PIPELINE) || dev->vertex_replay)
+       cmd->blend.transform_feedback = true;
++   cmd->xfb.native_active = true;
+    cmd->builder.xfb_order.active = VN_DEBUG(XFB_ORDER) &&
+       vn_physical_device_is_maleoon_920(dev->physical_device);
+    VN_CMD_ENQUEUE(vkCmdBeginTransformFeedbackEXT, commandBuffer,
+@@ -4654,5 +4656,6 @@
+                                 pCounterBuffers, pCounterBufferOffsets);
+       return;
+    }
++   cmd->xfb.native_active = false;
+    cmd->blend.transform_feedback = false;
+    cmd->builder.xfb_order.active = false;

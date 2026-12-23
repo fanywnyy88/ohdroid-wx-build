@@ -1,0 +1,2014 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Thu, 19 Nov 2026 20:41:16 +0800
+Subject: [PATCH] um: share the embedded arm64 kernel path with OHOS
+
+Select the single-process MMU, native window and ELF link model for both embedded hosts, leaving Darwin page layout and LSE assumptions platform-specific. Build OHOS host objects with the NDK wchar_t ABI and take init section attributes from the Linux source rather than sysroot compatibility headers.
+
+Use permanent read-only data for the OHOS vDSO and provide the startup queries and fault-frame PC update. The startup queries derive from Kernarium 538de0dddaa0af5779bfbf7bb8e12e0938c3389a, arch/um/os-Darwin/start_up.c in its Linux replay.
+---
+ arch/arm64/Makefile.um                  |  2 +-
+ arch/arm64/um/asm/elf.h                 |  4 +-
+ arch/arm64/um/asm/mman.h                |  2 +-
+ arch/arm64/um/asm/processor.h           |  4 +-
+ arch/arm64/um/fault.c                   |  7 ++-
+ arch/arm64/um/mmap.c                    |  2 +-
+ arch/arm64/um/signal.c                  |  4 +-
+ arch/arm64/um/sme.c                     |  2 +-
+ arch/arm64/um/vdso/vdso.S               |  5 ++
+ arch/um/Makefile                        |  6 +-
+ arch/um/Makefile-os-Darwin              |  4 +-
+ arch/um/Makefile-os-OHOS                |  5 +-
+ arch/um/drivers/Makefile                |  3 +-
+ arch/um/drivers/chan_user.c             |  4 +-
+ arch/um/drivers/rtc_user.c              | 12 ++--
+ arch/um/drivers/ubd_kern.c              | 20 +++----
+ arch/um/drivers/vhost_user.h            |  2 +-
+ arch/um/drivers/virtio_uml.c            | 30 +++++-----
+ arch/um/include/asm/cacheflush.h        |  4 +-
+ arch/um/include/asm/mm_hooks.h          |  2 +-
+ arch/um/include/asm/mmu.h               |  6 +-
+ arch/um/include/asm/page.h              |  2 +-
+ arch/um/include/asm/pgtable.h           |  6 +-
+ arch/um/include/asm/processor-generic.h |  9 ++-
+ arch/um/include/asm/tlb.h               |  4 +-
+ arch/um/include/asm/tlbflush.h          |  8 +--
+ arch/um/include/asm/uaccess.h           |  4 +-
+ arch/um/include/asm/vmalloc.h           |  2 +-
+ arch/um/include/linux/smp-internal.h    |  2 +-
+ arch/um/include/shared/init.h           |  7 +++
+ arch/um/include/shared/kern_util.h      |  2 +-
+ arch/um/include/shared/mem.h            |  2 +-
+ arch/um/include/shared/os.h             | 21 ++++---
+ arch/um/include/shared/skas/mm_id.h     |  2 +-
+ arch/um/kernel/dmi.c                    |  2 +-
+ arch/um/kernel/exec.c                   |  2 +-
+ arch/um/kernel/irq.c                    |  2 +-
+ arch/um/kernel/ksyms.c                  |  2 +-
+ arch/um/kernel/mem.c                    |  2 +-
+ arch/um/kernel/physmem.c                |  4 +-
+ arch/um/kernel/process.c                |  8 +--
+ arch/um/kernel/reboot.c                 |  2 +-
+ arch/um/kernel/skas/Makefile            |  2 +-
+ arch/um/kernel/skas/process.c           | 12 ++--
+ arch/um/kernel/skas/uaccess.c           | 16 ++---
+ arch/um/kernel/smp.c                    | 10 ++--
+ arch/um/kernel/stacktrace.c             |  6 +-
+ arch/um/kernel/time.c                   |  2 +-
+ arch/um/kernel/tlb.c                    | 78 ++++++++++++-------------
+ arch/um/kernel/trap.c                   | 12 ++--
+ arch/um/kernel/um_arch.c                | 26 ++++-----
+ arch/um/os-OHOS/Makefile                |  4 +-
+ arch/um/os-OHOS/fault_context.c         | 11 ++++
+ arch/um/os-OHOS/start_up.c              | 53 +++++++++++++++++
+ kernel/sched/core.c                     |  6 +-
+ 55 files changed, 273 insertions(+), 190 deletions(-)
+ create mode 100644 arch/um/os-OHOS/fault_context.c
+ create mode 100644 arch/um/os-OHOS/start_up.c
+
+diff --git a/arch/arm64/Makefile.um b/arch/arm64/Makefile.um
+index 77705ea9267c8a5fa09a0b01a069c43fafa3a738..f9efd693563bc9d71b6b913e921e923c83ab5aad 100644
+--- a/arch/arm64/Makefile.um
++++ b/arch/arm64/Makefile.um
+@@ -41,7 +41,7 @@ KBUILD_LDFLAGS += -m aarch64elf
+ ELF_ARCH := aarch64
+ ELF_FORMAT := elf64-littleaarch64
+ 
+-ifeq ($(UML_HOST_OS),Darwin)
++ifneq ($(filter Darwin OHOS,$(UML_HOST_OS)),)
+ LINK-y += --target=aarch64-unknown-linux-gnu -nostdlib -shared -fuse-ld=lld \
+ 	-Wl,-Bsymbolic,-z,notext -Wl,--unresolved-symbols=ignore-all \
+ 	-Wl,-e,main
+diff --git a/arch/arm64/um/asm/elf.h b/arch/arm64/um/asm/elf.h
+index 9936ea160c79d86052dd800fdbb15574681d7472..fcbd099d63bf45b8b8bf30b98464b05df71a8941 100644
+--- a/arch/arm64/um/asm/elf.h
++++ b/arch/arm64/um/asm/elf.h
+@@ -38,7 +38,7 @@
+ #undef ELF_HWCAP
+ #undef ELF_HWCAP2
+ #undef ELF_HWCAP3
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ extern unsigned long darwin_uml_guest_hwcap(void);
+ extern unsigned long darwin_uml_guest_hwcap2(void);
+ #define ELF_HWCAP darwin_uml_guest_hwcap()
+@@ -172,7 +172,7 @@ extern unsigned long uml_arm64_minsigstksz;
+ 	UML_ARM64_SME_DLINFO; \
+ } while (0)
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /* Maps the page that holds the sigreturn trampoline (signal.c) and the vDSO. */
+ #define ARCH_HAS_SETUP_ADDITIONAL_PAGES 1
+ struct linux_binprm;
+diff --git a/arch/arm64/um/asm/mman.h b/arch/arm64/um/asm/mman.h
+index 1a0753af906d05cc1aac2c220670cccb2623c84c..b1915eb8bfbf4085e3de69db8469a17dda766c74 100644
+--- a/arch/arm64/um/asm/mman.h
++++ b/arch/arm64/um/asm/mman.h
+@@ -4,7 +4,7 @@
+ 
+ #include <asm-generic/mman.h>
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #include <linux/errno.h>
+ #include <darwin-address-space.h>
+ 
+diff --git a/arch/arm64/um/asm/processor.h b/arch/arm64/um/asm/processor.h
+index 671010bf6166182db6cb5c207c1b469e1b9e103b..5e48370fe057f765bc27dc8f9af3a1587d5aabd7 100644
+--- a/arch/arm64/um/asm/processor.h
++++ b/arch/arm64/um/asm/processor.h
+@@ -78,7 +78,7 @@ extern void uml_arm64_tagged_addr_flush_thread(void);
+ #define KSTK_ESP(task) KSTK_REG(task, HOST_SP)
+ #define KSTK_EBP(task) KSTK_REG(task, HOST_FP)
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ void darwin_cpu_relax(void);
+ #endif
+ 
+@@ -87,7 +87,7 @@ static __always_inline void cpu_relax(void)
+ 	if (time_travel_mode == TT_MODE_INFCPU ||
+ 	    time_travel_mode == TT_MODE_EXTERNAL)
+ 		time_travel_ndelay(1);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	else
+ 		darwin_cpu_relax();
+ #else
+diff --git a/arch/arm64/um/fault.c b/arch/arm64/um/fault.c
+index c4c6c0ecbc39414c5f26cc6751ce6e1513caf016..f2df6afbedf002cf250ecfc12dd855ff3986fa43 100644
+--- a/arch/arm64/um/fault.c
++++ b/arch/arm64/um/fault.c
+@@ -4,6 +4,9 @@
+ #include <linux/extable.h>
+ #include <asm/extable.h>
+ #include <sysdep/ptrace.h>
++#ifdef UML_HOST_OHOS
++#include <os.h>
++#endif
+ 
+ int arch_fixup(unsigned long address, struct uml_pt_regs *regs)
+ {
+@@ -19,7 +22,9 @@ int arch_fixup(unsigned long address, struct uml_pt_regs *regs)
+ 
+ void mc_set_rip(void *machine_context, void *target)
+ {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_OHOS
++	uml_ohos_set_context_pc(machine_context, target);
++#elif defined(UML_HOST_DARWIN)
+ 	extern void darwin_mc_set_rip(void *, void *);
+ 
+ 	darwin_mc_set_rip(machine_context, target);
+diff --git a/arch/arm64/um/mmap.c b/arch/arm64/um/mmap.c
+index 3abc8e9a6b88a4929cb85746a9e6060ac7457b82..4f9d71e6fb9b35073c841c853a131ed0c5fe5d6e 100644
+--- a/arch/arm64/um/mmap.c
++++ b/arch/arm64/um/mmap.c
+@@ -8,7 +8,7 @@
+ #include <linux/mman.h>
+ #include <linux/sched/mm.h>
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ unsigned long
+ arch_get_unmapped_area(struct file *filp, unsigned long addr,
+ 		       unsigned long len, unsigned long pgoff,
+diff --git a/arch/arm64/um/signal.c b/arch/arm64/um/signal.c
+index 446a558b37797739112838c80c93b3928f8c700f..08f4ce32a1997f7b533351e0784e2a37c8c59e00 100644
+--- a/arch/arm64/um/signal.c
++++ b/arch/arm64/um/signal.c
+@@ -17,7 +17,7 @@
+ #include "signal_frame.h"
+ #include "sme.h"
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /* A handler without SA_RESTORER returns here, in the final guest page above
+  * STACK_TOP, and the Darwin host runs the rt_sigreturn syscall itself when a
+  * task reaches this address, so no executable guest stack is needed.
+@@ -212,7 +212,7 @@ int setup_signal_stack_si(unsigned long stack_top, struct ksignal *ksig,
+ 
+ 	if (ksig->ka.sa.sa_flags & SA_RESTORER)
+ 		restorer = (unsigned long)ksig->ka.sa.sa_restorer;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	else
+ 		restorer = UML_DARWIN_SIGRETURN_TRAMPOLINE;
+ #else
+diff --git a/arch/arm64/um/sme.c b/arch/arm64/um/sme.c
+index bf0700787364acd29e655240a0fd0fa29408766c..462f9569b845c58aa3f94c282992cc5cb2345269 100644
+--- a/arch/arm64/um/sme.c
++++ b/arch/arm64/um/sme.c
+@@ -36,7 +36,7 @@
+ unsigned int uml_arm64_sme_vl __ro_after_init;
+ bool uml_arm64_sme2 __ro_after_init;
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ extern unsigned long darwin_uml_guest_sme_vector_length(void);
+ #define sme_host_vector_length() darwin_uml_guest_sme_vector_length()
+ #define sme_host_hwcap2() darwin_uml_guest_hwcap2()
+diff --git a/arch/arm64/um/vdso/vdso.S b/arch/arm64/um/vdso/vdso.S
+index a6a04b33351070d4bf37dc319da1e4678dca5a1d..2c22feb2310435caa77462c2632acf680b46d082 100644
+--- a/arch/arm64/um/vdso/vdso.S
++++ b/arch/arm64/um/vdso/vdso.S
+@@ -1,7 +1,12 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ #include <linux/init.h>
+ 
++#ifdef UML_HOST_OHOS
++	/* The vDSO size can be materialized in permanent code by Clang. */
++	.section .rodata,"a",%progbits
++#else
+ 	__INITDATA
++#endif
+ 
+ 	.globl	uml_arm64_vdso_start
+ 	.globl	uml_arm64_vdso_end
+diff --git a/arch/um/Makefile b/arch/um/Makefile
+index 396a5202e9d59a736ff34a0c3e52c0d218b3a897..5da3b3571e34c2f029abee29970a7a9b5023913e 100644
+--- a/arch/um/Makefile
++++ b/arch/um/Makefile
+@@ -151,9 +151,9 @@ export LDS_ELF_ARCH   := $(ELF_ARCH)
+ export LDS_ELF_FORMAT := $(ELF_FORMAT)
+ 
+ # The wrappers will select whether using "malloc" or the kernel allocator.
+-# Darwin host objects live in the embedded ELF and use libSystem allocation;
+-# wrapping them would require crossing the ELF/Mach-O ABI with variadic state.
+-ifeq ($(UML_HOST_OS),Darwin)
++# Embedded host objects and the kernel use separate allocators; the loader
++# binds the host allocation imports against the process libc.
++ifneq ($(filter Darwin OHOS,$(UML_HOST_OS)),)
+ LINK_WRAPS :=
+ else
+ LINK_WRAPS = -Wl,--wrap,malloc -Wl,--wrap,free -Wl,--wrap,calloc
+diff --git a/arch/um/Makefile-os-Darwin b/arch/um/Makefile-os-Darwin
+index 2f16d66201d8c8913697266e75a0eda1f2c7ebdf..d3363e20e4b6f983e6d9305482879743ea4edc80 100644
+--- a/arch/um/Makefile-os-Darwin
++++ b/arch/um/Makefile-os-Darwin
+@@ -16,8 +16,8 @@ USER_CFLAGS += $(DARWIN_ABI_FLAGS) -D_DARWIN_C_SOURCE
+ USER_CFLAGS += -idirafter $(objtree)/arch/arm64/include/generated/uapi \
+ 	-idirafter $(srctree)/arch/arm64/include/uapi \
+ 	-idirafter $(srctree)/include/uapi
+-KBUILD_CFLAGS += -ffixed-x18 -DUML_HOST_DARWIN
+-KBUILD_CPPFLAGS += -DUML_HOST_DARWIN
++KBUILD_CFLAGS += -ffixed-x18 -DUML_HOST_DARWIN -DUML_HOST_EMBEDDED
++KBUILD_CPPFLAGS += -DUML_HOST_DARWIN -DUML_HOST_EMBEDDED
+ DEV_NULL_PATH = \"/dev/null\"
+ UML_LDLIBS :=
+ 
+diff --git a/arch/um/Makefile-os-OHOS b/arch/um/Makefile-os-OHOS
+index 9bc9ff1da07c05a2852a3d74437b37032907cda3..fde1a34151b5af7c9759e01707fb5990e172893d 100644
+--- a/arch/um/Makefile-os-OHOS
++++ b/arch/um/Makefile-os-OHOS
+@@ -3,6 +3,7 @@
+ # Build the kernel as freestanding AArch64 ELF. Only the UML objects that
+ # call the host libc take the OHOS target and NDK sysroot.
+ USER_CFLAGS += --target=aarch64-linux-ohos --sysroot="$(UML_OHOS_SYSROOT)"
+-USER_CFLAGS += -D_GNU_SOURCE
+-KBUILD_CFLAGS += -ffixed-x18 -DUML_HOST_OHOS
++USER_CFLAGS += -D_GNU_SOURCE -fno-short-wchar
++KBUILD_CFLAGS += -ffixed-x18 -DUML_HOST_OHOS -DUML_HOST_EMBEDDED
++KBUILD_CPPFLAGS += -DUML_HOST_OHOS -DUML_HOST_EMBEDDED
+ DEV_NULL_PATH = \"/dev/null\"
+diff --git a/arch/um/drivers/Makefile b/arch/um/drivers/Makefile
+index 91ce72a008dac0ab3e0a6dcab8e7e98bbd616116..216a95cc3fe65d15b1c516b528b2aa816bee5100 100644
+--- a/arch/um/drivers/Makefile
++++ b/arch/um/drivers/Makefile
+@@ -29,9 +29,8 @@ obj-$(CONFIG_SSL) += ssl.o
+ obj-$(CONFIG_STDERR_CONSOLE) += stderr_console.o
+ 
+ obj-$(CONFIG_UML_NET_VECTOR) += vector.o
+-ifeq ($(UML_HOST_OS),Darwin)
++ifneq ($(filter Darwin OHOS,$(UML_HOST_OS)),)
+ obj-y += darwin_net_kern.o
+-CFLAGS_virtio_uml.o += -DUML_HOST_DARWIN
+ endif
+ obj-$(CONFIG_MCONSOLE) += mconsole.o
+ obj-$(CONFIG_MMAPPER) += mmapper_kern.o 
+diff --git a/arch/um/drivers/chan_user.c b/arch/um/drivers/chan_user.c
+index 7f845ee808fffe4ce159a26284c19d69135c7722..0c64b4b089a033dfa61343143f96fdfb767063f0 100644
+--- a/arch/um/drivers/chan_user.c
++++ b/arch/um/drivers/chan_user.c
+@@ -15,7 +15,7 @@
+ #include <os.h>
+ #include <um_malloc.h>
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #include <pthread.h>
+ 
+ /*
+@@ -161,7 +161,7 @@ int generic_console_write(int fd, const char *buf, int n)
+ 	return -errno;
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /*
+  * Only a controlling terminal reports a change of its size, by SIGWINCH to
+  * its foreground process group, so the helper below takes the console's
+diff --git a/arch/um/drivers/rtc_user.c b/arch/um/drivers/rtc_user.c
+index 522da40d6ba29e04f11380f7effaa34812c44a6c..9b8a5b833a0f0bd8053b6c02476ebaf23e35c406 100644
+--- a/arch/um/drivers/rtc_user.c
++++ b/arch/um/drivers/rtc_user.c
+@@ -11,7 +11,7 @@
+ #include <kern_util.h>
+ #include <sys/select.h>
+ #include <stdio.h>
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #include <limits.h>
+ #include <pthread.h>
+ #include <signal.h>
+@@ -23,7 +23,7 @@
+ 
+ static int uml_rtc_irq_fds[2] = { -1, -1 };
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ static pthread_mutex_t uml_rtc_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t uml_rtc_condition = PTHREAD_COND_INITIALIZER;
+ static pthread_t uml_rtc_thread;
+@@ -75,7 +75,7 @@ int uml_rtc_start(bool timetravel)
+ {
+ 	int err;
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	err = os_pipe(uml_rtc_irq_fds, 1, 1);
+ 	if (err)
+ 		goto fail;
+@@ -124,7 +124,7 @@ int uml_rtc_start(bool timetravel)
+ 
+ int uml_rtc_enable_alarm(unsigned long long delta_seconds)
+ {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	struct timespec now;
+ 
+ 	if (clock_gettime(CLOCK_REALTIME, &now) < 0)
+@@ -157,7 +157,7 @@ void uml_rtc_disable_alarm(void)
+ 	uml_rtc_enable_alarm(0);
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /*
+  * Stops the alarm helper and waits until it has left this image.  The RTC
+  * exitcall reaches this through uml_rtc_stop(); a run end the host stops
+@@ -180,7 +180,7 @@ void uml_rtc_stop_alarm_thread(void)
+ 
+ void uml_rtc_stop(bool timetravel)
+ {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	(void)timetravel;
+ 	uml_rtc_stop_alarm_thread();
+ 	if (uml_rtc_irq_fds[1] >= 0)
+diff --git a/arch/um/drivers/ubd_kern.c b/arch/um/drivers/ubd_kern.c
+index 0281490c9da38d3fdfe0275924a1196058c38364..2c5777427ed2b4ea8fd940e129818a89d305c6d7 100644
+--- a/arch/um/drivers/ubd_kern.c
++++ b/arch/um/drivers/ubd_kern.c
+@@ -67,7 +67,7 @@ struct io_desc {
+ struct io_thread_req {
+ 	struct request *req;
+ 	bool direct;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	struct work_struct work;
+ #endif
+ 	int fds[2];
+@@ -469,7 +469,7 @@ static void ubd_end_request(struct io_thread_req *io_req)
+ 			blk_queue_disable_write_zeroes(io_req->req->q);
+ 	}
+ 	blk_mq_end_request(io_req->req, io_req->error);
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ 	kfree(io_req);
+ #endif
+ }
+@@ -493,7 +493,7 @@ static irqreturn_t ubd_intr(int irq, void *dev)
+ /* Only changed by ubd_init, which is an initcall. */
+ static struct os_helper_thread *io_td;
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ static struct workqueue_struct *darwin_ubd_wq;
+ /* Set under ubd_lock once the exitcall has quiesced every disk. */
+ static bool darwin_ubd_stopped;
+@@ -533,7 +533,7 @@ static void kill_io_thread(void)
+ {
+ 	if (io_td)
+ 		os_kill_helper_thread(io_td);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	darwin_ubd_stop();
+ #endif
+ }
+@@ -896,7 +896,7 @@ static int ubd_add(int n, char **error_out)
+ 	if(ubd_dev->file == NULL)
+ 		goto out;
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* A disk added after the exitcall would have no workqueue. */
+ 	if (darwin_ubd_stopped) {
+ 		*error_out = "ubd is shut down";
+@@ -933,7 +933,7 @@ static int ubd_add(int n, char **error_out)
+ 	ubd_dev->tag_set.numa_node = NUMA_NO_NODE;
+ 	ubd_dev->tag_set.driver_data = ubd_dev;
+ 	ubd_dev->tag_set.nr_hw_queues = 1;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	ubd_dev->tag_set.cmd_size = sizeof(struct io_thread_req);
+ #endif
+ 
+@@ -1177,7 +1177,7 @@ static int __init ubd_driver_init(void)
+ {
+ 	int err;
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * queue_rq() must return before blk_mq_end_request().  An ordered
+ 	 * workqueue also preserves the single helper's request ordering without
+@@ -1291,7 +1291,7 @@ static void ubd_init_req(struct ubd *dev, struct io_thread_req *io_req,
+ 	io_req->offsets[1] = dev->cow.data_offset;
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /* Run one segment through a descriptor of its own, as do_io() expects it. */
+ static void darwin_ubd_do_segment(struct ubd *dev, struct io_thread_req *io_req,
+ 				  char *buffer, unsigned long length,
+@@ -1540,7 +1540,7 @@ static blk_status_t ubd_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 
+ 	blk_mq_start_request(req);
+ 
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ 	spin_lock_irq(&ubd_dev->lock);
+ #endif
+ 
+@@ -1557,7 +1557,7 @@ static blk_status_t ubd_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 		res = BLK_STS_NOTSUPP;
+ 	}
+ 
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ 	spin_unlock_irq(&ubd_dev->lock);
+ #endif
+ 
+diff --git a/arch/um/drivers/vhost_user.h b/arch/um/drivers/vhost_user.h
+index 841ae6d730c2c35c815462d3a6c251f5ef140bf8..01e3ed09bfed477969f06bc24d6e6e8390455d19 100644
+--- a/arch/um/drivers/vhost_user.h
++++ b/arch/um/drivers/vhost_user.h
+@@ -24,7 +24,7 @@
+ #define VHOST_USER_VERSION		1
+ /* Supported transport features */
+ #define VHOST_USER_SUPPORTED_F		BIT_ULL(VHOST_USER_F_PROTOCOL_FEATURES)
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #define VHOST_USER_SUPPORTED_SHMEM_F \
+ 	BIT_ULL(VHOST_USER_PROTOCOL_F_SHMEM_MAP)
+ #else
+diff --git a/arch/um/drivers/virtio_uml.c b/arch/um/drivers/virtio_uml.c
+index 9bbbfed7ee3382a1ec84e0412a9c4d0f0bcd112d..2f07142b7ad6e9d7c51271f57c69489714c7d720 100644
+--- a/arch/um/drivers/virtio_uml.c
++++ b/arch/um/drivers/virtio_uml.c
+@@ -89,7 +89,7 @@ struct virtio_uml_device {
+ 	bool config_changed_irq;
+ 	uint64_t vq_irq_vq_map;
+ 	int recv_rc;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* Delivers what a reply wait recorded while serving backend requests */
+ 	struct irq_work req_irq_work;
+ #endif
+@@ -231,7 +231,7 @@ static void vu_backend_gone(struct virtio_uml_device *vu_dev, int polled_fd)
+ 	vhost_user_check_reset(vu_dev, -ECONNRESET);
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /*
+  * Wait for the backend to answer on the main socket, serving its requests
+  * meanwhile. Darwin delivers the backend-request socket through an ordinary
+@@ -281,7 +281,7 @@ static int vhost_user_recv_resp(struct virtio_uml_device *vu_dev,
+ {
+ 	int rc = 0;
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	rc = vhost_user_wait_resp(vu_dev);
+ #endif
+ 	if (!rc)
+@@ -532,7 +532,7 @@ static int vhost_user_get_queue_num(struct virtio_uml_device *vu_dev,
+ 					queue_num);
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ static int vhost_user_get_shmem_config(struct virtio_uml_device *vu_dev)
+ {
+ 	struct vhost_user_msg msg = {
+@@ -625,7 +625,7 @@ static irqreturn_t __vu_req_read_message(struct virtio_uml_device *vu_dev,
+ 				}
+ 			}
+ 			break;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 		case VHOST_USER_SLAVE_SHMEM_MAP:
+ 			if (!(vu_dev->protocol_features &
+ 			      BIT_ULL(VHOST_USER_PROTOCOL_F_SHMEM_MAP)) ||
+@@ -732,7 +732,7 @@ static irqreturn_t vu_req_interrupt(int irq, void *data)
+ 	if (unlikely(vu_dev->req_fd_gone))
+ 		return IRQ_HANDLED;
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * Darwin has no time-travel comm-handler dispatcher.  Its request fd is
+ 	 * registered as a normal SIGIO source below, so always drain it here.
+@@ -780,7 +780,7 @@ static irqreturn_t vu_req_interrupt(int irq, void *data)
+ 	return ret;
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ static void vu_req_irq_work(struct irq_work *work)
+ {
+ 	struct virtio_uml_device *vu_dev =
+@@ -790,7 +790,7 @@ static void vu_req_irq_work(struct irq_work *work)
+ }
+ #endif
+ 
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ static void vu_req_interrupt_comm_handler(int irq, int fd, void *data,
+ 					  struct time_travel_event *ev)
+ {
+@@ -808,7 +808,7 @@ static int vhost_user_init_slave_req(struct virtio_uml_device *vu_dev)
+ 		return rc;
+ 	vu_dev->req_fd = req_fds[0];
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	rc = um_request_irq(UM_IRQ_ALLOC, vu_dev->req_fd, IRQ_READ,
+ 			    vu_req_interrupt, IRQF_SHARED,
+ 			    vu_dev->pdev->name, vu_dev);
+@@ -879,7 +879,7 @@ static int vhost_user_init(struct virtio_uml_device *vu_dev)
+ 			return rc;
+ 	}
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	if (vu_dev->protocol_features &
+ 			BIT_ULL(VHOST_USER_PROTOCOL_F_SHMEM_MAP)) {
+ 		rc = vhost_user_get_shmem_config(vu_dev);
+@@ -1288,7 +1288,7 @@ static void vu_reset(struct virtio_device *vdev)
+ {
+ 	struct virtio_uml_device *vu_dev = to_virtio_uml_device(vdev);
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	uml_vhost_user_shmem_reset(vu_dev);
+ #endif
+ 	vu_dev->status = 0;
+@@ -1581,7 +1581,7 @@ static void virtio_uml_release_dev(struct device *d)
+ 
+ 	time_travel_propagate_time();
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	irq_work_sync(&vu_dev->req_irq_work);
+ 	uml_vhost_user_shmem_release(vu_dev);
+ #endif
+@@ -1618,7 +1618,7 @@ static void vu_of_conn_broken(struct work_struct *wk)
+ 
+ 	vu_dev = platform_get_drvdata(pdata->pdev);
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	uml_vhost_user_shmem_release(vu_dev);
+ 	vu_dev->has_shmem_region = false;
+ #endif
+@@ -1709,7 +1709,7 @@ static int virtio_uml_probe(struct platform_device *pdev)
+ 
+ 	raw_spin_lock_init(&vu_dev->sock_lock);
+ 	raw_spin_lock_init(&vu_dev->req_lock);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	init_irq_work(&vu_dev->req_irq_work, vu_req_irq_work);
+ #endif
+ 
+@@ -1730,7 +1730,7 @@ static int virtio_uml_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ error_init:
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	irq_work_sync(&vu_dev->req_irq_work);
+ 	uml_vhost_user_shmem_release(vu_dev);
+ #endif
+diff --git a/arch/um/include/asm/cacheflush.h b/arch/um/include/asm/cacheflush.h
+index a18b3a62e8bc588cfcd054cdc48b04d932431945..c1bda42f0cb76494ea228fd6ec14b9157f4d6f73 100644
+--- a/arch/um/include/asm/cacheflush.h
++++ b/arch/um/include/asm/cacheflush.h
+@@ -3,11 +3,11 @@
+ 
+ #include <asm/tlbflush.h>
+ #define flush_cache_vmap flush_tlb_kernel_range
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ #define flush_cache_vunmap flush_tlb_kernel_range
+ #endif
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ struct mm_struct;
+ struct vm_area_struct;
+ struct page;
+diff --git a/arch/um/include/asm/mm_hooks.h b/arch/um/include/asm/mm_hooks.h
+index 100f5c3b00671e01248150642025c6ea0139b0d5..1af70220ec8572cb80b9a0ba4f9a4d4cb4a9e2d0 100644
+--- a/arch/um/include/asm/mm_hooks.h
++++ b/arch/um/include/asm/mm_hooks.h
+@@ -2,7 +2,7 @@
+ #ifndef __UM_MM_HOOKS_H
+ #define __UM_MM_HOOKS_H
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ struct mm_struct;
+ struct vm_area_struct;
+ 
+diff --git a/arch/um/include/asm/mmu.h b/arch/um/include/asm/mmu.h
+index 9b73b2b32531998bbd5b6d61b0609e4e1b05da8f..eb692a22298a8c15d90bb470fae8143d60655d74 100644
+--- a/arch/um/include/asm/mmu.h
++++ b/arch/um/include/asm/mmu.h
+@@ -11,7 +11,7 @@
+ #include <linux/spinlock.h>
+ #include <mm_id.h>
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #include <asm/tlb_sync_ranges.h>
+ 
+ struct task_struct;
+@@ -37,7 +37,7 @@ typedef struct mm_context {
+ 	/* Where the task's vDSO is mapped, or 0 if it has none. */
+ 	unsigned long vdso;
+ #endif
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * The task whose dup_mmap() flushes this mm next, set by
+ 	 * arch_dup_mmap() and consumed by that task's flush_tlb_mm(), which
+@@ -51,7 +51,7 @@ typedef struct mm_context {
+ 
+ 	/* Address range in need of a TLB sync */
+ 	spinlock_t sync_tlb_lock;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	unsigned int sync_tlb_range_count;
+ 	struct uml_tlb_sync_range
+ 		sync_tlb_ranges[UML_TLB_SYNC_MAX_RANGES];
+diff --git a/arch/um/include/asm/page.h b/arch/um/include/asm/page.h
+index 74ffbeb857a75e2f670033d24906f300a875cd7c..22f7250333aab79ca7afe0aa34250890b52f8a75 100644
+--- a/arch/um/include/asm/page.h
++++ b/arch/um/include/asm/page.h
+@@ -15,7 +15,7 @@
+ 
+ struct page;
+ 
+-#if defined(UML_HOST_DARWIN) && defined(CONFIG_PAGE_REPORTING)
++#if defined(UML_HOST_EMBEDDED) && defined(CONFIG_PAGE_REPORTING)
+ /* Commit guest RAM with the host before the allocator gives it out. */
+ #define HAVE_ARCH_ALLOC_PAGE
+ void arch_alloc_page(struct page *page, int order);
+diff --git a/arch/um/include/asm/pgtable.h b/arch/um/include/asm/pgtable.h
+index 29228c4941558ab2d4a5153991642c4659552891..83e734a20aadc2bfc1bc425d5188ee1cfdd1affa 100644
+--- a/arch/um/include/asm/pgtable.h
++++ b/arch/um/include/asm/pgtable.h
+@@ -51,7 +51,7 @@ extern unsigned long end_iomem;
+ 
+ #define VMALLOC_OFFSET	(__va_space)
+ #define VMALLOC_START ((end_iomem + VMALLOC_OFFSET) & ~(VMALLOC_OFFSET-1))
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ extern unsigned long host_task_size;
+ #define VMALLOC_END	(host_task_size - 2 * PAGE_SIZE)
+ #else
+@@ -287,7 +287,7 @@ static inline void um_tlb_mark_sync_locked(struct mm_struct *mm,
+ 					   unsigned long start,
+ 					   unsigned long end)
+ {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	struct uml_tlb_sync_range *ranges = mm->context.sync_tlb_ranges;
+ 	unsigned int count;
+ 	unsigned long slot_size = 16UL * 1024;
+@@ -380,7 +380,7 @@ static inline pte_t pte_modify(pte_t pte, pgprot_t newprot)
+  */
+ #define pmd_page_vaddr(pmd) ((unsigned long) __va(pmd_val(pmd) & PAGE_MASK))
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /* The host maps a user page from its backing page, so migration and swap
+  * need only its mapping removed, at the generic hook, before the page moves.
+  * A kernel alias is different under 4 KiB pages: init_mm shares memory with
+diff --git a/arch/um/include/asm/processor-generic.h b/arch/um/include/asm/processor-generic.h
+index 3cb295c8f05371e697cb5d184dc3830cfa7d110a..1a93be947e309ca844053b04a3143ecdfae54882 100644
+--- a/arch/um/include/asm/processor-generic.h
++++ b/arch/um/include/asm/processor-generic.h
+@@ -91,12 +91,11 @@ extern unsigned long stacksizelim;
+ /* This decides where the kernel will search for a free chunk of vm
+  * space during mmap's.
+  */
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /*
+- * Every arm64 Mach-O process has a mandatory __PAGEZERO mapping covering
+- * the low 4 GiB.  Keep Linux ET_DYN interpreters and anonymous mappings
+- * above that host reservation.  Linux still owns the guest virtual address
+- * space; the Darwin shadow-MMU maps these addresses into this process.
++ * Keep the ELF interpreter and anonymous mappings in the large embedded
++ * guest address range. Linux owns this range and the software MMU supplies
++ * its mappings to guest execution.
+  */
+ #ifdef CONFIG_COMPAT
+ #define TASK_UNMAPPED_BASE \
+diff --git a/arch/um/include/asm/tlb.h b/arch/um/include/asm/tlb.h
+index 71fbc5ce6a18f3dd4c66d8ce6c64cfe1f68e4193..5b727a7e1b7e5cfe40f9762267ac742cff5dbc99 100644
+--- a/arch/um/include/asm/tlb.h
++++ b/arch/um/include/asm/tlb.h
+@@ -7,14 +7,14 @@
+ #include <asm/tlbflush.h>
+ #include <asm/cacheflush.h>
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #define tlb_flush tlb_flush
+ static inline void tlb_flush(struct mmu_gather *tlb);
+ #endif
+ 
+ #include <asm-generic/tlb.h>
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /*
+  * The generic tlb_flush() without its flush_tlb_mm(), whose VMA walk
+  * reschedules.  A gather flushes from zap_pte_range() under the PTE lock and
+diff --git a/arch/um/include/asm/tlbflush.h b/arch/um/include/asm/tlbflush.h
+index 66a6516d9c9cebfe2c14bb75c6104bd761ef2d8e..dc531554969eaec863f33cef31e8032fe451aaf1 100644
+--- a/arch/um/include/asm/tlbflush.h
++++ b/arch/um/include/asm/tlbflush.h
+@@ -32,7 +32,7 @@
+ 
+ extern int um_tlb_sync(struct mm_struct *mm);
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ extern void um_tlb_sync_kernel_range(unsigned long start, unsigned long end);
+ extern void um_tlb_force_kernel_page(unsigned long page);
+ extern bool um_tlb_sync_pending(struct mm_struct *mm);
+@@ -54,7 +54,7 @@ static inline void flush_tlb_page(struct vm_area_struct *vma,
+ 				  unsigned long address)
+ {
+ 	um_tlb_mark_sync(vma->vm_mm, address, address + PAGE_SIZE);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	darwin_tlb_invalidate_range(vma->vm_mm, address,
+ 				    address + PAGE_SIZE);
+ #endif
+@@ -63,7 +63,7 @@ static inline void flush_tlb_page(struct vm_area_struct *vma,
+ static inline void flush_tlb_range(struct vm_area_struct *vma,
+ 				   unsigned long start, unsigned long end)
+ {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	darwin_tlb_flush_range(vma->vm_mm, start, end);
+ #else
+ 	um_tlb_mark_sync(vma->vm_mm, start, end);
+@@ -76,7 +76,7 @@ static inline void flush_tlb_kernel_range(unsigned long start,
+ 	um_tlb_mark_sync(&init_mm, start, end);
+ 
+ 	/* Kernel needs to be synced immediately */
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	um_tlb_sync_kernel_range(start, end);
+ #else
+ 	um_tlb_sync(&init_mm);
+diff --git a/arch/um/include/asm/uaccess.h b/arch/um/include/asm/uaccess.h
+index ea3f62f0caf163b43d534abf6de5cc218460c985..f0fc3bc89b0577a97fb5952563fe415519bd75cd 100644
+--- a/arch/um/include/asm/uaccess.h
++++ b/arch/um/include/asm/uaccess.h
+@@ -14,11 +14,11 @@
+ /* untagged_addr(), ahead of linux/uaccess.h's identity default. */
+ #include <asm/memory.h>
+ #endif
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #include <darwin-address-space.h>
+ #endif
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #define __under_task_size(addr, size) \
+ 	(((unsigned long) (addr) < TASK_SIZE) && \
+ 	 (((unsigned long) (addr) + (size)) < TASK_SIZE) && \
+diff --git a/arch/um/include/asm/vmalloc.h b/arch/um/include/asm/vmalloc.h
+index d366f2f28fd61c7b42456abc1a63dd0dd7cd2244..baecd8c8a7ce94658a7f36d48672c5c6fa31d126 100644
+--- a/arch/um/include/asm/vmalloc.h
++++ b/arch/um/include/asm/vmalloc.h
+@@ -1,7 +1,7 @@
+ #ifndef _ASM_UM_VMALLOC_H
+ #define _ASM_UM_VMALLOC_H
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /*
+  * A 16 KiB Darwin host page backs four 4 KiB guest pages. The host maps a
+  * kernel slot as one shared page only when it covers one aligned group of
+diff --git a/arch/um/include/linux/smp-internal.h b/arch/um/include/linux/smp-internal.h
+index b6d2f943fce02c68d42f53984dfba722858de832..3a447147bba84ffe4587d94f982d2f1879531e10 100644
+--- a/arch/um/include/linux/smp-internal.h
++++ b/arch/um/include/linux/smp-internal.h
+@@ -12,7 +12,7 @@ static inline void prefill_possible_map(void) { }
+ 
+ #endif /* CONFIG_SMP */
+ 
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ extern char cpu_irqstacks[NR_CPUS][THREAD_SIZE] __aligned(THREAD_SIZE);
+ #endif
+ 
+diff --git a/arch/um/include/shared/init.h b/arch/um/include/shared/init.h
+index 1a659e2e8cc38ac9880f36f2b4b8162005aff793..888080a876524a6004d32f28b1d204b2d672394d 100644
+--- a/arch/um/include/shared/init.h
++++ b/arch/um/include/shared/init.h
+@@ -41,7 +41,14 @@
+ typedef int (*initcall_t)(void);
+ typedef void (*exitcall_t)(void);
+ 
++#ifdef __UM_HOST__
++/* Take compiler attributes from this kernel, even if the host sysroot
++ * provides Linux headers from another version.
++ */
++#include "../../../../include/linux/compiler_attributes.h"
++#else
+ #include <linux/compiler_types.h>
++#endif
+ 
+ /* These are for everybody (although not all archs will actually
+    discard it in modules) */
+diff --git a/arch/um/include/shared/kern_util.h b/arch/um/include/shared/kern_util.h
+index da49b319b8d0c3ff03a9a29504bd3d6c3720a8a3..ee7bef0933d50b97c3f577de4301783b75af60fe 100644
+--- a/arch/um/include/shared/kern_util.h
++++ b/arch/um/include/shared/kern_util.h
+@@ -38,7 +38,7 @@ extern unsigned int do_IRQ(int irq, struct uml_pt_regs *regs);
+ extern void initial_thread_cb(void (*proc)(void *), void *arg);
+ 
+ extern void timer_handler(int sig, struct siginfo *unused_si, struct uml_pt_regs *regs);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ void darwin_timer_kernel_checkpoint(void);
+ #endif
+ 
+diff --git a/arch/um/include/shared/mem.h b/arch/um/include/shared/mem.h
+index 952b871ea04bf65e28379adcbe3788cd5f67cc1e..6d25c5985eae2a63c9ed90392c9fba8ff37ddcb2 100644
+--- a/arch/um/include/shared/mem.h
++++ b/arch/um/include/shared/mem.h
+@@ -8,7 +8,7 @@
+ 
+ extern int phys_mapping(unsigned long phys, unsigned long long *offset_out);
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #define UML_VHOST_USER_SHMEM_ALIGNMENT	(16ULL * 1024ULL)
+ #define UML_VHOST_USER_SHMEM_SIZE	(1024ULL * 1024ULL * 1024ULL)
+ #define UML_VHOST_USER_SHMEM_RESERVATION_SIZE \
+diff --git a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+index 7950c3f1a95380d0bd9820dfedd28f6c9d20c532..e6fd29c6e3401c43d51221a77f5e4fd0f0e686ec 100644
+--- a/arch/um/include/shared/os.h
++++ b/arch/um/include/shared/os.h
+@@ -191,11 +191,11 @@ extern void check_host_supports_tls(int *supports_tls, int *tls_min);
+ extern void get_host_cpu_features(
+ 	void (*flags_helper_func)(char *line),
+ 	void (*cache_helper_func)(char *line));
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ extern const char *os_guest_cpu_model_name(void);
+ #endif
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /* drivers/rtc_user.c */
+ extern void uml_rtc_stop_alarm_thread(void);
+ #endif
+@@ -255,6 +255,9 @@ extern int set_umid(char *name);
+ extern char *get_umid(void);
+ 
+ /* signal.c */
++#ifdef UML_HOST_OHOS
++extern void uml_ohos_set_context_pc(void *machine_context, void *target);
++#endif
+ extern void timer_set_signal_handler(void);
+ extern void set_sigstack(void *sig_stack, int size);
+ extern void set_handler(int sig);
+@@ -273,7 +276,7 @@ extern void mark_sigio_pending(void);
+ 
+ /* util.c */
+ extern void stack_protections(unsigned long address);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ extern int os_host_stack_bounds(unsigned long sp, unsigned long *low,
+ 				unsigned long *high);
+ extern int darwin_uml_vm_activate(unsigned long generation);
+@@ -324,7 +327,7 @@ extern void os_warn(const char *fmt, ...)
+ /* time.c */
+ void os_idle_prepare(void);
+ extern void os_idle_sleep(void);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ extern void darwin_enable_cooperative_timers(void);
+ extern void darwin_timer_enable_cooperative(void);
+ extern void darwin_timer_poll(struct uml_pt_regs *registers);
+@@ -353,7 +356,7 @@ extern int start_userspace(struct mm_id *mm_id);
+ extern void userspace(struct uml_pt_regs *regs);
+ extern void new_thread(void *stack, jmp_buf *buf, void (*handler)(void));
+ extern void switch_threads(jmp_buf *me, jmp_buf *you);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ extern void switch_threads_dead(jmp_buf *me, jmp_buf *you, int me_dead);
+ #endif
+ extern int start_idle_thread(void *stack, jmp_buf *switch_buf);
+@@ -368,7 +371,7 @@ extern void reboot_skas(void);
+ #define UML_SHUTDOWN_POWER_OFF	1
+ #define UML_SHUTDOWN_HALT	2
+ #define UML_SHUTDOWN_RESTART	3
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ extern void darwin_uml_guest_shutdown(int kind, const char *command);
+ #endif
+ 
+@@ -385,7 +388,7 @@ extern void os_set_ioignore(void);
+ extern void os_close_epoll_fd(void);
+ extern void um_irqs_suspend(void);
+ extern void um_irqs_resume(void);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ extern int darwin_irq_set_notification(int fd, int notify);
+ extern int os_irq_wake_pending(void);
+ #endif
+@@ -407,7 +410,7 @@ extern int __ignore_sigio_fd(int fd);
+ /* tty.c */
+ extern int get_pty(void);
+ 
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ long syscall(long number, ...);
+ #endif
+ 
+@@ -425,7 +428,7 @@ extern void deliver_time_travel_irqs(void);
+ void os_init_smp(void);
+ int os_start_cpu_thread(int cpu);
+ void os_start_secondary(void *arg, jmp_buf *switch_buf);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ void __attribute__((noreturn)) os_restart_secondary(void *stack,
+ 						     jmp_buf *switch_buf);
+ #endif
+diff --git a/arch/um/include/shared/skas/mm_id.h b/arch/um/include/shared/skas/mm_id.h
+index f3735c66f96cc2df8543bb2061ce28b70437e90a..6f508112ee68c9300d87144e1fb3c5c9d453cb0f 100644
+--- a/arch/um/include/shared/skas/mm_id.h
++++ b/arch/um/include/shared/skas/mm_id.h
+@@ -17,7 +17,7 @@ struct mm_id {
+ 	unsigned long stack;
+ 	int syscall_data_len;
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* Same-process address-space identity used by the Darwin VM mapper. */
+ 	unsigned long darwin_generation;
+ 	void *darwin_context;
+diff --git a/arch/um/kernel/dmi.c b/arch/um/kernel/dmi.c
+index a000447907bdda32b6828648f09d4abcfa4bfb73..a53204eb4b2f4c81b092eb3201fd29ea37ffadc2 100644
+--- a/arch/um/kernel/dmi.c
++++ b/arch/um/kernel/dmi.c
+@@ -292,7 +292,7 @@ static bool __init uml_dmi_add(struct uml_dmi_table *table, const void *area,
+ 
+ static const char *__init uml_dmi_cpu_model_name(void)
+ {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	return os_guest_cpu_model_name();
+ #else
+ 	return "UML";
+diff --git a/arch/um/kernel/exec.c b/arch/um/kernel/exec.c
+index a8358f6c2dd8c635b2dde04aa2be1a2cf03a508b..8b0d3fb9316c233a5bdcfb283c521c582075f9c2 100644
+--- a/arch/um/kernel/exec.c
++++ b/arch/um/kernel/exec.c
+@@ -33,7 +33,7 @@ void flush_thread(void)
+ 
+ 	get_safe_registers(current_pt_regs()->regs.gp,
+ 			   current_pt_regs()->regs.fp);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* These emulator-only architectural slots are outside both fixed
+ 	 * user_pt_regs and the FPSIMD image zeroed by get_safe_registers().
+ 	 */
+diff --git a/arch/um/kernel/irq.c b/arch/um/kernel/irq.c
+index 089c29b6bd5bc4df1119cfb0bfd96a63754646f7..1c896521002ed0d2bbc31f6f69150384b97a0593 100644
+--- a/arch/um/kernel/irq.c
++++ b/arch/um/kernel/irq.c
+@@ -267,7 +267,7 @@ void sigio_handler(int sig, struct siginfo *unused_si, struct uml_pt_regs *regs,
+ 	 * preempt-count decrement migrate the carrier before that outer exit is
+ 	 * complete; userspace() calls interrupt_end() immediately afterwards.
+ 	 */
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	preempt_enable_no_resched();
+ #else
+ 	preempt_enable();
+diff --git a/arch/um/kernel/ksyms.c b/arch/um/kernel/ksyms.c
+index c6bc88b5e24bca087b19cca550694fc60655a283..beae5b4abae5a01e6ff6a134c1d6e79636aa5a81 100644
+--- a/arch/um/kernel/ksyms.c
++++ b/arch/um/kernel/ksyms.c
+@@ -43,6 +43,6 @@ EXPORT_SYMBOL(add_sigio_fd);
+ EXPORT_SYMBOL(ignore_sigio_fd);
+ EXPORT_SYMBOL(sigio_broken);
+ 
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ EXPORT_SYMBOL(syscall);
+ #endif
+diff --git a/arch/um/kernel/mem.c b/arch/um/kernel/mem.c
+index 7c42ca72464020660034a658d553132b7f8b1f42..b738d43898085bccf05a118af6426a9737e5159a 100644
+--- a/arch/um/kernel/mem.c
++++ b/arch/um/kernel/mem.c
+@@ -72,7 +72,7 @@ void __init arch_mm_preinit(void)
+ 	 * to be turned on.
+ 	 */
+ 	brk_end = (unsigned long) UML_ROUND_UP(sbrk(0));
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * The physical-memory alias is MAP_SHARED and must start on a native
+ 	 * Darwin VM-page boundary, so the break rounds past four guest pages.
+diff --git a/arch/um/kernel/physmem.c b/arch/um/kernel/physmem.c
+index 7362c8c35a1a00fcfad6b89febebeb7db5a76697..daf13f6494c4a8f46bd2facb192132c1c63a951b 100644
+--- a/arch/um/kernel/physmem.c
++++ b/arch/um/kernel/physmem.c
+@@ -23,7 +23,7 @@
+ 
+ static int physmem_fd = -1;
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #define UML_VHOST_USER_SHMEM_MAX_MAPS \
+ 	(UML_VHOST_USER_SHMEM_SIZE / UML_VHOST_USER_SHMEM_ALIGNMENT)
+ #define UML_VHOST_USER_SHMEM_MAP_RW	1
+@@ -684,7 +684,7 @@ int phys_mapping(unsigned long phys, unsigned long long *offset_out)
+ 			}
+ 			region = region->next;
+ 		}
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 		if (fd < 0)
+ 			fd = uml_vhost_user_shmem_phys_mapping(phys, offset_out);
+ #endif
+diff --git a/arch/um/kernel/process.c b/arch/um/kernel/process.c
+index 87e977b5254f987d44d5ad7d929d61520b6eef17..fc39cbfa9b848f2d492a5d7f177262ab0ea3b3e7 100644
+--- a/arch/um/kernel/process.c
++++ b/arch/um/kernel/process.c
+@@ -75,7 +75,7 @@ struct task_struct *__switch_to(struct task_struct *from, struct task_struct *to
+ 	to->thread.prev_sched = from;
+ 	set_current(to);
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	switch_threads_dead(&from->thread.switch_buf, &to->thread.switch_buf,
+ 			    READ_ONCE(from->__state) == TASK_DEAD);
+ #else
+@@ -119,7 +119,7 @@ void new_thread_handler(void)
+ 
+ 	if (current->thread.prev_sched != NULL) {
+ 		schedule_tail(current->thread.prev_sched);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 		/*
+ 		 * A first-run task has no suspended schedule() frame to perform the
+ 		 * matching local_irq_enable().  The runqueue lock is gone after
+@@ -146,7 +146,7 @@ void new_thread_handler(void)
+ static void fork_handler(void)
+ {
+ 	schedule_tail(current->thread.prev_sched);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* See new_thread_handler(): this is the task's first carrier activation. */
+ 	local_irq_enable();
+ #endif
+@@ -249,7 +249,7 @@ void um_idle_sleep(void)
+ 
+ void arch_cpu_idle(void)
+ {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * ct_cpuidle_enter() has told lockdep that hardirqs are enabled for the
+ 	 * wait, as a native CPU waits for an interrupt with them enabled.  Darwin
+diff --git a/arch/um/kernel/reboot.c b/arch/um/kernel/reboot.c
+index 80b4be00ac0bffe51e569a6682b2cf035e5abf25..bdceccdb86bc33af052719a4b2f2912776f53891 100644
+--- a/arch/um/kernel/reboot.c
++++ b/arch/um/kernel/reboot.c
+@@ -46,7 +46,7 @@ void uml_cleanup(void)
+ 
+ static void uml_report_shutdown(int kind, const char *command)
+ {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	darwin_uml_guest_shutdown(kind, command);
+ #endif
+ }
+diff --git a/arch/um/kernel/skas/Makefile b/arch/um/kernel/skas/Makefile
+index 4fabff5b95a16205c6751370a194e90d5710ac25..f4055865fedcb420b485d97733f11c7c5528338a 100644
+--- a/arch/um/kernel/skas/Makefile
++++ b/arch/um/kernel/skas/Makefile
+@@ -3,7 +3,7 @@
+ # Copyright (C) 2002 - 2007 Jeff Dike (jdike@{addtoit,linux.intel}.com)
+ #
+ 
+-ifeq ($(UML_HOST_OS),Darwin)
++ifneq ($(filter Darwin OHOS,$(UML_HOST_OS)),)
+ obj-y := mmu_darwin.o process.o syscall.o uaccess.o
+ else
+ obj-y := stub.o mmu.o process.o syscall.o uaccess.o \
+diff --git a/arch/um/kernel/skas/process.c b/arch/um/kernel/skas/process.c
+index 705b9ca9d065199f8c0e288e93eccbccf50dd8d2..ec3e28ba12a862ff4a92a5ccaeb2378e1764c09d 100644
+--- a/arch/um/kernel/skas/process.c
++++ b/arch/um/kernel/skas/process.c
+@@ -29,13 +29,13 @@ static int __init start_kernel_proc(void *unused)
+ 	return 0;
+ }
+ 
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ char cpu_irqstacks[NR_CPUS][THREAD_SIZE] __aligned(THREAD_SIZE);
+ #endif
+ 
+ int __init __no_stack_protector start_uml(void)
+ {
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ 	stack_protections((unsigned long) &cpu_irqstacks[0]);
+ 	set_sigstack(cpu_irqstacks[0], THREAD_SIZE);
+ #endif
+@@ -93,7 +93,7 @@ void current_mm_sync(void)
+ 	if (current->mm == NULL)
+ 		return;
+ 	mm = current->mm;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* Sibling tasks replay their mappings concurrently; see __um_tlb_sync()
+ 	 * for what keeps that sound.  mmap_read_lock() stabilizes the VMA tree
+ 	 * for the walk and is the only lock a task can sleep on here.
+@@ -116,7 +116,7 @@ static void current_mm_sync_range(unsigned long start, unsigned long end)
+ {
+ 	struct mm_struct *mm = current->mm;
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	mmap_read_lock(mm);
+ 	um_tlb_sync_locked(mm, start, end);
+ 	mmap_read_unlock(mm);
+@@ -133,7 +133,7 @@ void current_mm_force_sync(unsigned long address)
+ 
+ 	if (current->mm == NULL)
+ 		return;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* The caller found mappings which Linux already grants missing from the
+ 	 * shadow MMU, as they all are after a fork or an mprotect().  Replay
+ 	 * the neighbours in the same 16 KiB with the addressed page: a 4 KiB
+@@ -147,7 +147,7 @@ void current_mm_force_sync(unsigned long address)
+ 
+ int current_mm_access_granted(unsigned long address, int is_write)
+ {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	if (current->mm == NULL)
+ 		return 0;
+ 	return um_tlb_access_granted(current->mm, address, is_write != 0);
+diff --git a/arch/um/kernel/skas/uaccess.c b/arch/um/kernel/skas/uaccess.c
+index 079f9ab9340beecd40d34c50b88c0fd4059ebcd0..c6c87d77f048849b0714543416730bc2d4101600 100644
+--- a/arch/um/kernel/skas/uaccess.c
++++ b/arch/um/kernel/skas/uaccess.c
+@@ -210,7 +210,7 @@ static void mark_user_page_dirty(unsigned long addr, struct page *page,
+ 		folio_set_dirty(folio);
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ static void darwin_uaccess_checkpoint(bool may_resched)
+ {
+ 	if (!may_resched || !um_get_signals())
+@@ -261,7 +261,7 @@ static struct page *maybe_map(unsigned long virt, int is_write)
+ 		if (handle_uaccess_fault(virt, is_write, &dummy_code) ||
+ 		    fatal_signal_pending(current))
+ 			return NULL;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 		/* Only a fault that may sleep gets here. */
+ 		darwin_uaccess_checkpoint(true);
+ #endif
+@@ -269,7 +269,7 @@ static struct page *maybe_map(unsigned long virt, int is_write)
+ 	if (IS_ERR(page))
+ 		return NULL;
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* A task can resume inside a syscall after a child left a different mm
+ 	 * active.  Restore the current generation and verify that a concurrently
+ 	 * replaced PTE did not leave stale software-MMU mapping metadata.
+@@ -299,7 +299,7 @@ static struct page *maybe_map(unsigned long virt, int is_write)
+ 
+ 	return page;
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ fail:
+ 	unpin_user_mapping(page, is_write);
+ 	return NULL;
+@@ -315,7 +315,7 @@ static int do_op_one_page(unsigned long addr, int len, int is_write,
+ 	bool may_sleep = !faulthandler_disabled();
+ 
+ 	page = maybe_map(addr, is_write);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* The kernel physical alias is assembled in a private 16 KiB Darwin
+ 	 * shadow.  Refresh it from the shared physical backing before uaccess so
+ 	 * it cannot read or later copy bytes which predate a sibling guest thread.
+@@ -328,7 +328,7 @@ static int do_op_one_page(unsigned long addr, int len, int is_write,
+ 	}
+ #endif
+ 	if (!page) {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 		darwin_uaccess_checkpoint(may_sleep);
+ #endif
+ 		return -1;
+@@ -350,7 +350,7 @@ static int do_op_one_page(unsigned long addr, int len, int is_write,
+ 	kunmap_atomic((void *)addr);
+ #endif
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* A write through the physical alias is authoritative only for the range
+ 	 * touched by this operation.  Copying the complete 4 KiB shadow would
+ 	 * overwrite concurrent userspace writes to unrelated bytes in the page.
+@@ -363,7 +363,7 @@ static int do_op_one_page(unsigned long addr, int len, int is_write,
+ 	if (is_write && n >= 0)
+ 		mark_user_page_dirty(user_addr, page, may_sleep);
+ 	unpin_user_mapping(page, is_write);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	darwin_uaccess_checkpoint(may_sleep);
+ #endif
+ 	return n;
+diff --git a/arch/um/kernel/smp.c b/arch/um/kernel/smp.c
+index b00efb7aa817c07900c2f869be746c973d8ead2a..73c3f3f5af3327b1eeecb2ee674f90e1983daa8f 100644
+--- a/arch/um/kernel/smp.c
++++ b/arch/um/kernel/smp.c
+@@ -168,7 +168,7 @@ void uml_ipi_handler_mask(unsigned int pending)
+ 	 * interrupt_end() (or the generic idle loop) after all per-CPU exit state
+ 	 * has been restored.
+ 	 */
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	preempt_enable_no_resched();
+ #else
+ 	preempt_enable();
+@@ -257,7 +257,7 @@ void __noreturn arch_cpu_idle_dead(void)
+ 	/* finish_cpu() drops this reference after every successful offline. */
+ 	mmgrab(mm);
+ 	current->active_mm = mm;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	current->thread.prev_sched = NULL;
+ 	current->thread.request.thread.proc = restart_secondary;
+ 	current->thread.request.thread.arg = NULL;
+@@ -275,7 +275,7 @@ void uml_start_secondary(void *opaque)
+ 	struct mm_struct *mm = &init_mm;
+ 	struct task_struct *idle;
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* The carrier takes its signal stack from the host, not from the
+ 	 * kernel image. */
+ 	set_sigstack(NULL, 0);
+@@ -309,7 +309,7 @@ void __init smp_prepare_cpus(unsigned int max_cpus)
+ 	unsigned long deadline;
+ 
+ 	os_init_smp();
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * ITIMER_REAL is process-wide on Darwin.  Stop using it before the first
+ 	 * secondary CPU can run: an asynchronous CPU0 tick may schedule the
+@@ -357,7 +357,7 @@ void __init smp_cpus_done(unsigned int max_cpus)
+ }
+ 
+ /* Set in uml_ncpus_setup */
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /* Zero selects every online host CPU, capped by CONFIG_NR_CPUS. */
+ int uml_ncpus;
+ #else
+diff --git a/arch/um/kernel/stacktrace.c b/arch/um/kernel/stacktrace.c
+index e2a27cbfa2586c5434ebeef497ffb0e73dde57a7..28462d7e1ecfc5c217cfb866206ce305f722c94b 100644
+--- a/arch/um/kernel/stacktrace.c
++++ b/arch/um/kernel/stacktrace.c
+@@ -12,20 +12,20 @@
+ #include <linux/module.h>
+ #include <linux/uaccess.h>
+ #include <asm/stacktrace.h>
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #include <linux/sched/task_stack.h>
+ #include <asm/irq_regs.h>
+ #include <os.h>
+ 
+ /*
+- * A Darwin vCPU carrier thread runs each Linux task on that task's own stack
++ * An embedded vCPU carrier thread runs each Linux task on that task's own stack
+  * in guest memory, takes host signals, and so interrupts, on its signal stack,
+  * and runs early boot on its native stack.  Walk the frame records on the
+  * stack that holds the starting stack pointer; an interrupt continues on the
+  * task stack it interrupted, found through the registers the interrupt saved.
+  */
+ #ifndef CONFIG_FRAME_POINTER
+-#error "the Darwin stack walker follows frame records and needs CONFIG_FRAME_POINTER"
++#error "the embedded stack walker follows frame records and needs CONFIG_FRAME_POINTER"
+ #endif
+ 
+ struct darwin_stack {
+diff --git a/arch/um/kernel/time.c b/arch/um/kernel/time.c
+index 8b8a647f44ee690582f1f6b4aabb6d3e17b0d12b..1acb82429b3f32492cb3b1e6899e5549ec41494a 100644
+--- a/arch/um/kernel/time.c
++++ b/arch/um/kernel/time.c
+@@ -815,7 +815,7 @@ void timer_handler(int sig, struct siginfo *unused_si, struct uml_pt_regs *regs)
+ 		ct_irq_exit();
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ void darwin_timer_kernel_checkpoint(void)
+ {
+ 	/* Cooperative Darwin timers normally run at guest/kernel or idle
+diff --git a/arch/um/kernel/tlb.c b/arch/um/kernel/tlb.c
+index d0a1b2d9e9680ef987e8635138e76b6ac119e6fc..d636a02937c435f8ab79af92b0ead50f6232ae29 100644
+--- a/arch/um/kernel/tlb.c
++++ b/arch/um/kernel/tlb.c
+@@ -20,7 +20,7 @@
+ #include <os.h>
+ #include <skas.h>
+ #include <kern_util.h>
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #include <darwin-address-space.h>
+ #endif
+ 
+@@ -33,7 +33,7 @@ struct vm_ops {
+ 		    int phys_fd, unsigned long long offset);
+ 	int (*unmap)(struct mm_id *mm_idp,
+ 		     unsigned long virt, unsigned long len);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* A walk of a user mm ends its host batch after @budget PTEs and leaves
+ 	 * the address of the next one in @resume.  Zero walks without a bound.
+ 	 */
+@@ -51,7 +51,7 @@ struct vm_ops {
+ #endif
+ };
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /*
+  * How many PTEs one host batch of a user mm carries.  The host rejects a batch
+  * when any invalidation of the generation arrives before it ends, and after a
+@@ -204,7 +204,7 @@ static int kern_unmap(struct mm_id *mm_idp,
+ 	return os_unmap_memory((void *)virt, len);
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /*
+  * A kernel PTE whose host mapping has been applied loses _PAGE_NEEDSYNC, and
+  * a kernel-range walk applies only PTEs that carry it.  A vmalloc purge
+@@ -260,7 +260,7 @@ void um_tlb_force_kernel_page(unsigned long page)
+ }
+ #endif
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #define DARWIN_HOST_PAGE_SIZE	(16UL * 1024)
+ 
+ static_assert(PAGE_SIZE == 4096);
+@@ -548,7 +548,7 @@ void report_enomem(void)
+ 			"vm.max_map_count has been reached.\n");
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /* Send the pending run of user PTEs, if any, as one host call. */
+ static int darwin_send_pte_run(struct vm_ops *ops)
+ {
+@@ -599,12 +599,12 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ {
+ 	pte_t *pte;
+ 	int ret = 0;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	spinlock_t *ptl;
+ #else
+ 	pte = pte_offset_kernel(pmd, addr);
+ #endif
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	if (unlikely(ops->mm == &init_mm))
+ 		return update_init_mm_pte_range(pmd, addr, end, ops);
+ 	/* A run never outlives this PMD's walk: a walk that stops early is
+@@ -613,7 +613,7 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 	ops->run_end = ops->run_start;
+ #endif
+ 	do {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 		pte_t pteval;
+ 		unsigned int vma_protection;
+ 		bool immutable;
+@@ -657,7 +657,7 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ #else
+ 		pte_t pteval = ptep_get(pte);
+ #endif
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ 		if (!pte_needsync(pteval))
+ 			continue;
+ #else
+@@ -683,13 +683,13 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 			prot = (r ? UM_PROT_READ : 0) |
+ 			       (w ? UM_PROT_WRITE : 0) |
+ 			       (x ? UM_PROT_EXEC : 0);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 			prot = darwin_guest_protection(ops->mm, prot, x,
+ 						       vma_protection,
+ 						       immutable);
+ #endif
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 			if (ops->mm != &init_mm)
+ 				ret = darwin_queue_pte(ops, addr, prot, fd,
+ 						       offset);
+@@ -697,7 +697,7 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ #endif
+ 			ret = ops->mmap(ops->mm_idp, addr, PAGE_SIZE,
+ 					prot, fd, offset);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 			/* Nothing ever faults on a kernel mapping that names
+ 			 * the wrong page, so a failed map must not leave the
+ 			 * previous backing live here.  Degrade to "not
+@@ -707,14 +707,14 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
+ 				(void)ops->unmap(ops->mm_idp, addr, PAGE_SIZE);
+ #endif
+ 		}
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 		else if (ops->mm != &init_mm)
+ 			ret = darwin_queue_pte(ops, addr, -1, -1, 0);
+ #endif
+ 		else
+ 			ret = ops->unmap(ops->mm_idp, addr, PAGE_SIZE);
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 		/* init_mm's page tables are never freed, so its PTE pointer
+ 		 * outlives the lock. */
+ 		if (!ret && ops->mm == &init_mm)
+@@ -750,7 +750,7 @@ static inline int update_pmd_range(pud_t *pud, unsigned long addr,
+ 		next = pmd_addr_end(addr, end);
+ 		if (!pmd_present(*pmd)) {
+ 			if (pmd_needsync(*pmd)) {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 				/* Darwin keeps this _PAGE_NEEDSYNC, so a
+ 				 * cleared kernel entry would re-unmap this
+ 				 * whole span on every covering walk.  Nothing
+@@ -762,7 +762,7 @@ static inline int update_pmd_range(pud_t *pud, unsigned long addr,
+ #endif
+ 				ret = ops->unmap(ops->mm_idp, addr,
+ 						 next - addr);
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ 				pmd_mkuptodate(*pmd);
+ #endif
+ 			}
+@@ -786,7 +786,7 @@ static inline int update_pud_range(p4d_t *p4d, unsigned long addr,
+ 		next = pud_addr_end(addr, end);
+ 		if (!pud_present(*pud)) {
+ 			if (pud_needsync(*pud)) {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 				/* Darwin keeps this _PAGE_NEEDSYNC, so a
+ 				 * cleared kernel entry would re-unmap this
+ 				 * whole span on every covering walk.  Nothing
+@@ -798,7 +798,7 @@ static inline int update_pud_range(p4d_t *p4d, unsigned long addr,
+ #endif
+ 				ret = ops->unmap(ops->mm_idp, addr,
+ 						 next - addr);
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ 				pud_mkuptodate(*pud);
+ #endif
+ 			}
+@@ -821,7 +821,7 @@ static inline int update_p4d_range(pgd_t *pgd, unsigned long addr,
+ 		next = p4d_addr_end(addr, end);
+ 		if (!p4d_present(*p4d)) {
+ 			if (p4d_needsync(*p4d)) {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 				/* Darwin keeps this _PAGE_NEEDSYNC, so a
+ 				 * cleared kernel entry would re-unmap this
+ 				 * whole span on every covering walk.  Nothing
+@@ -833,7 +833,7 @@ static inline int update_p4d_range(pgd_t *pgd, unsigned long addr,
+ #endif
+ 				ret = ops->unmap(ops->mm_idp, addr,
+ 						 next - addr);
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ 				p4d_mkuptodate(*p4d);
+ #endif
+ 			}
+@@ -855,7 +855,7 @@ static int update_mm_range(struct mm_struct *mm, struct vm_ops *ops,
+ 		next = pgd_addr_end(addr, end);
+ 		if (!pgd_present(*pgd)) {
+ 			if (pgd_needsync(*pgd)) {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 				/* Darwin keeps this _PAGE_NEEDSYNC, so a
+ 				 * cleared kernel entry would re-unmap this
+ 				 * whole span on every covering walk.  Nothing
+@@ -867,7 +867,7 @@ static int update_mm_range(struct mm_struct *mm, struct vm_ops *ops,
+ #endif
+ 				ret = ops->unmap(ops->mm_idp, addr,
+ 						 next - addr);
+-#ifndef UML_HOST_DARWIN
++#ifndef UML_HOST_EMBEDDED
+ 				pgd_mkuptodate(*pgd);
+ #endif
+ 			}
+@@ -877,7 +877,7 @@ static int update_mm_range(struct mm_struct *mm, struct vm_ops *ops,
+ 	return ret;
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ static void darwin_tlb_sync_checkpoint(void)
+ {
+ 	/* No page-table lock, host batch or walker binding is live here, and the
+@@ -977,7 +977,7 @@ static int __um_tlb_sync(struct mm_struct *mm,
+ 	unsigned long addr;
+ 	unsigned long sync_end;
+ 	int ret = 0;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	int mmap_lock_owned = 0;
+ 	unsigned long flags;
+ 	unsigned int sync_count;
+@@ -986,7 +986,7 @@ static int __um_tlb_sync(struct mm_struct *mm,
+ 		sync_ranges[UML_TLB_SYNC_MAX_RANGES];
+ #endif
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * set_ptes() records pending work while the fault path still holds the
+ 	 * mmap lock.  Do not retain this spinlock while the walker takes
+@@ -1036,7 +1036,7 @@ static int __um_tlb_sync(struct mm_struct *mm,
+ 	sync_end = mm->context.sync_tlb_range_to;
+ #endif
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * macOS/arm64 maps memory in 16 KiB host pages. um_tlb_mark_sync() has
+ 	 * already expanded each init_mm snapshot to native boundaries: that is
+@@ -1054,7 +1054,7 @@ static int __um_tlb_sync(struct mm_struct *mm,
+ #endif
+ 	ops.mm_idp = &mm->context.id;
+ 	ops.mm = mm;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	ops.budget = 0;
+ 	ops.resume = 0;
+ 	ops.run_start = 0;
+@@ -1067,7 +1067,7 @@ static int __um_tlb_sync(struct mm_struct *mm,
+ 		ops.mmap = map;
+ 		ops.unmap = unmap;
+ 	}
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	if (mm != &init_mm)
+ 		ret = darwin_replay_user_ranges(mm, &ops, sync_ranges, sync_count);
+ 	for (sync_index = 0;
+@@ -1080,7 +1080,7 @@ static int __um_tlb_sync(struct mm_struct *mm,
+ 	ret = update_mm_range(mm, &ops, addr, sync_end);
+ #endif
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	if (mmap_lock_owned) {
+ 		mmap_read_unlock(mm);
+ 		mmap_lock_owned = 0;
+@@ -1090,7 +1090,7 @@ static int __um_tlb_sync(struct mm_struct *mm,
+ 	if (ret == -ENOMEM)
+ 		report_enomem();
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* Preserve every failed snapshot range alongside any newer update. */
+ 	if (ret) {
+ 		for (sync_index = 0; sync_index < sync_count; ++sync_index)
+@@ -1105,7 +1105,7 @@ static int __um_tlb_sync(struct mm_struct *mm,
+ 	return ret;
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ static struct task_struct *init_mm_tlb_owner;
+ 
+ /*
+@@ -1159,14 +1159,14 @@ static noinline int um_tlb_sync_init_mm(void)
+ 
+ int um_tlb_sync(struct mm_struct *mm)
+ {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	if (unlikely(mm == &init_mm))
+ 		return um_tlb_sync_init_mm();
+ #endif
+ 	return __um_tlb_sync(mm, false, 0, 0);
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /* A transient host failure is worth retrying; a persistent one is not. */
+ #define UM_TLB_KERNEL_SYNC_ATTEMPTS 4
+ 
+@@ -1284,7 +1284,7 @@ void flush_tlb_all(void)
+ 	flush_tlb_mm(current->mm);
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ void darwin_tlb_invalidate_range(struct mm_struct *mm, unsigned long start,
+ 				 unsigned long end)
+ {
+@@ -1405,7 +1405,7 @@ void darwin_flush_icache_remote_user_pages(struct mm_struct *mm,
+ }
+ #endif
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /*
+  * Whether fork can have changed a present PTE of @vma in the parent.  The
+  * parent's page tables change at fork only where copy_present_ptes() write
+@@ -1432,7 +1432,7 @@ void flush_tlb_mm(struct mm_struct *mm)
+ {
+ 	struct vm_area_struct *vma;
+ 	VMA_ITERATOR(vmi, mm, 0);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * Only the flush that ends dup_mmap(), by the task that marked the mm
+ 	 * in arch_dup_mmap(), is the fork's.  Every other flush of this mm,
+@@ -1446,12 +1446,12 @@ void flush_tlb_mm(struct mm_struct *mm)
+ #endif
+ 
+ 	for_each_vma(vmi, vma) {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 		if (fork && !darwin_fork_changes_vma(vma))
+ 			continue;
+ #endif
+ 		um_tlb_mark_sync(mm, vma->vm_start, vma->vm_end);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 		/*
+ 		 * The host invalidation may quiesce every sibling executor.  Once it
+ 		 * returns no thread-local mapping batch is live, and no caller holds
+diff --git a/arch/um/kernel/trap.c b/arch/um/kernel/trap.c
+index 4f6054efa435cad2ef29cb147806058cff96109e..803ee964ffee97abc09b4c26903fcbd2bba97f24 100644
+--- a/arch/um/kernel/trap.c
++++ b/arch/um/kernel/trap.c
+@@ -17,7 +17,7 @@
+ #include <os.h>
+ #include <skas.h>
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #include <darwin-address-space.h>
+ extern int darwin_uml_vm_retry_fault(unsigned long address, int execute,
+ 				     int write);
+@@ -332,7 +332,7 @@ void segv_handler(int sig, struct siginfo *unused_si, struct uml_pt_regs *regs,
+ 	segv(*fi, UPT_IP(regs), UPT_IS_USER(regs), regs, mc);
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ /**
+  * segv_resumes_at_recovery() - whether segv() resumes a kernel-mode fault at
+  * a nofault recovery point
+@@ -386,7 +386,7 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
+ 		 * snapshot even when an interrupted outer walker already cleared
+ 		 * its pending range or a walk already marked its PTE applied.
+ 		 */
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 		um_tlb_force_kernel_page(address);
+ #endif
+ 		err = um_tlb_sync(&init_mm);
+@@ -394,7 +394,7 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
+ 			report_enomem();
+ 		if (err)
+ 			panic("Failed to sync kernel TLBs: %d", err);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 		/* A successful walker return is not enough: an absent PTE, wrong
+ 		 * permission, or failed host repair would otherwise retry this same
+ 		 * native fault indefinitely. Retry only after the host proves that
+@@ -426,7 +426,7 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
+ 		panic("Segfault with no mm");
+ 	}
+ 	else if (!is_user && address > PAGE_SIZE && address < TASK_SIZE
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 		 && uml_darwin_guest_range(address, 1)
+ #endif
+ 		 ) {
+@@ -437,7 +437,7 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
+ 
+ 	if (SEGV_IS_FIXABLE(&fi))
+ 		err = handle_page_fault_access(address, ip, is_write,
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 					       !is_write && FAULT_EXECUTE(fi),
+ #else
+ 					       0,
+diff --git a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
+index a350b79721d49850c56f2e1f4868323504cf54c7..187e3e9d813275815e76c9a9ea854f4e2db0d3e4 100644
+--- a/arch/um/kernel/um_arch.c
++++ b/arch/um/kernel/um_arch.c
+@@ -81,7 +81,7 @@ static char host_info[(__NEW_UTS_LEN + 1) * 5];
+  */
+ static const char * __maybe_unused uml_cpu_model_name(void)
+ {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	return os_guest_cpu_model_name();
+ #else
+ 	return "UML";
+@@ -258,7 +258,7 @@ const struct seq_operations cpuinfo_op = {
+ /* Set in linux_main */
+ unsigned long uml_physmem;
+ EXPORT_SYMBOL(uml_physmem);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ unsigned long uml_darwin_native_end = UML_DARWIN_NATIVE_ADDRESS_END;
+ #endif
+ 
+@@ -442,7 +442,7 @@ static void __init parse_cache_line(char *line)
+ 	}
+ }
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ static unsigned long __init darwin_native_auxiliary_size(
+ 	unsigned long long memory)
+ {
+@@ -472,7 +472,7 @@ static unsigned long __init darwin_native_auxiliary_size(
+ 
+ static unsigned long __init get_top_address(char **envp)
+ {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	unsigned long memory = (physmem_size + PAGE_SIZE - 1) & PAGE_MASK;
+ 	unsigned long auxiliary = darwin_native_auxiliary_size(memory);
+ 	unsigned long native_start =
+@@ -519,7 +519,7 @@ int __init __no_stack_protector linux_main(int argc, char **argv, char **envp)
+ {
+ 	unsigned long avail, diff;
+ 	unsigned long virtmem_size, max_physmem;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	unsigned long auxiliary_size;
+ #endif
+ 	unsigned long stack;
+@@ -547,7 +547,7 @@ int __init __no_stack_protector linux_main(int argc, char **argv, char **envp)
+ 
+ 	/* Limit TASK_SIZE to what is addressable by the page table */
+ 	task_size = host_task_size;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* The Darwin software MMU can place guest mappings on both sides of the
+ 	 * compact native kernel window shared by every Apple product. */
+ 	task_size = UML_DARWIN_TASK_SIZE;
+@@ -567,7 +567,7 @@ int __init __no_stack_protector linux_main(int argc, char **argv, char **envp)
+ 	get_host_cpu_features(parse_host_cpu_flags, parse_cache_line);
+ 
+ 	brk_start = (unsigned long) sbrk(0);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/* libSystem's brk is unrelated to the embedded high-address ELF. */
+ 	brk_start = UML_ROUND_UP((unsigned long)&_end);
+ #endif
+@@ -592,7 +592,7 @@ int __init __no_stack_protector linux_main(int argc, char **argv, char **envp)
+ 
+ 	setup_machinename(init_utsname()->machine);
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * Reserve a bounded, guarded GPA aperture for negotiated vhost-user
+ 	 * shared-memory regions. It consumes address space, not guest RAM.
+@@ -604,7 +604,7 @@ int __init __no_stack_protector linux_main(int argc, char **argv, char **envp)
+ 	iomem_size = (iomem_size + PAGE_SIZE - 1) & PAGE_MASK;
+ 
+ 	max_physmem = TASK_SIZE - uml_physmem - iomem_size - MIN_VMALLOC;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	max_physmem = host_task_size - uml_physmem - iomem_size - MIN_VMALLOC;
+ #endif
+ 	if (physmem_size > max_physmem) {
+@@ -622,7 +622,7 @@ int __init __no_stack_protector linux_main(int argc, char **argv, char **envp)
+ 	stack = (unsigned long) argv;
+ 	stack &= ~(1024 * 1024 - 1);
+ 	avail = stack - start_vm;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	avail = host_task_size - start_vm;
+ 	auxiliary_size = darwin_native_auxiliary_size(physmem_size);
+ 	if (avail > auxiliary_size)
+@@ -681,7 +681,7 @@ void __init arch_cpu_finalize_init(void)
+ {
+ 	arch_check_bugs();
+ 	os_check_bugs();
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * Calibration is the last early-boot user of the process-wide signal
+ 	 * timer. Switch to guest-boundary polling from UML's architecture hook,
+@@ -748,7 +748,7 @@ static bool um_suspend_woken(void)
+ {
+ 	if (um_suspend_wake_requested() || pm_wakeup_pending())
+ 		return true;
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	return os_irq_wake_pending();
+ #else
+ 	return false;
+@@ -779,7 +779,7 @@ static int um_suspend_enter(suspend_state_t state)
+ 	 * up on something we actually want to wake up on. All
+ 	 * timing has also been suspended.
+ 	 */
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * A Darwin idle sleep also ends for host signals and for edges the
+ 	 * IRQ notification thread collected before the suspend.  As
+diff --git a/arch/um/os-OHOS/Makefile b/arch/um/os-OHOS/Makefile
+index 2f3f005edad5b0a680131799442f547c5f122d75..ed6d47006d3711062d77fd6824f113da50ba0200 100644
+--- a/arch/um/os-OHOS/Makefile
++++ b/arch/um/os-OHOS/Makefile
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+-obj-y := clock.o memory.o
+-USER_OBJS := clock.o memory.o
++obj-y := clock.o memory.o fault_context.o start_up.o
++USER_OBJS := clock.o memory.o fault_context.o start_up.o
+ 
+ include $(srctree)/arch/um/scripts/Makefile.rules
+diff --git a/arch/um/os-OHOS/fault_context.c b/arch/um/os-OHOS/fault_context.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa65d7d4a2a41e8d62fb2062fc71b02be99e8ad3
+--- /dev/null
++++ b/arch/um/os-OHOS/fault_context.c
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <ucontext.h>
++#include <os.h>
++
++void uml_ohos_set_context_pc(void *machine_context, void *target)
++{
++	ucontext_t *context = machine_context;
++
++	context->uc_mcontext.pc = (unsigned long)target;
++}
+diff --git a/arch/um/os-OHOS/start_up.c b/arch/um/os-OHOS/start_up.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..7da9377106a06f9599060faa37026016a8067136
+--- /dev/null
++++ b/arch/um/os-OHOS/start_up.c
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <init.h>
++#include <kern_util.h>
++#include <os.h>
++#include <unistd.h>
++
++#include "../os-Darwin/uml_darwin_cpu.h"
++
++int os_num_processors(void)
++{
++	long count = sysconf(_SC_NPROCESSORS_ONLN);
++
++	return count > 0 ? (int)count : 1;
++}
++
++void os_early_checks(void)
++{
++}
++
++void os_check_bugs(void)
++{
++}
++
++void check_host_supports_tls(int *supports_tls, int *tls_min)
++{
++	*supports_tls = 1;
++	*tls_min = 0;
++}
++
++void get_host_cpu_features(void (*flags_helper)(char *),
++			   void (*cache_helper)(char *))
++{
++	/* arm64 /proc/cpuinfo names the AT_HWCAP and AT_HWCAP2 bits itself, so
++	 * this host reports no feature line, only its cache line. */
++	char cache[] = "cache_alignment\t: 64";
++
++	(void)flags_helper;
++	cache_helper(cache);
++}
++
++const char *os_guest_cpu_model_name(void)
++{
++	return darwin_uml_guest_cpu_model_name();
++}
++
++int parse_iomem(char *string, int *add)
++{
++	(void)string;
++	*add = 0;
++	os_warn("iomem= is not supported by the OHOS backend\n");
++	return 1;
++}
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 26610942356b31417269c848014b2e3bbfba1b3b..a89d233a8841e2cb2a4df7d6838a843fb2eeab3b 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -82,7 +82,7 @@
+ #include <asm/switch_to.h>
+ #include <asm/tlb.h>
+ 
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ #include <kern_util.h>
+ #endif
+ 
+@@ -7012,7 +7012,7 @@ asmlinkage __visible void __sched schedule(void)
+ 
+ 	if (!task_is_running(tsk))
+ 		sched_submit_work(tsk);
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * Darwin's timer deadlines and IPI vectors are cooperative: a CPU
+ 	 * services them only at a polling boundary.  A caller which yields while
+@@ -7463,7 +7463,7 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
+ #if !defined(CONFIG_PREEMPTION) || defined(CONFIG_PREEMPT_DYNAMIC)
+ int __sched __cond_resched(void)
+ {
+-#ifdef UML_HOST_DARWIN
++#ifdef UML_HOST_EMBEDDED
+ 	/*
+ 	 * Darwin's per-CPU timer deadlines are cooperative.  Poll at the
+ 	 * scheduler's central lock-free kernel boundary before testing

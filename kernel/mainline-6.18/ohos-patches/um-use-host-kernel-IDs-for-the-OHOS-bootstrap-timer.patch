@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Thu, 19 Nov 2026 22:57:28 +0800
+Subject: [PATCH] um: use host kernel IDs for the OHOS bootstrap timer
+
+---
+ arch/um/os-OHOS/time.c | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/arch/um/os-OHOS/time.c b/arch/um/os-OHOS/time.c
+index eae6c4d30042dc79fe7531cce88f74c49f5e899e..99d59cf36e2789e7bde22d7acfc9f5f08184c556 100644
+--- a/arch/um/os-OHOS/time.c
++++ b/arch/um/os-OHOS/time.c
+@@ -13,6 +13,7 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <string.h>
++#include <sys/syscall.h>
+ #include <sys/timerfd.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -25,11 +26,17 @@
+ #define SIGEV_THREAD_ID 4
+ #endif
+ 
+-static timer_t boot_timer;
++/* The bootstrap timer uses a Linux UAPI ID throughout. The linked UML
++ * kernel also defines timer_delete(), with a different argument type. */
++static int boot_timer;
+ static int boot_timer_open;
+ static int timer_fd = -1;
+ static struct itimerspec boot_schedule;
+ 
++_Static_assert(sizeof(int) == 4 && sizeof(struct timespec) == 16 &&
++	       offsetof(struct timespec, tv_nsec) == 8,
++	       "unexpected arm64 kernel timer ABI");
++
+ static unsigned long long to_ns(struct timespec value)
+ {
+ 	return (unsigned long long)value.tv_sec * UM_NSEC_PER_SEC + value.tv_nsec;
+@@ -59,7 +66,7 @@ static void close_boot_timer(void)
+ 
+ 	if (!boot_timer_open)
+ 		return;
+-	if (mask_alarm(NULL) || timer_delete(boot_timer) < 0)
++	if (mask_alarm(NULL) || syscall(SYS_timer_delete, boot_timer) < 0)
+ 		_exit(2);
+ 	boot_timer_open = 0;
+ 	sigemptyset(&alarm);
+@@ -85,7 +92,7 @@ int os_timer_create(void)
+ 	memcpy((unsigned char *)&event + 16, &tid, sizeof(tid));
+ 	if (!um_get_signals() && change_sig(SIGALRM, 0))
+ 		_exit(2);
+-	if (timer_create(CLOCK_MONOTONIC, &event, &boot_timer) < 0)
++	if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &event, &boot_timer) < 0)
+ 		panic("OHOS UML: could not create the bootstrap timer: %d", errno);
+ 	boot_timer_open = 1;
+ 	return 0;
+@@ -110,7 +117,8 @@ static int program_timer(const struct itimerspec *schedule)
+ 	error = mask_alarm(&previous);
+ 	if (error)
+ 		return -error;
+-	error = timer_settime(boot_timer, TIMER_ABSTIME, schedule, NULL) < 0 ? -errno : 0;
++	error = syscall(SYS_timer_settime, boot_timer, TIMER_ABSTIME, schedule, NULL) < 0 ?
++		-errno : 0;
+ 	if (!error)
+ 		boot_schedule = *schedule;
+ 	if (pthread_sigmask(SIG_SETMASK, &previous, NULL))

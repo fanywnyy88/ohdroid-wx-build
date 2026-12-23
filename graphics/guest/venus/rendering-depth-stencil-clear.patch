@@ -1,0 +1,34 @@
+--- a/src/virtio/venus-protocol/vn_protocol_driver_command_buffer.h
++++ b/src/virtio/venus-protocol/vn_protocol_driver_command_buffer.h
+@@ -3104,8 +3104,27 @@ vn_encode_VkRenderingInfo_self(struct vn_cs_encoder *enc, const VkRenderingInfo *val)
+     } else {
+         vn_encode_array_size(enc, 0);
+     }
+-    if (vn_encode_simple_pointer(enc, val->pDepthAttachment))
+-        vn_encode_VkRenderingAttachmentInfo(enc, val->pDepthAttachment);
+-    if (vn_encode_simple_pointer(enc, val->pStencilAttachment))
+-        vn_encode_VkRenderingAttachmentInfo(enc, val->pStencilAttachment);
++    const VkRenderingAttachmentInfo *depth = val->pDepthAttachment;
++    const VkRenderingAttachmentInfo *stencil = val->pStencilAttachment;
++    VkRenderingAttachmentInfo depth_clear, stencil_clear;
++    if (depth && stencil && depth->imageView && depth->imageView == stencil->imageView) {
++        /* Each attachment only defines the clear value for its own aspect.
++         * Supply both values where the aspects share an image so a renderer
++         * that combines the two descriptors can use either clear value.
++         */
++        if (stencil->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
++            depth_clear = *depth;
++            depth_clear.clearValue.depthStencil.stencil = stencil->clearValue.depthStencil.stencil;
++            depth = &depth_clear;
++        }
++        if (depth->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
++            stencil_clear = *stencil;
++            stencil_clear.clearValue.depthStencil.depth = depth->clearValue.depthStencil.depth;
++            stencil = &stencil_clear;
++        }
++    }
++    if (vn_encode_simple_pointer(enc, depth))
++        vn_encode_VkRenderingAttachmentInfo(enc, depth);
++    if (vn_encode_simple_pointer(enc, stencil))
++        vn_encode_VkRenderingAttachmentInfo(enc, stencil);
+ }

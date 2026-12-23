@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+slice	arm64
+feature	system
+feature	network
+fragment	@kernel/ohos-ubuntu-system.config
+fragment	@kernel/ohos-ubuntu-network.config
+fragment	@kernel/ohos-virtio-poc.config
+fragment	first-stage.config

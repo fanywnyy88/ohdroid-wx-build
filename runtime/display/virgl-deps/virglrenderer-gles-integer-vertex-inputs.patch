@@ -1,0 +1,33 @@
+Subject: vrend: keep pure-integer vertex inputs integer on GLES 3 hosts
+
+Based on virglrenderer e0a1caf3b147bb26dfe524dbb85ded1177e7e49e after the GLES logic-op patch.
+GLES 3.x has no fixed-function conversion between an integer vertex array and a float shader input. Detecting support from the vendor string missed Maleoon, so the Android guest's R16G16_UINT texture coordinates were declared float and every glyph sampled the atlas origin.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -8471,13 +8471,20 @@
+    if (getenv("VIRGL_USE_INTEGER"))
+       return true;
+
+-   /* A core profile has no fixed-function path between a float shader value
+-    * and a pure-integer vertex attribute or colour attachment, so the shader
+-    * has to declare both at their real type or the transfer is undefined.
+-    * A compatibility profile still converts, and the GLES path has its own
+-    * rules, so restrict this to a desktop core profile. */
++   /* A core profile and GLES 3.x have no fixed-function path between a float
++    * shader value and a pure-integer vertex attribute or colour attachment,
++    * so the shader has to declare both at their real type or the transfer is
++    * undefined. A compatibility profile and GLES 2.0 still convert. Do not
++    * infer this from the vendor string: on the HarmonyOS Maleoon host
++    * GL_VENDOR is not "ARM", so the guest's R16G16_UINT texture coordinates
++    * were declared float and bound as integer data; Android text sampled the
++    * atlas origin and stayed invisible. VIRGL_USE_INTEGER=1 renders the same
++    * draw correctly. */
+    if (vrend_state.use_core_profile && !vrend_state.use_gles)
+       return true;
+
++   if (vrend_state.use_gles && vrend_state.gl_major_ver >= 3)
++      return true;
++
+    const char * a = (const char *) glGetString(GL_VENDOR);
+    if (!a)

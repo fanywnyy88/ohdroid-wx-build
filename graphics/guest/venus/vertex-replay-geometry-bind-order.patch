@@ -1,0 +1,27 @@
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -2304,11 +2304,6 @@
+
+    cmd->bcn.dirty = true;
+    vn_cmd_xfb_restart_rendering(handle, render);
+-   struct vn_compute_statistics_batch *geometry;
+-   const uint32_t elements = source ? UINT32_MAX : draw->vertex_count;
+-   const uint32_t instances = source ? UINT32_MAX : draw->instance_count;
+-   if (!vn_cmd_begin_geometry_output(handle, cmd, elements, instances, &geometry))
+-      return true;
+    const VkPipeline raster = fragment ? replay->fragment_statistics :
+       vn_pipeline_to_handle((struct vn_pipeline *)replay);
+    VN_CMD_ENQUEUE(vkCmdBindPipeline, handle, VK_PIPELINE_BIND_POINT_GRAPHICS, raster);
+@@ -2328,6 +2323,12 @@
+       VN_CMD_ENQUEUE(vkCmdBindDescriptorSets, handle, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                      vn_pipeline_layout_to_handle(layout), layout->fragment_statistics_set, 1, &fragment, 0, NULL);
+    }
++   /* Vulkan forbids changing the graphics pipeline while XFB is active. */
++   struct vn_compute_statistics_batch *geometry;
++   const uint32_t elements = source ? UINT32_MAX : draw->vertex_count;
++   const uint32_t instances = source ? UINT32_MAX : draw->instance_count;
++   if (!vn_cmd_begin_geometry_output(handle, cmd, elements, instances, &geometry))
++      return true;
+    if (use_restart) {
+       VN_CMD_ENQUEUE(vkCmdBindIndexBuffer, handle, job->buffer, vn_vertex_restart_byte_offset(restart.replay),
+                      VK_INDEX_TYPE_UINT32);

@@ -1,0 +1,225 @@
+diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -69,6 +69,7 @@
+ libvn_files = files(
+   'vn_acceleration_structure.c',
+   'vn_bcn.c',
++  'vn_blend.c',
+   'vn_buffer.c',
+   'vn_command_buffer.c',
+   'vn_common.c',
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -38,6 +38,7 @@
+    { "bcn_transfer", VN_DEBUG_BCN_TRANSFER },
+    { "bcn_decode", VN_DEBUG_BCN_DECODE },
+    { "d3d9_trial", VN_DEBUG_D3D9_TRIAL },
++   { "blend_pipeline", VN_DEBUG_BLEND_PIPELINE },
+    { NULL, 0 },
+    /* clang-format on */
+ };
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -130,6 +130,7 @@
+    VN_DEBUG_BCN_TRANSFER = 1ull << 12,
+    VN_DEBUG_BCN_DECODE = 1ull << 13,
+    VN_DEBUG_D3D9_TRIAL = 1ull << 14,
++   VN_DEBUG_BLEND_PIPELINE = 1ull << 15,
+ };
+
+ enum vn_perf {
+diff --git a/src/virtio/vulkan/vn_pipeline.h b/src/virtio/vulkan/vn_pipeline.h
+--- a/src/virtio/vulkan/vn_pipeline.h
++++ b/src/virtio/vulkan/vn_pipeline.h
+@@ -15,6 +15,8 @@
+
+ struct vn_shader_module {
+    struct vn_object_base base;
++   size_t code_size;
++   uint32_t code[];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vn_shader_module,
+                                base.vk,
+diff --git a/src/virtio/vulkan/vn_pipeline.c b/src/virtio/vulkan/vn_pipeline.c
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -9,6 +9,8 @@
+  */
+
+ #include "vn_pipeline.h"
++
++#include "vn_blend.h"
+
+ #include "venus-protocol/vn_protocol_driver_pipeline.h"
+ #include "venus-protocol/vn_protocol_driver_pipeline_cache.h"
+@@ -254,13 +256,20 @@
+    const VkAllocationCallbacks *alloc =
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+
++   const size_t code_size = VN_DEBUG(BLEND_PIPELINE) ? pCreateInfo->codeSize : 0;
++   if (code_size > SIZE_MAX - sizeof(struct vn_shader_module))
++      return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++
+    struct vn_shader_module *mod =
+-      vk_zalloc(alloc, sizeof(*mod), VN_DEFAULT_ALIGN,
++      vk_zalloc(alloc, sizeof(*mod) + code_size, VN_DEFAULT_ALIGN,
+                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!mod)
+       return vn_error(dev->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+    vn_object_base_init(&mod->base, VK_OBJECT_TYPE_SHADER_MODULE, &dev->base);
++   mod->code_size = code_size;
++   if (code_size)
++      memcpy(mod->code, pCreateInfo->pCode, code_size);
+
+    VkShaderModule mod_handle = vn_shader_module_to_handle(mod);
+    vn_async_vkCreateShaderModule(dev->primary_ring, device, pCreateInfo, NULL,
+@@ -1667,18 +1676,18 @@
+    return flags2 ? flags2->flags : flags;
+ }
+
+-VKAPI_ATTR VkResult VKAPI_CALL
+-vn_CreateGraphicsPipelines(VkDevice device,
+-                           VkPipelineCache pipelineCache,
+-                           uint32_t createInfoCount,
+-                           const VkGraphicsPipelineCreateInfo *pCreateInfos,
+-                           const VkAllocationCallbacks *pAllocator,
+-                           VkPipeline *pPipelines)
++static VkResult
++vn_create_graphics_pipelines(VkDevice device,
++                             VkPipelineCache pipelineCache,
++                             uint32_t createInfoCount,
++                             const VkGraphicsPipelineCreateInfo *pCreateInfos,
++                             const VkAllocationCallbacks *pAllocator,
++                             VkPipeline *pPipelines,
++                             bool want_sync)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+    const VkAllocationCallbacks *alloc =
+       pAllocator ? pAllocator : &dev->base.vk.alloc;
+-   bool want_sync = false;
+    VkResult result;
+
+    /* silence -Wmaybe-uninitialized false alarm on release build with gcc */
+@@ -1758,6 +1767,118 @@
+    vk_free(alloc, fix_tmp);
+    STACK_ARRAY_FINISH(fix_descs);
+    return vn_result(dev->instance, result);
++}
++
++static bool
++vn_pipeline_uses_dual_source(const VkGraphicsPipelineCreateInfo *info)
++{
++   const VkPipelineColorBlendStateCreateInfo *blend = info->pColorBlendState;
++   if (!blend || !blend->pAttachments)
++      return false;
++   for (uint32_t i = 0; i < blend->attachmentCount; i++)
++      if (vn_blend_uses_source_one(&blend->pAttachments[i]))
++         return true;
++   return false;
++}
++
++/* The caller supplies the four temporary attachments in this diagnostic mode.
++ * Keep the guest feature bits at their native values until render-command
++ * translation supports the full Vulkan attachment contract.
++ */
++static VkResult
++vn_create_dual_source_trial(VkDevice device,
++                            VkPipelineCache cache,
++                            const VkGraphicsPipelineCreateInfo *info,
++                            const VkAllocationCallbacks *alloc,
++                            VkPipeline *pipeline)
++{
++   const VkPipelineRenderingCreateInfo *formats = vk_find_struct_const(
++      info->pNext, PIPELINE_RENDERING_CREATE_INFO);
++   const VkPipelineColorBlendStateCreateInfo *blend = info->pColorBlendState;
++   const VkColorComponentFlags rgba = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
++      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
++   *pipeline = VK_NULL_HANDLE;
++   if (!formats || info->pNext != formats || info->renderPass ||
++       formats->colorAttachmentCount != 1 ||
++       formats->pColorAttachmentFormats[0] != VK_FORMAT_R16G16B16A16_SFLOAT ||
++       formats->depthAttachmentFormat != VK_FORMAT_UNDEFINED ||
++       formats->stencilAttachmentFormat != VK_FORMAT_UNDEFINED || formats->viewMask ||
++       info->stageCount != 2 || info->flags || info->pDynamicState ||
++       !info->pMultisampleState || info->pMultisampleState->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT ||
++       blend->logicOpEnable || blend->attachmentCount != 1 ||
++       blend->pAttachments[0].colorWriteMask != rgba ||
++       blend->pAttachments[0].colorBlendOp != VK_BLEND_OP_ADD ||
++       blend->pAttachments[0].alphaBlendOp != VK_BLEND_OP_ADD)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   VkPipelineShaderStageCreateInfo stages[] = { info->pStages[0], info->pStages[1] };
++   const unsigned fragment = stages[0].stage == VK_SHADER_STAGE_FRAGMENT_BIT ? 0 : 1;
++   const struct vn_shader_module *module = vn_shader_module_from_handle(stages[fragment].module);
++   if (stages[fragment].stage != VK_SHADER_STAGE_FRAGMENT_BIT ||
++       stages[1 - fragment].stage != VK_SHADER_STAGE_VERTEX_BIT ||
++       !module || !module->code_size || stages[fragment].pNext)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   VkShaderModuleCreateInfo shader;
++   VkResult result = vn_blend_lower_fragment(module->code, module->code_size / sizeof(uint32_t),
++                                              stages[fragment].pName, blend->pAttachments, &shader);
++   if (result != VK_SUCCESS)
++      return result;
++   VkShaderModule transformed;
++   result = vn_CreateShaderModule(device, &shader, alloc, &transformed);
++   free((void *)shader.pCode);
++   if (result != VK_SUCCESS)
++      return result;
++
++   stages[fragment].module = transformed;
++   VkPipelineColorBlendAttachmentState attachments[4];
++   VkFormat color_formats[4];
++   for (unsigned c = 0; c < ARRAY_SIZE(attachments); c++) {
++      attachments[c] = (VkPipelineColorBlendAttachmentState) {
++         .blendEnable = VK_TRUE,
++         .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
++         .dstColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
++         .colorBlendOp = VK_BLEND_OP_ADD,
++         .colorWriteMask = VK_COLOR_COMPONENT_R_BIT,
++      };
++      color_formats[c] = formats->pColorAttachmentFormats[0];
++   }
++   VkPipelineColorBlendStateCreateInfo native_blend = *blend;
++   native_blend.attachmentCount = ARRAY_SIZE(attachments);
++   native_blend.pAttachments = attachments;
++   VkPipelineRenderingCreateInfo rendering = *formats;
++   rendering.colorAttachmentCount = ARRAY_SIZE(color_formats);
++   rendering.pColorAttachmentFormats = color_formats;
++   VkGraphicsPipelineCreateInfo native = *info;
++   native.pNext = &rendering;
++   native.pColorBlendState = &native_blend;
++   native.pStages = stages;
++   result = vn_create_graphics_pipelines(device, cache, 1, &native, alloc, pipeline, true);
++   vn_DestroyShaderModule(device, transformed, alloc);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vn_CreateGraphicsPipelines(VkDevice device,
++                           VkPipelineCache pipelineCache,
++                           uint32_t createInfoCount,
++                           const VkGraphicsPipelineCreateInfo *pCreateInfos,
++                           const VkAllocationCallbacks *pAllocator,
++                           VkPipeline *pPipelines)
++{
++   if (VN_DEBUG(BLEND_PIPELINE)) {
++      for (uint32_t i = 0; i < createInfoCount; i++) {
++         if (!vn_pipeline_uses_dual_source(&pCreateInfos[i]))
++            continue;
++         if (createInfoCount != 1) {
++            memset(pPipelines, 0, sizeof(*pPipelines) * createInfoCount);
++            return VK_ERROR_FEATURE_NOT_PRESENT;
++         }
++         return vn_create_dual_source_trial(device, pipelineCache, pCreateInfos, pAllocator, pPipelines);
++      }
++   }
++   return vn_create_graphics_pipelines(device, pipelineCache, createInfoCount, pCreateInfos,
++                                       pAllocator, pPipelines, false);
+ }
+
+ VKAPI_ATTR VkResult VKAPI_CALL

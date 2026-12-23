@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MIT
+#version 450
+
+layout(local_size_x = 64) in;
+
+struct Draw {
+    uint first_primitive;
+    uint primitive_step;
+    uint count_slot;
+    uint draw_index;
+    uint tessellation;
+    uint geometry_invocations;
+    uint clipping_input;
+};
+
+layout(set = 0, binding = 0, std430) buffer Parameters {
+    uvec4 values[64];
+    Draw draws[64];
+    uint tail;
+} parameters;
+
+layout(set = 0, binding = 2, std430) readonly buffer Index {
+    uint data[];
+} indices;
+
+layout(push_constant) uniform Control {
+    uint first;
+    uint byte_offset;
+    uint index_count;
+    uint index_size;
+    uint words;
+} control;
+
+struct Segment {
+    uint vertices;
+    uint prefix;
+    uint suffix;
+    uint interior_primitives;
+    bool has_restart;
+};
+shared Segment partial[64];
+
+uint assemble(uint vertices, uint first, uint stride)
+{
+    return vertices >= first ? 1 + (vertices - first) / stride : 0;
+}
+
+/* Prefix and suffix runs are kept open until all adjoining slices are merged. */
+Segment join_segments(Segment left, Segment right, uint first, uint stride)
+{
+    Segment all;
+    all.vertices = left.vertices + right.vertices;
+    all.prefix = left.has_restart ? left.prefix : left.prefix + right.prefix;
+    all.suffix = right.has_restart ? right.suffix : left.suffix + right.suffix;
+    all.interior_primitives = left.interior_primitives + right.interior_primitives;
+    if (left.has_restart && right.has_restart)
+        all.interior_primitives += assemble(left.suffix + right.prefix, first, stride);
+    all.has_restart = left.has_restart || right.has_restart;
+    return all;
+}
+
+void main()
+{
+    const uint slot = control.first + gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const Draw metadata = parameters.draws[slot];
+    const uvec3 draw = parameters.values[slot].xyz;
+    if (draw.y == 0 || (metadata.count_slot != ~0u && metadata.draw_index >= parameters.values[metadata.count_slot].w))
+        return;
+
+    const uint readable = draw.z < control.index_count ? min(draw.x, control.index_count - draw.z) : 0;
+    const uint block = readable / gl_WorkGroupSize.x;
+    const uint extra = readable % gl_WorkGroupSize.x;
+    const uint start = lane * block + min(lane, extra);
+    const uint end = start + block + uint(lane < extra);
+    const uint mask = ~0u >> (32u - 8u * control.index_size);
+
+    Segment summary = Segment(0, 0, 0, 0, false);
+    for (uint i = start; i < end; ++i) {
+        const uint byte_pos = control.byte_offset + (draw.z + i) * control.index_size;
+        const uint word = byte_pos / 4;
+        const uint bits = word < control.words ? indices.data[word] : parameters.tail;
+        const uint index = (bits >> (8 * (byte_pos % 4))) & mask;
+        if (index == mask) {
+            if (summary.has_restart)
+                summary.interior_primitives += assemble(summary.suffix, metadata.first_primitive, metadata.primitive_step);
+            else
+                summary.prefix = summary.suffix;
+            summary.suffix = 0;
+            summary.has_restart = true;
+        } else {
+            ++summary.vertices;
+            ++summary.suffix;
+        }
+    }
+    // An out-of-range robust index fetch supplies zero.
+    if (lane == gl_WorkGroupSize.x - 1) {
+        summary.vertices += draw.x - readable;
+        summary.suffix += draw.x - readable;
+    }
+    if (!summary.has_restart)
+        summary.prefix = summary.suffix;
+
+    partial[lane] = summary;
+    barrier();
+    for (uint step = 1; step < gl_WorkGroupSize.x; step *= 2) {
+        if (lane % (2 * step) == 0)
+            partial[lane] = join_segments(partial[lane], partial[lane + step], metadata.first_primitive, metadata.primitive_step);
+        barrier();
+    }
+    if (lane == 0) {
+        const Segment total = partial[0];
+        parameters.values[slot].x = total.vertices;
+        parameters.values[slot].z = total.interior_primitives +
+            assemble(total.prefix, metadata.first_primitive, metadata.primitive_step) +
+            (total.has_restart ? assemble(total.suffix, metadata.first_primitive, metadata.primitive_step) : 0);
+    }
+}

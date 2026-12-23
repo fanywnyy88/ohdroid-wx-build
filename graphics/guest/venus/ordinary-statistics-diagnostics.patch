@@ -1,0 +1,87 @@
+--- a/src/virtio/vulkan/vn_pipeline.c
++++ b/src/virtio/vulkan/vn_pipeline.c
+@@ -3681,20 +3681,31 @@
+ {
+    if (!dev->vertex_replay || !dev->base.vk.enabled_features.pipelineStatisticsQuery ||
+        pipeline->vertex_replay.compute || pipeline->viewport || pipeline->xfb ||
+-       pipeline->blend_render || !pipeline->assembly.valid || pipeline->assembly.has_tessellation)
++       pipeline->blend_render || !pipeline->assembly.valid || pipeline->assembly.has_tessellation) {
++      if (VN_DEBUG(RESULT) && dev->compute_statistics && !pipeline->assembly.has_tessellation)
++         vn_log(dev->instance, "WINETONG_VENUS_ORDINARY pipeline replay=%d feature=%d existing=%d "
++                "viewport=%d xfb=%d blend=%d assembly=%d", dev->vertex_replay,
++                dev->base.vk.enabled_features.pipelineStatisticsQuery, !!pipeline->vertex_replay.compute,
++                !!pipeline->viewport, !!pipeline->xfb, !!pipeline->blend_render, pipeline->assembly.valid);
+       return;
++   }
+
+    for (uint32_t i = 0; i < info->stageCount; ++i) {
+       const VkPipelineShaderStageCreateInfo *stage = &info->pStages[i];
+       if (stage->stage != VK_SHADER_STAGE_VERTEX_BIT)
+          continue;
+       const VkShaderModuleCreateInfo source = vn_pipeline_stage_code(stage);
+-      if (!source.codeSize)
++      if (!source.codeSize) {
++         if (VN_DEBUG(RESULT))
++            vn_log(dev->instance, "WINETONG_VENUS_ORDINARY vertex-code-unavailable");
+          return;
++      }
+
+       VkPipeline companion = VK_NULL_HANDLE;
+       VkResult result = vn_create_vertex_replay_pipeline(dev, cache, info, i, source, false, true,
+                                                          allocator, &companion);
++      if (VN_DEBUG(RESULT))
++         vn_log(dev->instance, "WINETONG_VENUS_ORDINARY companion result=%d stages=%u", result, info->stageCount);
+       if (result == VK_SUCCESS)
+          pipeline->vertex_statistics = companion;
+       else
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1932,8 +1932,14 @@
+        render->active || render->native_active || render->query_mask || render->conditional ||
+        cmd->blend.active_queries ||
+        cmd->blend.transform_feedback || cmd->blend.pipeline) {
+-      if (pipeline->optional)
++      if (pipeline->optional) {
++         if (VN_DEBUG(RESULT) && track_vertex)
++            vn_log(dev->instance, "WINETONG_VENUS_ORDINARY restart reload=%d in_render=%d level=%d "
++                   "xfb=%d native_xfb=%d xfb_query=%#x conditional=%d blend_queries=%u", render->can_restart_rendering,
++                   builder->in_render_pass, cmd->base.vk.level, render->active, render->native_active,
++                   render->query_mask, render->conditional, (unsigned)cmd->blend.active_queries);
+          goto native;
++      }
+       vk_command_buffer_set_error(&cmd->base.vk, VK_ERROR_FEATURE_NOT_PRESENT);
+       return true;
+    }
+@@ -1946,8 +1952,12 @@
+       vn_vertex_replay_prepare_indirect(cmd, draw, &indirect, &restart, &job, &reuse_in_recording) :
+       vn_vertex_replay_prepare(cmd, draw, &restart, &job, &reuse_in_recording);
+    if (result != VK_SUCCESS) {
+-      if (pipeline->optional && result == VK_ERROR_FEATURE_NOT_PRESENT)
++      if (pipeline->optional && result == VK_ERROR_FEATURE_NOT_PRESENT) {
++         if (VN_DEBUG(RESULT) && track_vertex)
++            vn_log(dev->instance, "WINETONG_VENUS_ORDINARY replay-input indexed=%d indirect=%d",
++                   draw->indexed, !!source);
+          goto native;
++      }
+       vk_command_buffer_set_error(&cmd->base.vk, result);
+       return true;
+    }
+@@ -2227,8 +2237,17 @@
+         (capture && (!pipeline->assembly.primitive_output || !vn_cmd_can_capture_statistics(cmd) ||
+           builder->xfb_order.active || pipeline->viewport)) ||
+         (count_fragment && !raster->fragment_statistics_empty &&
+-         (!raster->fragment_statistics || cmd->xfb.active || builder->view_mask))))
++         (!raster->fragment_statistics || cmd->xfb.active || builder->view_mask)))) {
++      if (VN_DEBUG(RESULT) && !builder->statistics_unavailable)
++         vn_log(vn_device_from_vk(cmd->base.vk.pool->base.device)->instance,
++                "WINETONG_VENUS_ORDINARY unavailable mask=%#x replay_allowed=%d vertex_counted=%d "
++                "capture=%#x clip_input=%d clip_output=%d primitive=%d reload=%d fragment=%d fs_variant=%d",
++                builder->statistics_mask, replay_allowed, vertex && vertex->counted, capture,
++                pipeline && pipeline->assembly.clipping_input, pipeline && pipeline->assembly.clipping_output,
++                pipeline && !!pipeline->assembly.primitive_output, cmd->xfb.can_restart_rendering,
++                count_fragment, raster && !!raster->fragment_statistics);
+       vn_cmd_invalidate_graphics_statistics(handle, cmd);
++   }
+
+    if (builder->statistics_unavailable || !count_fragment || vertex || raster->fragment_statistics_empty) {
+       if (builder->statistics_fragment_bound) {

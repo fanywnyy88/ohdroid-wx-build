@@ -1,0 +1,68 @@
+Adapt the Kernarium build-host publisher for Linux.
+
+Source: Kernarium dependencies/publish-prefix.py at kernarium.rev.
+Preserve atomic no-replace and directory exchange semantics.
+
+--- a/dependencies/publish-prefix.py
++++ b/dependencies/publish-prefix.py
+@@ -1,11 +1,11 @@
+ #!/usr/bin/env python3
+ # SPDX-License-Identifier: GPL-2.0-or-later
+-"""Publish a staged directory with one of Darwin's atomic renames.
++"""Publish a staged directory with Linux renameat2.
+ 
+-Without --swap the rename is exclusive (RENAME_EXCL): creating DESTINATION
++Without --swap the rename is exclusive (RENAME_NOREPLACE): creating DESTINATION
+ and moving SOURCE there are one operation, so it never replaces, or moves
+ below, a DESTINATION another process published first. With --swap
+-(RENAME_SWAP) both paths must exist and exchange places.
++(RENAME_EXCHANGE) both paths must exist and exchange places.
+ 
+ Exit status: 0 when the rename happened, 1 when an exclusive rename found
+ DESTINATION already present, and 2 for any other failure.
+@@ -22,16 +22,17 @@
+ import sys
+ 
+ 
+-RENAME_SWAP = 0x00000002
+-RENAME_EXCL = 0x00000004
++AT_FDCWD = -100
++RENAME_NOREPLACE = 1
++RENAME_EXCHANGE = 2
+ USAGE = "usage: publish-prefix.py [--swap] SOURCE DESTINATION"
+ 
+ 
+ def main(argv: list[str]) -> int:
+     arguments = argv[1:]
+-    flags = RENAME_EXCL
++    flags = RENAME_NOREPLACE
+     if arguments[:1] == ["--swap"]:
+-        flags = RENAME_SWAP
++        flags = RENAME_EXCHANGE
+         arguments = arguments[1:]
+     if len(arguments) != 2:
+         print(USAGE, file=sys.stderr)
+@@ -44,16 +45,18 @@
+         return 2
+ 
+     libc = ctypes.CDLL(None, use_errno=True)
+-    rename = libc.renamex_np
+-    rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
++    rename = libc.renameat2
++    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
++                       ctypes.c_char_p, ctypes.c_uint]
+     rename.restype = ctypes.c_int
+-    if rename(os.fsencode(source), os.fsencode(destination), flags) == 0:
++    if rename(AT_FDCWD, os.fsencode(source), AT_FDCWD,
++              os.fsencode(destination), flags) == 0:
+         return 0
+ 
+     error = ctypes.get_errno()
+-    if flags == RENAME_EXCL and error == errno.EEXIST:
++    if flags == RENAME_NOREPLACE and error == errno.EEXIST:
+         return 1
+-    mode = "swap" if flags == RENAME_SWAP else "exclusive"
++    mode = "swap" if flags == RENAME_EXCHANGE else "exclusive"
+     print(
+         f"{mode} rename of {source} to {destination} failed: {os.strerror(error)}",
+         file=sys.stderr,

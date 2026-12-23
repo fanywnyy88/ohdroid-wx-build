@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Mon, 23 Nov 2026 22:00:27 +0800
+Subject: [PATCH] drm/virtio: wait for shared GPU blob producers before Virgl
+
+---
+ drivers/gpu/drm/virtio/virtgpu_drv.c    |  1 +
+ drivers/gpu/drm/virtio/virtgpu_submit.c | 42 +++++++++++++++++++++++++
+ drivers/gpu/drm/virtio/virtgpu_uml.h    |  2 ++
+ 3 files changed, 45 insertions(+)
+
+diff --git a/drivers/gpu/drm/virtio/virtgpu_drv.c b/drivers/gpu/drm/virtio/virtgpu_drv.c
+index 984548a14c3df0800ec160b5a708618b6f51edaa..6e7b5e5cd34be5ee6e54ab1d878823d39da2296e 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_drv.c
++++ b/drivers/gpu/drm/virtio/virtgpu_drv.c
+@@ -197,6 +197,7 @@ static unsigned int features[] = {
+ #endif
+ 	VIRTIO_GPU_F_UML_SCANOUT_FENCE,
+ 	VIRTIO_GPU_F_UML_VIRGL_SCANOUT_FENCE,
++	VIRTIO_GPU_F_UML_PRIME_FENCE,
+ };
+ static struct virtio_driver virtio_gpu_driver = {
+ 	.feature_table = features,
+diff --git a/drivers/gpu/drm/virtio/virtgpu_submit.c b/drivers/gpu/drm/virtio/virtgpu_submit.c
+index 3ee876cb004ba0516b020f113ebe0c05f7abb93f..b05dabc44f4ce48a5f967f9de21c99b5b5800343 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_submit.c
++++ b/drivers/gpu/drm/virtio/virtgpu_submit.c
+@@ -467,6 +467,44 @@ static void virtio_gpu_install_out_fence_fd(struct virtio_gpu_submit *submit)
+ 	}
+ }
+ 
++static int virtio_gpu_wait_prime_producers(struct virtio_gpu_submit *submit)
++{
++	struct virtio_gpu_object_array *objects = submit->buflist;
++	unsigned int i;
++
++	if (!objects ||
++	    !virtio_has_feature(submit->vgdev->vdev, VIRTIO_GPU_F_UML_PRIME_FENCE) ||
++	    (submit->vfpriv->context_init & VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK) ==
++		VIRTIO_GPU_CAPSET_VENUS)
++		return 0;
++
++	/* Wait for the guest dma-buf producer before reserving room for the
++	 * consumer out-fence. The renderer may use another GPU API to read.
++	 */
++	for (i = 0; i < objects->nents; i++) {
++		struct drm_gem_object *gem = objects->objs[i];
++		struct virtio_gpu_object *object = gem_to_virtio_gpu_obj(gem);
++		struct dma_resv_iter cursor;
++		struct dma_fence *fence;
++		int ret = 0;
++
++		if (!object->host3d_blob ||
++		    !(object->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE))
++			continue;
++
++		dma_resv_iter_begin(&cursor, gem->resv, DMA_RESV_USAGE_WRITE);
++		dma_resv_for_each_fence_unlocked(&cursor, fence) {
++			ret = virtio_gpu_dma_fence_wait(submit, fence);
++			if (ret)
++				break;
++		}
++		dma_resv_iter_end(&cursor);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
+ static int virtio_gpu_lock_buflist(struct virtio_gpu_submit *submit)
+ {
+ 	if (submit->buflist)
+@@ -527,6 +565,10 @@ int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
+ 	if (ret)
+ 		goto cleanup;
+ 
++	ret = virtio_gpu_wait_prime_producers(&submit);
++	if (ret)
++		goto cleanup;
++
+ 	ret = virtio_gpu_lock_buflist(&submit);
+ 	if (ret)
+ 		goto cleanup;
+diff --git a/drivers/gpu/drm/virtio/virtgpu_uml.h b/drivers/gpu/drm/virtio/virtgpu_uml.h
+index 468de8fa52a27ab8ed70727874f8b6bac0db6318..12449ccb397370390cf1251f97db26441986e7c0 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_uml.h
++++ b/drivers/gpu/drm/virtio/virtgpu_uml.h
+@@ -77,6 +77,8 @@ struct virtio_gpu_ctrl_hdr {
+ #define VIRTIO_GPU_F_UML_SCANOUT_FENCE 24
+ /* The same completion contract for a Virgl 3D texture. */
+ #define VIRTIO_GPU_F_UML_VIRGL_SCANOUT_FENCE 25
++/* The Virgl host may read a PRIME blob through a different GPU API. */
++#define VIRTIO_GPU_F_UML_PRIME_FENCE 26
+ 
+ /* events_read bit 1; VIRTIO_GPU_EVENT_DISPLAY is bit 0. */
+ #define VIRTIO_GPU_EVENT_UML_MEMORY (1 << 1)

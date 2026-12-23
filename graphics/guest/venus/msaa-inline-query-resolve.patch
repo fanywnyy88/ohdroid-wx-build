@@ -1,0 +1,192 @@
+diff --git a/src/virtio/vulkan/vn_command_buffer.h b/src/virtio/vulkan/vn_command_buffer.h
+index baba0ae..9b4c5c9 100644
+--- a/src/virtio/vulkan/vn_command_buffer.h
++++ b/src/virtio/vulkan/vn_command_buffer.h
+@@ -105,8 +105,9 @@
+    /* The queue is immutable after End and owned by the secondary. */
+    bool defer_secondary;
+    bool replay_secondary;
+-   /* Inputs for the deferred primary rendering contain no borrowed arrays. */
++   /* Saved primary rendering inputs contain no borrowed arrays. */
+    bool defer_rendering;
++   bool inline_msaa_rendering;
+    struct vn_secondary_rendering deferred_rendering;
+    VkCommandBuffer deferred_secondary;
+    VkQueryPool statistics_pool;
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+index 507de5e..7c63fa0 100644
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -2855,14 +2855,13 @@
+ }
+
+ static bool
+-vn_cmd_defer_secondary_rendering(struct vn_command_buffer *cmd,
+-                                 const VkRenderingInfo *info)
+-{
+-   struct vn_command_buffer_builder *builder = &cmd->builder;
++vn_cmd_can_split_msaa_rendering(const struct vn_command_buffer *cmd,
++                               const VkRenderingInfo *info)
++{
++   const struct vn_command_buffer_builder *builder = &cmd->builder;
+    if (!VN_DEBUG(MSAA_SECONDARY_REPLAY) ||
+-       builder->is_simultaneous || builder->statistics_pool ||
++       builder->is_simultaneous ||
+        (cmd->base.vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) ||
+-       info->flags != VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT ||
+        info->pNext || info->viewMask ||
+        info->colorAttachmentCount > ARRAY_SIZE(builder->deferred_rendering.colors))
+       return false;
+@@ -2877,14 +2876,48 @@
+       if (!vn_cmd_secondary_attachment(&info->pColorAttachments[i], VK_IMAGE_ASPECT_COLOR_BIT, &samples))
+          return false;
+    }
+-   if (!vn_cmd_secondary_attachment(info->pDepthAttachment, VK_IMAGE_ASPECT_DEPTH_BIT, &samples) ||
+-       !vn_cmd_secondary_attachment(info->pStencilAttachment, VK_IMAGE_ASPECT_STENCIL_BIT, &samples) ||
+-       !samples)
++   return vn_cmd_secondary_attachment(info->pDepthAttachment, VK_IMAGE_ASPECT_DEPTH_BIT, &samples) &&
++          vn_cmd_secondary_attachment(info->pStencilAttachment, VK_IMAGE_ASPECT_STENCIL_BIT, &samples) &&
++          samples != 0;
++}
++
++static bool
++vn_cmd_defer_secondary_rendering(struct vn_command_buffer *cmd, const VkRenderingInfo *info)
++{
++   if (info->flags != VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT ||
++       cmd->builder.statistics_pool ||
++       !vn_cmd_can_split_msaa_rendering(cmd, info))
+       return false;
+
+-   vn_cmd_copy_secondary_rendering(&builder->deferred_rendering, info);
+-   builder->defer_rendering = true;
++   vn_cmd_copy_secondary_rendering(&cmd->builder.deferred_rendering, info);
++   cmd->builder.defer_rendering = true;
+    return true;
++}
++
++static bool
++vn_cmd_attachment_has_resolve(const VkRenderingAttachmentInfo *attachment)
++{
++   return attachment && attachment->imageView && attachment->resolveMode != VK_RESOLVE_MODE_NONE;
++}
++
++static bool
++vn_cmd_split_inline_msaa_rendering(const struct vn_command_buffer *cmd, const VkRenderingInfo *info)
++{
++   if (info->flags || cmd->base.vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++       !vn_cmd_can_split_msaa_rendering(cmd, info))
++      return false;
++   const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.base.device);
++   const uint32_t family = cmd->base.vk.pool->queue_family_index;
++   const VkQueueFlags queues = dev->physical_device->queue_family_properties[family].queueFamilyProperties.queueFlags;
++   if (!dev->base.vk.enabled_features.pipelineStatisticsQuery || !(queues & VK_QUEUE_COMPUTE_BIT))
++      return false;
++
++   for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
++      if (vn_cmd_attachment_has_resolve(&info->pColorAttachments[i]))
++         return true;
++   }
++   return vn_cmd_attachment_has_resolve(info->pDepthAttachment) ||
++          vn_cmd_attachment_has_resolve(info->pStencilAttachment);
+ }
+
+ static void
+@@ -2927,6 +2960,32 @@
+ }
+
+ static void
++vn_cmd_begin_msaa_resolve(VkCommandBuffer handle, struct vn_command_buffer *cmd)
++{
++   const VkRenderingInfo *original = &cmd->builder.deferred_rendering.info;
++   VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
++   vn_cmd_end_rendering(cmd);
++   if (cmd->xfb.attachment_stages) {
++      VkPipelineStageFlags stages = cmd->xfb.attachment_stages;
++      VkAccessFlags accesses = cmd->xfb.attachment_reads | cmd->xfb.attachment_writes;
++      /* Fixed-function resolves use color-output access even for depth
++       * and stencil, whose last writes can be from fragment tests.
++       */
++      if (vn_cmd_attachment_has_resolve(original->pDepthAttachment) ||
++          vn_cmd_attachment_has_resolve(original->pStencilAttachment)) {
++         stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
++         accesses |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
++      }
++      vn_cmd_vertex_replay_barrier(handle, cmd->xfb.attachment_stages, stages,
++                                  cmd->xfb.attachment_writes, accesses);
++   }
++
++   struct vn_secondary_rendering phase;
++   vn_cmd_secondary_rendering_phase(&phase, original, true);
++   vn_cmd_begin_rendering_native(handle, &phase.info);
++}
++
++static void
+ vn_cmd_replay_secondary_rendering(VkCommandBuffer handle, struct vn_command_buffer *cmd)
+ {
+    struct vn_command_buffer_builder *builder = &cmd->builder;
+@@ -2945,15 +3004,7 @@
+    vn_cmd_begin_rendering_native(handle, &phase.info);
+    vn_cmd_replay_queue(cmd, vn_command_buffer_from_handle(secondary));
+
+-   VN_CMD_ENQUEUE(vkCmdEndRendering, handle);
+-   vn_cmd_end_rendering(cmd);
+-   if (cmd->xfb.attachment_stages)
+-      vn_cmd_vertex_replay_barrier(handle, cmd->xfb.attachment_stages, cmd->xfb.attachment_stages,
+-                                  cmd->xfb.attachment_writes,
+-                                  cmd->xfb.attachment_reads | cmd->xfb.attachment_writes);
+-
+-   vn_cmd_secondary_rendering_phase(&phase, original, true);
+-   vn_cmd_begin_rendering_native(handle, &phase.info);
++   vn_cmd_begin_msaa_resolve(handle, cmd);
+    vn_cmd_invalidate_secondary_state(cmd);
+ }
+
+@@ -2963,23 +3014,34 @@
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    const bool deferred = vn_cmd_defer_secondary_rendering(cmd, pRenderingInfo);
++   const bool split_inline = !deferred && vn_cmd_split_inline_msaa_rendering(cmd, pRenderingInfo);
+    if (VN_DEBUG(MSAA_SECONDARY_REPLAY) && VN_DEBUG(RESULT) &&
+-       (pRenderingInfo->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) {
++       (split_inline || (pRenderingInfo->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT))) {
+       const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.base.device);
+       const VkRenderingAttachmentInfo *depth = pRenderingInfo->pDepthAttachment;
+       const VkRenderingAttachmentInfo *stencil = pRenderingInfo->pStencilAttachment;
+       vn_log(dev->instance, "WINETONG_VENUS_MSAA_STATS phase=primary-begin cmd=%" PRIu64
+-             " deferred=%d colors=%u flags=%#x pnext=%d view_mask=%#x"
++             " deferred=%d colors=%u flags=%#x pnext=%d view_mask=%#x inline=%d"
+              " depth_load_store_layout=%d/%d/%d stencil_load_store_layout=%d/%d/%d",
+              cmd->base.id, deferred, pRenderingInfo->colorAttachmentCount,
+-             pRenderingInfo->flags, !!pRenderingInfo->pNext, pRenderingInfo->viewMask,
++             pRenderingInfo->flags, !!pRenderingInfo->pNext, pRenderingInfo->viewMask, split_inline,
+              depth ? (int)depth->loadOp : -1, depth ? (int)depth->storeOp : -1,
+              depth ? (int)depth->imageLayout : -1,
+              stencil ? (int)stencil->loadOp : -1, stencil ? (int)stencil->storeOp : -1,
+              stencil ? (int)stencil->imageLayout : -1);
+    }
+-   if (!deferred)
++   if (split_inline) {
++      /* Inline queries may begin after vkCmdBeginRendering. Preserve this
++       * scope's samples upfront, and apply its resolve only at the end.
++       */
++      vn_cmd_copy_secondary_rendering(&cmd->builder.deferred_rendering, pRenderingInfo);
++      cmd->builder.inline_msaa_rendering = true;
++      struct vn_secondary_rendering work;
++      vn_cmd_secondary_rendering_phase(&work, &cmd->builder.deferred_rendering.info, false);
++      vn_cmd_begin_rendering_native(commandBuffer, &work.info);
++   } else if (!deferred) {
+       vn_cmd_begin_rendering_native(commandBuffer, pRenderingInfo);
++   }
+ }
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2991,6 +3053,9 @@
+          vn_cmd_replay_secondary_rendering(commandBuffer, cmd);
+       else
+          vn_cmd_begin_deferred_native(commandBuffer, cmd);
++   } else if (cmd->builder.inline_msaa_rendering) {
++      cmd->builder.inline_msaa_rendering = false;
++      vn_cmd_begin_msaa_resolve(commandBuffer, cmd);
+    }
+    VN_CMD_ENQUEUE(vkCmdEndRendering, commandBuffer);
+    vn_cmd_end_rendering(cmd);

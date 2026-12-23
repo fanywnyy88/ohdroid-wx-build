@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<overlay>
+    <item target="drawable/logo" value="@drawable/logo" />
+    <item target="raw/lottie_welcome" value="@raw/lottie_welcome" />
+    <item target="string/os_name" value="@string/os_name" />
+    <item target="string/setup_services" value="@string/setup_services" />
+    <item target="string/update_recovery_description" value="@string/update_recovery_description" />
+    <item target="string/update_recovery_setting" value="@string/update_recovery_setting" />
+    <item target="string/update_recovery_title" value="@string/update_recovery_title" />
+</overlay>

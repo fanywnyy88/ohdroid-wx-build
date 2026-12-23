@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Thu, 19 Nov 2026 20:05:47 +0800
+Subject: [PATCH] um: route OHOS physical memory through the host bridge
+
+Keep the existing memory bridge ABI and propagate backing errors before mapping. The initial RAM suffix is writable data for the gadget engine. Port the mapping wrappers from arch/um/os-Darwin/{mem,process}.c in the Kernarium 538de0dddaa0af5779bfbf7bb8e12e0938c3389a Linux replay.
+---
+ arch/um/kernel/physmem.c | 10 ++++++
+ arch/um/os-OHOS/Makefile |  4 +--
+ arch/um/os-OHOS/memory.c | 66 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 78 insertions(+), 2 deletions(-)
+ create mode 100644 arch/um/os-OHOS/memory.c
+
+diff --git a/arch/um/kernel/physmem.c b/arch/um/kernel/physmem.c
+index c28e9f45f707f934a92b64e8e6e6486d6c86b30e..7362c8c35a1a00fcfad6b89febebeb7db5a76697 100644
+--- a/arch/um/kernel/physmem.c
++++ b/arch/um/kernel/physmem.c
+@@ -322,9 +322,19 @@ void __init setup_physmem(unsigned long start, unsigned long reserve_end,
+ 	}
+ 
+ 	physmem_fd = create_mem_file(len);
++#ifdef UML_HOST_OHOS
++	if (physmem_fd < 0) {
++		os_warn("setup_physmem - cannot open RAM backing: %d\n", -physmem_fd);
++		exit(1);
++	}
+ 
++	/* Guest instructions are data consumed by the gadget engine. */
++	err = os_map_memory((void *)reserve_end, physmem_fd, reserve,
++			    map_size, 1, 1, 0);
++#else
+ 	err = os_map_memory((void *) reserve_end, physmem_fd, reserve,
+ 			    map_size, 1, 1, 1);
++#endif
+ 	if (err < 0) {
+ 		os_warn("setup_physmem - mapping %lu bytes of memory at 0x%p "
+ 			"failed - errno = %d\n", map_size,
+diff --git a/arch/um/os-OHOS/Makefile b/arch/um/os-OHOS/Makefile
+index 1d1f4f79252c208269ccffaa182a898d0d296a6b..2f3f005edad5b0a680131799442f547c5f122d75 100644
+--- a/arch/um/os-OHOS/Makefile
++++ b/arch/um/os-OHOS/Makefile
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+-obj-y := clock.o
+-USER_OBJS := clock.o
++obj-y := clock.o memory.o
++USER_OBJS := clock.o memory.o
+ 
+ include $(srctree)/arch/um/scripts/Makefile.rules
+diff --git a/arch/um/os-OHOS/memory.c b/arch/um/os-OHOS/memory.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..456af75979b5fbdfbc3fd91a3d600f730c796fae
+--- /dev/null
++++ b/arch/um/os-OHOS/memory.c
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <os.h>
++#include "../os-Darwin/uml_darwin_host.h"
++#include "../os-Darwin/uml_darwin_memory.h"
++
++int create_mem_file(unsigned long long length)
++{
++	int fd, error;
++
++	if (length > LLONG_MAX)
++		return -EOVERFLOW;
++
++	/* The host bridge resolves this token to the run's RAM backing. */
++	fd = darwin_uml_open("uml:anonymous-physical-memory", O_RDWR | O_CLOEXEC,
++			    0600);
++	if (fd < 0)
++		return -errno;
++	if (ftruncate(fd, (off_t)length) == 0)
++		return fd;
++
++	error = errno;
++	darwin_uml_close(fd);
++	return -error;
++}
++
++static int host_protection(int read, int write, int execute)
++{
++	return (read ? PROT_READ : 0) | (write ? PROT_WRITE : 0) |
++		(execute ? PROT_EXEC : 0);
++}
++
++int os_map_memory(void *address, int fd, unsigned long long offset,
++		  unsigned long length, int read, int write, int execute)
++{
++	int protection = host_protection(read, write, execute & 1);
++	int result = darwin_uml_vm_map(address, fd, offset, length, protection,
++				       !!(execute & 2), !!(execute & 4));
++
++	return result < 0 ? -errno : result;
++}
++
++int os_protect_memory(void *address, unsigned long length,
++		      int read, int write, int execute)
++{
++	int protection = host_protection(read, write, execute);
++	int result = darwin_uml_vm_protect(address, length, protection);
++
++	return result < 0 ? -errno : result;
++}
++
++int os_unmap_memory(void *address, int length)
++{
++	int result;
++
++	if (length < 0)
++		return -EINVAL;
++
++	result = darwin_uml_vm_unmap(address, (unsigned long)length);
++	return result < 0 ? -errno : result;
++}

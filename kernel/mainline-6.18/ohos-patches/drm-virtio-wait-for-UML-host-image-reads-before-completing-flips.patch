@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Mon, 23 Nov 2026 16:29:35 +0800
+Subject: [PATCH] drm/virtio: wait for UML host image reads before completing
+ flips
+
+---
+ drivers/gpu/drm/virtio/virtgpu_drv.c   |  1 +
+ drivers/gpu/drm/virtio/virtgpu_drv.h   |  3 ++-
+ drivers/gpu/drm/virtio/virtgpu_fence.c |  7 ++++++-
+ drivers/gpu/drm/virtio/virtgpu_kms.c   |  1 +
+ drivers/gpu/drm/virtio/virtgpu_plane.c | 24 ++++++++++++++++++++++++
+ drivers/gpu/drm/virtio/virtgpu_uml.h   |  2 ++
+ drivers/gpu/drm/virtio/virtgpu_vq.c    |  4 ++--
+ 7 files changed, 38 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/virtio/virtgpu_drv.c b/drivers/gpu/drm/virtio/virtgpu_drv.c
+index ec8bbfc1b605775be531740230534366b6b4c63f..1436b16768ed36ae9b9d0c4058e29e06143cc60f 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_drv.c
++++ b/drivers/gpu/drm/virtio/virtgpu_drv.c
+@@ -195,6 +195,7 @@ static unsigned int features[] = {
+ 	VIRTIO_GPU_F_UML_COLOR,
+ 	VIRTIO_GPU_F_UML_SCANOUT_10BIT,
+ #endif
++	VIRTIO_GPU_F_UML_SCANOUT_FENCE,
+ };
+ static struct virtio_driver virtio_gpu_driver = {
+ 	.feature_table = features,
+diff --git a/drivers/gpu/drm/virtio/virtgpu_drv.h b/drivers/gpu/drm/virtio/virtgpu_drv.h
+index c366c84fc819b37bbcc8f51ff29139f44f5be016..0493ba5f902314b02331225718fde9e49b736e68 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_drv.h
++++ b/drivers/gpu/drm/virtio/virtgpu_drv.h
+@@ -203,6 +203,7 @@ struct virtio_gpu_fence_driver {
+ 	atomic64_t       last_fence_id;
+ 	uint64_t         current_fence_id;
+ 	uint64_t         context;
++	uint64_t         scanout_context;
+ 	struct list_head fences;
+ 	spinlock_t       lock;
+ };
+@@ -495,7 +496,7 @@ void virtio_gpu_panic_cmd_resource_flush(struct virtio_gpu_device *vgdev,
+ 					 uint32_t resource_id,
+ 					 uint32_t x, uint32_t y,
+ 					 uint32_t width, uint32_t height);
+-void virtio_gpu_cmd_resource_flush(struct virtio_gpu_device *vgdev,
++int virtio_gpu_cmd_resource_flush(struct virtio_gpu_device *vgdev,
+ 				   uint32_t resource_id,
+ 				   uint32_t x, uint32_t y,
+ 				   uint32_t width, uint32_t height,
+diff --git a/drivers/gpu/drm/virtio/virtgpu_fence.c b/drivers/gpu/drm/virtio/virtgpu_fence.c
+index 3a80cf052954d2788f8f38afbf75fe0cc93a7adf..0bf9653f54831a20ae74ecf350594d854908c0e8 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_fence.c
++++ b/drivers/gpu/drm/virtio/virtgpu_fence.c
+@@ -69,7 +69,8 @@ struct virtio_gpu_fence *virtio_gpu_fence_alloc(struct virtio_gpu_device *vgdev,
+ 
+ 	fence->drv = drv;
+ 	fence->ring_idx = ring_idx;
+-	fence->emit_fence_info = !(base_fence_ctx == drv->context);
++	fence->emit_fence_info = base_fence_ctx != drv->context &&
++				base_fence_ctx != drv->scanout_context;
+ 
+ 	/* This only partially initializes the fence because the seqno is
+ 	 * unknown yet.  The fence must not be used outside of the driver
+@@ -150,6 +151,10 @@ void virtio_gpu_fence_event_process(struct virtio_gpu_device *vgdev,
+ 		 * than the current signaled fence.
+ 		 */
+ 		list_for_each_entry_safe(curr, tmp, &drv->fences, node) {
++			/* A scanout response is tied to an individual image read. */
++			if (signaled->f.context == drv->scanout_context)
++				break;
++
+ 			/* dma-fence contexts must match */
+ 			if (signaled->f.context != curr->f.context)
+ 				continue;
+diff --git a/drivers/gpu/drm/virtio/virtgpu_kms.c b/drivers/gpu/drm/virtio/virtgpu_kms.c
+index 49e78b6d35659384a07d8e3d2b83508f07eac1a0..4c3b2a04a17e3c82454d1d4c995c60c9e9f3e0dc 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_kms.c
++++ b/drivers/gpu/drm/virtio/virtgpu_kms.c
+@@ -156,6 +156,7 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
+ 	virtio_gpu_init_vq(&vgdev->cursorq, virtio_gpu_dequeue_cursor_func);
+ 
+ 	vgdev->fence_drv.context = dma_fence_context_alloc(1);
++	vgdev->fence_drv.scanout_context = dma_fence_context_alloc(1);
+ 	spin_lock_init(&vgdev->fence_drv.lock);
+ 	INIT_LIST_HEAD(&vgdev->fence_drv.fences);
+ 	INIT_LIST_HEAD(&vgdev->cap_cache);
+diff --git a/drivers/gpu/drm/virtio/virtgpu_plane.c b/drivers/gpu/drm/virtio/virtgpu_plane.c
+index b66ca3c390604d92a46bdd7f3e7dd20906cbd18d..83faf48ec80c7b25acd2f2bdcec4126a73c8b393 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_plane.c
++++ b/drivers/gpu/drm/virtio/virtgpu_plane.c
+@@ -241,6 +241,23 @@ static void virtio_gpu_resource_flush(struct drm_plane *plane,
+ 	vgfb = to_virtio_gpu_framebuffer(plane->state->fb);
+ 	vgplane_st = to_virtio_gpu_plane_state(plane->state);
+ 	bo = gem_to_virtio_gpu_obj(vgfb->base.obj[0]);
++	if (vgplane_st->fence &&
++	    vgplane_st->fence->f.context == vgdev->fence_drv.scanout_context) {
++		int ret;
++
++		/*
++		 * The atomic commit holds the framebuffer reference. Wait
++		 * before atomic_flush arms the page-flip event and out-fence.
++		 */
++		ret = virtio_gpu_cmd_resource_flush(vgdev, bo->hw_res_handle, x, y,
++						   width, height, NULL, vgplane_st->fence);
++		if (!ret) {
++			virtio_gpu_notify(vgdev);
++			dma_fence_wait(&vgplane_st->fence->f, false);
++		}
++		return;
++	}
++
+ 	if (vgplane_st->fence) {
+ 		struct virtio_gpu_object_array *objs;
+ 
+@@ -399,6 +416,13 @@ static int virtio_gpu_plane_prepare_fb(struct drm_plane *plane,
+ 
+ 	drm_gem_plane_helper_prepare_fb(plane, new_state);
+ 
++	if (bo && bo->host3d_blob && plane->type == DRM_PLANE_TYPE_PRIMARY &&
++	    virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_UML_SCANOUT_FENCE)) {
++		vgplane_st->fence = virtio_gpu_fence_alloc(vgdev,
++							 vgdev->fence_drv.scanout_context, 0);
++		return vgplane_st->fence ? 0 : -ENOMEM;
++	}
++
+ 	if (!bo || (plane->type == DRM_PLANE_TYPE_PRIMARY && !bo->guest_blob))
+ 		return 0;
+ 
+diff --git a/drivers/gpu/drm/virtio/virtgpu_uml.h b/drivers/gpu/drm/virtio/virtgpu_uml.h
+index 5bcad0cf96dff641b0553eb3ffe3cf8c695f2eb5..c3a54dee36bd3f5d425d12cbc1198f5756259b4f 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_uml.h
++++ b/drivers/gpu/drm/virtio/virtgpu_uml.h
+@@ -73,6 +73,8 @@ struct virtio_gpu_ctrl_hdr {
+ /* Valid only with VIRTIO_GPU_F_UML_COLOR: the host scans out the two 10-bit
+  * formats below. */
+ #define VIRTIO_GPU_F_UML_SCANOUT_10BIT 21
++/* A fenced HOST3D RESOURCE_FLUSH completes after the host stops reading it. */
++#define VIRTIO_GPU_F_UML_SCANOUT_FENCE 24
+ 
+ /* events_read bit 1; VIRTIO_GPU_EVENT_DISPLAY is bit 0. */
+ #define VIRTIO_GPU_EVENT_UML_MEMORY (1 << 1)
+diff --git a/drivers/gpu/drm/virtio/virtgpu_vq.c b/drivers/gpu/drm/virtio/virtgpu_vq.c
+index 63dc8d5a03a7dfd8bb7fb0657820d4a6b3184892..1f877cad52dc95c28a9ae7f695b29b4a08f1472d 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_vq.c
++++ b/drivers/gpu/drm/virtio/virtgpu_vq.c
+@@ -813,7 +813,7 @@ void virtio_gpu_panic_cmd_resource_flush(struct virtio_gpu_device *vgdev,
+ 	virtio_gpu_panic_queue_ctrl_buffer(vgdev, vbuf);
+ }
+ 
+-void virtio_gpu_cmd_resource_flush(struct virtio_gpu_device *vgdev,
++int virtio_gpu_cmd_resource_flush(struct virtio_gpu_device *vgdev,
+ 				   uint32_t resource_id,
+ 				   uint32_t x, uint32_t y,
+ 				   uint32_t width, uint32_t height,
+@@ -834,7 +834,7 @@ void virtio_gpu_cmd_resource_flush(struct virtio_gpu_device *vgdev,
+ 	cmd_p->r.x = cpu_to_le32(x);
+ 	cmd_p->r.y = cpu_to_le32(y);
+ 
+-	virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
++	return virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
+ }
+ 
+ /* For drm_panic */

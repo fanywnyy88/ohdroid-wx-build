@@ -1,0 +1,149 @@
+--- a/src/virtio/vulkan/vn_descriptor_set.h
++++ b/src/virtio/vulkan/vn_descriptor_set.h
+@@ -37,6 +37,7 @@
+    enum vn_descriptor_type type;
+    uint32_t count;
+    bool has_immutable_samplers;
++   bool tess_update_allowed;
+    BITSET_DECLARE(mutable_descriptor_types, VN_NUM_DESCRIPTOR_TYPES);
+ };
+
+@@ -48,6 +49,7 @@
+    uint32_t last_binding;
+    bool has_variable_descriptor_count;
+    bool is_push_descriptor;
++   bool tess_copy_source;
+
+    /* bindings must be the last field in the layout */
+    struct vn_descriptor_set_layout_binding bindings[];
+@@ -99,6 +101,7 @@
+    enum vn_async_set_alloc_state current_state;
+
+    struct vn_descriptor_set_layout *last_layout;
++   bool tess_copy_source;
+
+    struct vn_descriptor_pool_state max;
+    struct vn_descriptor_pool_state used;
+@@ -116,6 +119,7 @@
+
+    struct vn_descriptor_set_layout *layout;
+    uint32_t last_binding_descriptor_count;
++   bool tess_copy_source;
+
+    struct list_head head;
+ };
+--- a/src/virtio/vulkan/vn_descriptor_set.c
++++ b/src/virtio/vulkan/vn_descriptor_set.c
+@@ -133,6 +133,7 @@
+       create_info->flags &
+       VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
+
++   layout->tess_copy_source = !create_info->flags;
+    layout->refcount = VN_REFCOUNT_INIT(1);
+    layout->last_binding = last_binding;
+
+@@ -167,6 +168,10 @@
+
+       binding->type = type;
+       binding->count = binding_info->descriptorCount;
++      binding->tess_update_allowed = binding_flags &&
++         (binding_flags->pBindingFlags[i] & (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
++                                            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
++                                            VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT));
+
+       switch (type) {
+       case VN_DESCRIPTOR_TYPE_SAMPLER:
+@@ -314,6 +319,7 @@
+
+    pool->allocator = *alloc;
+    pool->mutable_states = mutable_states;
++   pool->tess_copy_source = !(pCreateInfo->flags & ~VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
+
+    const VkMutableDescriptorTypeCreateInfoEXT *mutable_descriptor_info =
+       vk_find_struct_const(pCreateInfo->pNext,
+@@ -718,6 +724,7 @@
+        * layout alive with the set to defer vkDestroyDescriptorSetLayout.
+        */
+       set->layout = vn_descriptor_set_layout_ref(dev, layout);
++      set->tess_copy_source = pool->tess_copy_source;
+       set->last_binding_descriptor_count = last_binding_descriptor_count;
+       list_addtail(&set->head, &pool->descriptor_sets);
+
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1587,7 +1587,7 @@
+ {
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+-   if (dev->vertex_replay && pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
++   if ((dev->vertex_replay || VN_DEBUG(TESS_EXECUTION)) && pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
+       vn_vertex_replay_bind_sets(&cmd->vertex_replay, layout, firstSet, descriptorSetCount,
+                                  dynamicOffsetCount ? NULL : pDescriptorSets);
+    VN_CMD_EMIT(vkCmdBindDescriptorSets, commandBuffer, true, pipelineBindPoint,
+@@ -1644,7 +1644,7 @@
+
+    struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
+    const struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
+-   if (dev->vertex_replay && (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)) {
++   if ((dev->vertex_replay || VN_DEBUG(TESS_EXECUTION)) && (info->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)) {
+       vn_vertex_replay_bind_sets(&cmd->vertex_replay, info->layout, info->firstSet, info->descriptorSetCount,
+                                  info->dynamicOffsetCount || info->pNext ? NULL : info->pDescriptorSets);
+    }
+@@ -4169,6 +4169,7 @@
+    primary_cmd->viewport_pipeline = NULL;
+    primary_cmd->vertex_replay.pipeline = NULL;
+    primary_cmd->vertex_replay.index.bound = false;
++   primary_cmd->vertex_replay.tess_bound_sets = 0;
+    memset(primary_cmd->vertex_replay.bindings, 0, sizeof(primary_cmd->vertex_replay.bindings));
+    primary_cmd->viewport_overridden = 0;
+    primary_cmd->blend.pipeline = false;
+@@ -4877,6 +4878,15 @@
+                   pVertexOffset);
+ }
+
++static void
++vn_tess_invalidate_bound_sets(VkCommandBuffer commandBuffer, VkShaderStageFlags stages)
++{
++   if (stages & VK_SHADER_STAGE_ALL_GRAPHICS) {
++      struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++      cmd->vertex_replay.tess_bound_sets = 0;
++   }
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ vn_CmdPushDescriptorSet(VkCommandBuffer commandBuffer,
+                         VkPipelineBindPoint pipelineBindPoint,
+@@ -4897,6 +4907,8 @@
+    pDescriptorWrites = vn_descriptor_set_get_writes(
+       descriptorWriteCount, pDescriptorWrites, layout, &local);
+
++   if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
++      vn_tess_invalidate_bound_sets(commandBuffer, VK_SHADER_STAGE_ALL_GRAPHICS);
+    VN_CMD_EMIT(vkCmdPushDescriptorSet, commandBuffer, true, pipelineBindPoint,
+                layout, set, descriptorWriteCount, pDescriptorWrites);
+
+@@ -4937,6 +4949,7 @@
+    desc_writes = vn_descriptor_set_get_writes(
+       write_count, desc_writes, pPushDescriptorSetInfo->layout, &local);
+
++   vn_tess_invalidate_bound_sets(commandBuffer, input->stageFlags);
+    VkPushDescriptorSetInfo info = *pPushDescriptorSetInfo;
+    info.pDescriptorWrites = desc_writes;
+    VN_CMD_EMIT(vkCmdPushDescriptorSet2, commandBuffer, true, &info);
+@@ -4975,6 +4988,8 @@
+    vn_descriptor_set_fill_update_with_template(templ, VK_NULL_HANDLE, pData,
+                                                &update);
+
++   if (templ->push.pipeline_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
++      vn_tess_invalidate_bound_sets(commandBuffer, VK_SHADER_STAGE_ALL_GRAPHICS);
+    VN_CMD_EMIT(vkCmdPushDescriptorSet, commandBuffer, true,
+                templ->push.pipeline_bind_point, layout, set,
+                update.write_count, update.writes);
+@@ -5057,6 +5072,7 @@
+       .descriptorWriteCount = update.write_count,
+       .pDescriptorWrites = update.writes,
+    };
++   vn_tess_invalidate_bound_sets(commandBuffer, stage_flags);
+    VN_CMD_EMIT(vkCmdPushDescriptorSet2, commandBuffer, true, &info);
+
+    STACK_ARRAY_FINISH(writes);

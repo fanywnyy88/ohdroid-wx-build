@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Run on the 64 MiB disposable EIO probe disk, with its GPT partition unmounted.
+# Sector 1024 lies before the first partition at sector 2048.
+set -eu
+device=/dev/ubda
+[ "$(cat /sys/class/block/ubda/size)" = 131072 ]
+[ "$(cat /sys/class/block/ubda/ubda1/start)" = 2048 ]
+! grep -qs '^/dev/ubda' /proc/mounts
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+dd if=/dev/zero of="$scratch/expected" bs=4096 count=1
+printf ULIX_UBD_EIO | dd of="$scratch/expected" conv=notrunc
+if dd if="$scratch/expected" of="$device" bs=4096 count=1 seek=128 oflag=direct 2>"$scratch/first"; then
+    printf '%s\n' 'EIO probe did not observe the injected write failure' >&2
+    exit 1
+fi
+grep -F 'Input/output error' "$scratch/first"
+dd if="$scratch/expected" of="$device" bs=4096 count=1 seek=128 oflag=direct conv=fsync
+dd if="$device" of="$scratch/actual" bs=4096 count=1 skip=128 iflag=direct
+cmp "$scratch/expected" "$scratch/actual"
+printf 'ULIX_UBD_EIO=pass\n'

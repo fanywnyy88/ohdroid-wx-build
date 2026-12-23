@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Fri, 20 Nov 2026 12:03:32 +0800
+Subject: [PATCH] um: resize the OHOS HVC through the management console
+
+---
+ arch/um/drivers/mconsole.h      |  2 ++
+ arch/um/drivers/mconsole_kern.c | 18 ++++++++++++++++
+ arch/um/drivers/mconsole_user.c |  1 +
+ arch/um/drivers/ohos_hvc.c      | 37 ++++++++++++++++++++++++++++++++-
+ 4 files changed, 57 insertions(+), 1 deletion(-)
+
+diff --git a/arch/um/drivers/mconsole.h b/arch/um/drivers/mconsole.h
+index b0c66d0a1fb9bb591503806dcadb66a0210b6c59..5aa3084510c59dedb38f37beddef7ee6c17cc069 100644
+--- a/arch/um/drivers/mconsole.h
++++ b/arch/um/drivers/mconsole.h
+@@ -83,6 +83,8 @@ extern void mconsole_halt(struct mc_request *req);
+ extern void mconsole_reboot(struct mc_request *req);
+ extern void mconsole_poweroff(struct mc_request *req);
+ extern void mconsole_restart(struct mc_request *req);
++extern void mconsole_winsize(struct mc_request *req);
++extern int ohos_hvc_resize(unsigned int rows, unsigned int columns);
+ extern void mconsole_config(struct mc_request *req);
+ extern void mconsole_remove(struct mc_request *req);
+ extern void mconsole_sysrq(struct mc_request *req);
+diff --git a/arch/um/drivers/mconsole_kern.c b/arch/um/drivers/mconsole_kern.c
+index 54179b6aa9153dadf7b3a6539f670228d8604744..db6b8a54a6d79e2522b7fad1a3484c5b45e11162 100644
+--- a/arch/um/drivers/mconsole_kern.c
++++ b/arch/um/drivers/mconsole_kern.c
+@@ -265,6 +265,24 @@ void mconsole_restart(struct mc_request *req)
+ 	mconsole_reply(req, "", 0, 0);
+ }
+ 
++void mconsole_winsize(struct mc_request *req)
++{
++	unsigned int rows, columns;
++	char trailing;
++	const char *arguments = req->request.data + sizeof("winsize") - 1;
++
++	if (sscanf(arguments, " %u %u %c", &rows, &columns, &trailing) != 2 ||
++	    !rows || rows > U16_MAX || !columns || columns > U16_MAX) {
++		mconsole_reply(req, "expected winsize ROWS COLUMNS", 1, 0);
++		return;
++	}
++	if (!IS_ENABLED(CONFIG_UML_OHOS_HVC) || ohos_hvc_resize(rows, columns)) {
++		mconsole_reply(req, "hvc0 unavailable", 1, 0);
++		return;
++	}
++	mconsole_reply(req, "resized", 0, 0);
++}
++
+ void mconsole_cad(struct mc_request *req)
+ {
+ 	mconsole_reply(req, "", 0, 0);
+diff --git a/arch/um/drivers/mconsole_user.c b/arch/um/drivers/mconsole_user.c
+index 5c0a86ccd0ddc47f3857fd97551ba5dc82146b5b..b486e4d5e8e10bf13a6d393ad32a21805b1712d3 100644
+--- a/arch/um/drivers/mconsole_user.c
++++ b/arch/um/drivers/mconsole_user.c
+@@ -24,6 +24,7 @@ static struct mconsole_command commands[] = {
+ 	{ "reboot", mconsole_reboot, MCONSOLE_PROC },
+ 	{ "poweroff", mconsole_poweroff, MCONSOLE_PROC },
+ 	{ "restart", mconsole_restart, MCONSOLE_PROC },
++	{ "winsize", mconsole_winsize, MCONSOLE_PROC },
+ 	{ "config", mconsole_config, MCONSOLE_PROC },
+ 	{ "remove", mconsole_remove, MCONSOLE_PROC },
+ 	{ "sysrq", mconsole_sysrq, MCONSOLE_INTR },
+diff --git a/arch/um/drivers/ohos_hvc.c b/arch/um/drivers/ohos_hvc.c
+index b6f8d34679aa6b896ffc1a4e4f2b81f8b3236b82..8c6007e4d3fff69634acb94f84c9f29e27a3625a 100644
+--- a/arch/um/drivers/ohos_hvc.c
++++ b/arch/um/drivers/ohos_hvc.c
+@@ -3,10 +3,27 @@
+ #include <linux/err.h>
+ #include <linux/init.h>
+ #include <linux/tty.h>
++#include "mconsole.h"
+ #include <os.h>
+ 
+ #include "hvc_console.h"
+ 
++static struct hvc_struct *ohos_hvc;
++
++int ohos_hvc_resize(unsigned int rows, unsigned int columns)
++{
++	unsigned long flags;
++	struct winsize size = { .ws_row = rows, .ws_col = columns };
++
++	if (!ohos_hvc)
++		return -ENODEV;
++
++	spin_lock_irqsave(&ohos_hvc->lock, flags);
++	__hvc_resize(ohos_hvc, size);
++	spin_unlock_irqrestore(&ohos_hvc->lock, flags);
++	return 0;
++}
++
+ static ssize_t ohos_hvc_read(u32 term, u8 *buffer, size_t count)
+ {
+ 	return os_ohos_hvc_read(buffer, count);
+@@ -17,9 +34,22 @@ static ssize_t ohos_hvc_write(u32 term, const u8 *buffer, size_t count)
+ 	return os_ohos_hvc_write(buffer, count);
+ }
+ 
++/* Reapply a cached size when a fresh tty opens the same HVC port. */
++static int ohos_hvc_open(struct hvc_struct *hp, int data)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&hp->lock, flags);
++	if (hp->ws.ws_row && hp->ws.ws_col)
++		__hvc_resize(hp, hp->ws);
++	spin_unlock_irqrestore(&hp->lock, flags);
++	return 0;
++}
++
+ static const struct hv_ops ohos_hvc_ops = {
+ 	.get_chars = ohos_hvc_read,
+ 	.put_chars = ohos_hvc_write,
++	.notifier_add = ohos_hvc_open,
+ };
+ 
+ static int __init ohos_hvc_console_init(void)
+@@ -30,6 +60,11 @@ console_initcall(ohos_hvc_console_init);
+ 
+ static int __init ohos_hvc_init(void)
+ {
+-	return PTR_ERR_OR_ZERO(hvc_alloc(0, 0, &ohos_hvc_ops, 256));
++	struct hvc_struct *hp = hvc_alloc(0, 0, &ohos_hvc_ops, 256);
++
++	if (IS_ERR(hp))
++		return PTR_ERR(hp);
++	ohos_hvc = hp;
++	return 0;
+ }
+ device_initcall(ohos_hvc_init);
