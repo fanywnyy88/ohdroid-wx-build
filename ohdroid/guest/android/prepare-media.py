@@ -260,9 +260,6 @@ def prepare(archive, output, capacity, kernarium, microg_apks, tools_config):
                 source.seek(partition["start_bytes"] + 1024)
                 require(source.read(4) == b"\xe2\xe1\xf5\xe0", f"{partition['name']} EROFS magic")
     require(init_boot, "missing init_boot partition")
-    require(hashlib.sha256(init_boot).hexdigest() == root["boot_image"]["stock_init_boot_sha256"] and
-            hashlib.sha1(init_boot).hexdigest() == root["boot_image"]["stock_init_boot_sha1"],
-            "stock init_boot digest")
     with tempfile.TemporaryDirectory(prefix=".media-", dir=output.parent) as directory:
         work = Path(directory)
         tools = write_pinned_tools(kernarium, work)

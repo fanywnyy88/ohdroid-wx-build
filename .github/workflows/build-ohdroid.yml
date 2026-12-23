@@ -137,6 +137,9 @@ jobs:
           export OHDROID_UNSIGNED=1
           export OHDROID_STAGE_SOURCE=tree
           export OHDROID_AOT_ARTIFACT="$AOT"
+          mkdir -p "$WORK/ohdroid/graphics"
+          ln -sfn "$WORK/graphics/prefix" "$WORK/ohdroid/graphics/prefix"
+          export OHDROID_SKIP_GRAPHICS=1
           bash ohdroid/scripts/build-android.sh "$WORK/ohdroid" "$KERN" "$NDK" "$LINUX" \
             "$WORK/network/prefix" "$WORK/android-release.tar.gz" "$SIGN"
           df -h /
