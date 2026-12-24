@@ -242,7 +242,8 @@ def read_aapt2(tools_config):
         aapt2 = shutil.which("aapt2")
     require(aapt2, "aapt2 not found (set OHDROID_AAPT2 or install the Android SDK build-tools)")
     result = subprocess.run([aapt2, "version"], text=True, capture_output=True)
-    require(result.returncode == 0 and result.stdout.strip(),
+    version = result.stdout.strip() or result.stderr.strip()
+    require(result.returncode == 0 and version,
             f"aapt2 version check failed: {result.stderr.strip() or result.stdout.strip()}")
     return aapt2
 

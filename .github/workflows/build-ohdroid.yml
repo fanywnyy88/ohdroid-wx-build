@@ -23,7 +23,7 @@ jobs:
       # Official WeChat Android 8.0.81 (3240), arm64 APK from weixin.qq.com.
       WECHAT_APK_URL: https://dldir1v6.qq.com/weixin/android/weixin8081android3240_0x28005131_arm64_1.apk
       # Left empty until the release digest is pinned; the fetch step prints it.
-      WECHAT_APK_SHA256: ""
+      WECHAT_APK_SHA256: 9c95d2d2ce0c2d448dd199e061c5f17601a7325d9746e60cfcdc581057dbd1ef
     steps:
       - name: Checkout
         uses: actions/checkout@v4
