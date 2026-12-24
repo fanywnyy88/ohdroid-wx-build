@@ -112,20 +112,6 @@ jobs:
           git -C "$LINUX" rev-parse "HEAD^{tree}"
           df -h /
 
-      - name: Diagnose kernel host libraries
-        run: |
-          set -x
-          grep -rn -- '-lutil\|-lpthread\|-lrt' build-work/linux-ohos/arch build-work/linux-ohos/scripts build-work/linux-ohos/Makefile build-work/linux-ohos/tools 2>/dev/null | head -40 || true
-          grep -rn -E 'LDFLAGS_vmlinux|KBUILD_LDFLAGS|USER_LIBS|HOSTLIBS|HOST_LIBS' build-work/linux-ohos/arch/um build-work/linux-ohos/arch/arm64 2>/dev/null | head -40 || true
-          ls -la "$NDK/sysroot/usr/lib/aarch64-linux-ohos" | grep -E 'lib(util|pthread|rt|c)\.' || true
-          find build-work/linux-ohos/arch -maxdepth 4 -iname '*ohos*' | head -20 || true
-          mkdir -p "$WORK/diag-stubs"
-          libc="$NDK/sysroot/usr/lib/aarch64-linux-ohos/libc.so"
-          for n in util rt pthread; do printf 'GROUP ( %s )\n' "$libc" > "$WORK/diag-stubs/lib$n.so"; done
-          printf 'int main(void){return 0;}\n' > "$WORK/probe.c"
-          LIBRARY_PATH="$WORK/diag-stubs" "$NDK/llvm/bin/clang" --target=aarch64-linux-ohos --sysroot="$NDK/sysroot" "$WORK/probe.c" -lutil -lrt -lpthread -o "$WORK/probe" -v 2>&1 | tail -40 || true
-          exit 1
-
       - name: Cache network prefix
         uses: actions/cache@v4
         with:

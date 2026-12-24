@@ -138,7 +138,8 @@ if (( hostfs_imports )); then
 fi
 cat "${fragments[@]}" > "$build/disk.config"
 kbuild=(make -C "$linux_dir" "O=$build" ARCH=um SUBARCH=arm64 UML_HOST_OS=OHOS
-    "UML_OHOS_SYSROOT=$ndk/sysroot" "LLVM=$ndk/llvm/bin/" "HOSTCC=${HOSTCC:-cc}")
+    "UML_OHOS_SYSROOT=$ndk/sysroot" "LLVM=$ndk/llvm/bin/" "HOSTCC=${HOSTCC:-cc}"
+    "CC=$ndk/llvm/bin/clang --target=aarch64-linux-ohos --sysroot=$ndk/sysroot")
 "${kbuild[@]}" "KCONFIG_ALLCONFIG=$build/disk.config" allnoconfig
 if (( virtual_terminal )); then
     # VT is visible only under EXPERT. Enable it after resolving the normal
@@ -174,7 +175,11 @@ if (( linux_hardening )) && ! grep -Fxq 'CONFIG_KERNEL_STACK_ORDER=4' "$build/.c
     printf 'kernel config did not select a 64 KiB UML kernel stack\n' >&2
     exit 1
 fi
-"${kbuild[@]}" -j"${UML_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN)}" vmlinux
+if ! "${kbuild[@]}" -j"${UML_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN)}" vmlinux; then
+    printf 'kernel link failed; showing the failing command\n' >&2
+    "${kbuild[@]}" V=1 -j1 vmlinux || true
+    exit 1
+fi
 
 libc="$ndk/sysroot/usr/lib/aarch64-linux-ohos/libc.so"
 export READELF="$ndk/llvm/bin/llvm-readelf" NM="$ndk/llvm/bin/llvm-nm"
