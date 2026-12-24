@@ -326,6 +326,7 @@ export class SessionModel {
   guestHeight: number = 0;
   workerError: number = 0;
   workerEntry: number = 0;
+  workerStage: string = '';
   shutdownCode: number = 0;
 
   private context?: common.UIAbilityContext;
@@ -780,6 +781,7 @@ export class SessionModel {
     this.dataUsageSampledAt = 0;
     this.workerError = 0;
     this.workerEntry = 0;
+    this.workerStage = '';
     this.shutdownCode = 0;
     this.repaint = true;
     this.presentError = 0;
@@ -1913,7 +1915,7 @@ export class SessionModel {
       `LineageOS 24 r39 · Android 17 · arm64 · ${this.vcpus} vCPU · ${this.memoryGiB} GiB · ` +
         `${this.dataGiB} GiB disk · ${shown[0]}x${shown[1]}`,
       `${this.elapsed}s · ${kind}`,
-      `worker errno=${this.workerError} entry=${this.workerEntry} shutdown=${this.shutdownCode}`,
+      `worker errno=${this.workerError} entry=${this.workerEntry} shutdown=${this.shutdownCode} stage=${this.workerStage}`,
     ];
     return lines.join('\n');
   }
@@ -1953,7 +1955,7 @@ export class SessionModel {
     const result = terminal.read();
     if (result.bytes.byteLength > 0) this.consume(result.bytes);
     if (result.exited) {
-      this.finish(result.error, result.entry, result.shutdown);
+      this.finish(result.error, result.entry, result.shutdown, result.stage);
       return;
     }
     this.present();
@@ -2086,7 +2088,7 @@ export class SessionModel {
     });
   }
 
-  private finish(error: number, entry: number, shutdown: number): void {
+  private finish(error: number, entry: number, shutdown: number, stage: string = ''): void {
     this.guestTools.setRunning(false);
     this.stopAdbBridge();
     this.started = false;
@@ -2102,6 +2104,7 @@ export class SessionModel {
     this.stopping = false;
     this.workerError = error;
     this.workerEntry = entry;
+    this.workerStage = stage;
     this.shutdownCode = shutdown;
     if (this.stopRequested) {
       this.endKind = EndKind.StoppedByUser;
@@ -2110,7 +2113,7 @@ export class SessionModel {
       hilog.info(0x0000, 'Ohdroid', 'android guest requested a restart');
     } else if (error !== 0 || entry !== 0) {
       this.endKind = EndKind.Failed;
-      this.errorText = `worker errno=${error} entry=${entry} shutdown=${shutdown}`;
+      this.errorText = `worker errno=${error} entry=${entry} shutdown=${shutdown} stage=${stage}`;
       hilog.error(0x0000, 'Ohdroid', 'android session ended errno=%{public}d entry=%{public}d',
         error, entry);
     } else if (shutdown === 1) {

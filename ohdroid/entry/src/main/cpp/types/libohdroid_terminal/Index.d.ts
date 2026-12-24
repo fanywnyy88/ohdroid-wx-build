@@ -6,6 +6,7 @@ export interface TerminalRead {
   error: number;
   entry: number;
   shutdown: number;
+  stage: string;
   guestReady: boolean;
   desktop: number;
   desktopRevision: number;

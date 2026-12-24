@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-inline constexpr int ShellReportVersion = 4;
+inline constexpr int ShellReportVersion = 5;
 
 struct ShellMedia {
     int fd{-1};
@@ -16,4 +16,5 @@ struct ShellExitReport {
     std::int32_t error;
     std::int32_t entry;
     std::int32_t shutdown;
+    char stage[48];
 };

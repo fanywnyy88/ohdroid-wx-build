@@ -135,7 +135,14 @@ int RunWorkerKernel(uml_ohos_shell_args &session, uml_ohos_shell_result &result)
 void ReportWorkerResult(int report_fd, bool verify, int error, const uml_ohos_shell_result &result)
 {
     if (report_fd >= 3) {
-        const ShellExitReport report{ShellReportVersion, error, result.entry_result, result.shutdown_kind};
+        ShellExitReport report{};
+        report.version = ShellReportVersion;
+        report.error = error;
+        report.entry = result.entry_result;
+        report.shutdown = result.shutdown_kind;
+        const char *stage = uml_ohos_worker_stage();
+        std::strncpy(report.stage, stage ? stage : "", sizeof(report.stage) - 1);
+        report.stage[sizeof(report.stage) - 1] = '\0';
         const auto *bytes = reinterpret_cast<const char *>(&report);
         for (std::size_t offset = 0; offset < sizeof(report);) {
             const auto sent = send(report_fd, bytes + offset, sizeof(report) - offset, MSG_NOSIGNAL);

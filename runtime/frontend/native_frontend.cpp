@@ -144,7 +144,7 @@ napi_value NativeFrontend::Read(napi_env env)
         RemoveManagement(management_);
         management_.clear();
     }
-    napi_value value{}, bytes{}, running{}, exited{}, dropped{}, guestReady{};
+    napi_value value{}, bytes{}, running{}, exited{}, dropped{}, guestReady{}, stage{};
     void *buffer = nullptr;
     if (napi_create_object(env, &value) != napi_ok ||
         napi_create_arraybuffer(env, result.bytes.size(), &buffer, &bytes) != napi_ok)
@@ -162,6 +162,8 @@ napi_value NativeFrontend::Read(napi_env env)
     napi_set_named_property(env, value, "error", Number(env, result.report.error));
     napi_set_named_property(env, value, "entry", Number(env, result.report.entry));
     napi_set_named_property(env, value, "shutdown", Number(env, result.report.shutdown));
+    napi_create_string_utf8(env, result.report.stage, NAPI_AUTO_LENGTH, &stage);
+    napi_set_named_property(env, value, "stage", stage);
     napi_set_named_property(env, value, "stopError", Number(env, stopError_.exchange(0)));
     napi_set_named_property(env, value, "guestReady", guestReady);
     napi_set_named_property(env, value, "desktop", Number(env, static_cast<int>(result.progress)));
