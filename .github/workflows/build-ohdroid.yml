@@ -93,9 +93,9 @@ jobs:
           tar xzf aot.tar.gz -C aot-extract
           artifact=$(find aot-extract -name artifact.json | head -1)
           test -n "$artifact"
-          dirname "$artifact" > "$WORK/aot-dir.txt"
+          realpath "$(dirname "$artifact")" > "$WORK/aot-dir.txt"
           echo "AOT=$(cat "$WORK/aot-dir.txt")" >> $GITHUB_ENV
-          ls -la "$(cat "$WORK/aot-dir.txt")"
+          ls -la "$AOT"
           df -h /
 
       - name: Prepare kernel source
@@ -143,7 +143,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build-work/ohdroid/android-kernel
-          key: kernel-${{ hashFiles('kernel/**', 'ohdroid/kernel/**', 'runtime/**') }}}
+          key: kernel-v2-${{ hashFiles('kernel/**', 'ohdroid/kernel/**', 'runtime/**') }}}
 
       - name: Build HAP
         run: |
