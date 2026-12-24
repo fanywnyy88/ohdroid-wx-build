@@ -20,6 +20,10 @@ jobs:
       KERN_COMMIT: cd78628b3f52009833bd8ca50648be0bac635c8a
       ANDROID_RELEASE: https://github.com/imxieyi/Kernarium/releases/download/andarium-1.3/lineage24-mainline6.18-4k-20261214-los24-r39.tar.gz
       ANDROID_AOT: https://github.com/imxieyi/Kernarium/releases/download/andarium-1.3/lineage24-mainline6.18-4k-20261214-los24-r39-aot.tar.gz
+      # Official WeChat Android 8.0.81 (3240), arm64 APK from weixin.qq.com.
+      WECHAT_APK_URL: https://dldir1v6.qq.com/weixin/android/weixin8081android3240_0x28005131_arm64_1.apk
+      # Left empty until the release digest is pinned; the fetch step prints it.
+      WECHAT_APK_SHA256: ""
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -148,6 +152,31 @@ jobs:
         with:
           path: build-work/ohdroid/worker-build
           key: worker-${{ hashFiles('runtime/**', 'ohdroid/scripts/**', 'kernel/**') }}
+
+      - name: Locate aapt2
+        run: |
+          aapt2=$(find "$HOS_SDK_HOME" -type f -name aapt2 -perm -u+x 2>/dev/null | head -1)
+          if [[ -z $aapt2 ]]; then
+            curl -fL --retry 3 -o "$WORK/aapt2.jar" \
+              https://dl.google.com/dl/android/maven2/com/android/tools/build/aapt2/8.2.0-10154469/aapt2-8.2.0-10154469-linux.jar
+            mkdir -p "$WORK/aapt2"
+            unzip -o -q "$WORK/aapt2.jar" aapt2 -d "$WORK/aapt2"
+            chmod +x "$WORK/aapt2/aapt2"
+            aapt2="$WORK/aapt2/aapt2"
+          fi
+          "$aapt2" version
+          echo "OHDROID_AAPT2=$aapt2" >> "$GITHUB_ENV"
+
+      - name: Fetch WeChat APK
+        run: |
+          curl -fL --retry 3 --retry-delay 5 -o "$WORK/wechat.apk" "$WECHAT_APK_URL"
+          actual=$(sha256sum "$WORK/wechat.apk" | cut -d' ' -f1)
+          size=$(stat -c %s "$WORK/wechat.apk")
+          echo "WECHAT_APK size=$size sha256=$actual"
+          if [[ -n ${WECHAT_APK_SHA256:-} && "$actual" != "$WECHAT_APK_SHA256" ]]; then
+            echo "WeChat APK sha256 mismatch"; exit 1
+          fi
+          echo "OHDROID_WECHAT_APK=$WORK/wechat.apk" >> "$GITHUB_ENV"
 
       - name: Build HAP
         run: |
