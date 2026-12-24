@@ -247,7 +247,7 @@ with zipfile.ZipFile(sys.argv[1]) as package:
     names = set(package.namelist())
     for entry in ("resources/rawfile/android-system.img",
                   "resources/rawfile/android-data-seed.img.gz",
-                  "resources/rawfile/android-initramfs.cpio.gz",
+                  "resources/rawfile/uml-android-initramfs.cpio.gz",
                   "libs/arm64-v8a/libuml_kernel_image.so",
                   "libs/arm64-v8a/libuml_shell_worker.so"):
         if entry not in names:
