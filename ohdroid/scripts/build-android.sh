@@ -237,7 +237,7 @@ else
     hap="$work/stage/ohdroid/entry/build/default/outputs/default/entry-default-signed.hap"
 fi
 [[ -s $hap ]] || { printf 'Missing signed HAP: %s\n' "$hap" >&2; exit 1; }
-unzip -p "$hap" pack.info 2>/dev/null | grep -F 'app.hackeris.ohdroid' >/dev/null ||
+unzip -p "$hap" pack.info 2>/dev/null | grep -F 'com.yg.ohdroid' >/dev/null ||
     { printf 'HAP does not carry the Ohdroid bundle name\n' >&2; exit 1; }
 python3 -B - "$hap" <<'PY'
 import sys

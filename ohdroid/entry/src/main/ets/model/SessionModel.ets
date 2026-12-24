@@ -228,8 +228,8 @@ export class SessionModel {
   slowStart: boolean = false;
   stopping: boolean = false;
   sideKeysOpen: boolean = false;
-  vcpus: number = 8;
-  memoryGiB: number = 6;
+  vcpus: number = 6;
+  memoryGiB: number = 4;
   // The data disk only grows; the guest grows its filesystem at the next boot.
   dataGiB: number = 8;
   dataCapacityGiB: number = 0;
@@ -388,8 +388,8 @@ export class SessionModel {
     this.guestTools.attach(context);
     this.appVersion = this.versionName();
     this.store.open(context);
-    this.vcpus = clamp(this.store.number('vcpus', 8), 1, 16);
-    this.memoryGiB = clamp(this.store.number('memory_gib', 6), 2, 8);
+    this.vcpus = clamp(this.store.number('vcpus', 6), 1, 16);
+    this.memoryGiB = clamp(this.store.number('memory_gib', 4), 2, 8);
     const data = this.store.number('data_gib', 8);
     this.dataGiB = data >= 4 && data <= 128 && data % 4 === 0 ? data : 8;
     this.refreshDataCapacity();

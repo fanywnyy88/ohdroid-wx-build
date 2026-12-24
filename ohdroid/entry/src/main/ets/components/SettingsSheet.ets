@@ -26,8 +26,8 @@ export struct SettingsSheet {
   // The values this sheet edits, held here so each press shows its result at
   // once: writes made inside SessionModel's methods do not reach the sheet's
   // @ObjectLink, so the sheet reads and writes these copies instead.
-  @State private vcpus: number = 8;
-  @State private memoryGiB: number = 6;
+  @State private vcpus: number = 6;
+  @State private memoryGiB: number = 4;
   @State private dataGiB: number = 8;
   @State private pendingScale: number = 0;
   onChanged: () => void = () => {};

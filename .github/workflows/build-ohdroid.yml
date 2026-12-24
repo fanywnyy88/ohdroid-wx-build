@@ -145,6 +145,12 @@ jobs:
           path: build-work/ohdroid/android-kernel
           key: kernel-v2-${{ hashFiles('kernel/**', 'ohdroid/kernel/**', 'runtime/**') }}}
 
+      - name: Cache worker build
+        uses: actions/cache@v4
+        with:
+          path: build-work/ohdroid/worker-build
+          key: worker-${{ hashFiles('runtime/**', 'ohdroid/scripts/**', 'kernel/**') }}
+
       - name: Build HAP
         run: |
           echo '{}' > "$SIGN"
@@ -152,12 +158,14 @@ jobs:
           export OHDROID_ANDROID_IMAGE=upstream
           export OHDROID_UNSIGNED=1
           export OHDROID_STAGE_SOURCE=tree
-          export OHDROID_AOT_ARTIFACT="$AOT"
           mkdir -p "$WORK/ohdroid/graphics"
           ln -sfn "$WORK/graphics/prefix" "$WORK/ohdroid/graphics/prefix"
           export OHDROID_SKIP_GRAPHICS=1
           if [[ -s "$WORK/ohdroid/android-kernel/vmlinux" && -s "$WORK/ohdroid/android-kernel/vmlinux.contract" ]]; then
             export OHDROID_SKIP_KERNEL=1
+          fi
+          if [[ -s "$WORK/ohdroid/worker-build/worker/libuml_shell_worker.so" ]]; then
+            export OHDROID_SKIP_WORKER=1
           fi
           bash ohdroid/scripts/build-android.sh "$WORK/ohdroid" "$KERN" "$NDK" "$LINUX" \
             "$WORK/network/prefix" "$WORK/android-release.tar.gz" "$SIGN"
