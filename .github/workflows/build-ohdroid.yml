@@ -95,7 +95,7 @@ jobs:
           test -n "$artifact"
           realpath "$(dirname "$artifact")" > "$WORK/aot-dir.txt"
           echo "AOT=$(cat "$WORK/aot-dir.txt")" >> $GITHUB_ENV
-          ls -la "$AOT"
+          ls -la "$(cat "$WORK/aot-dir.txt")"
           df -h /
 
       - name: Prepare kernel source
