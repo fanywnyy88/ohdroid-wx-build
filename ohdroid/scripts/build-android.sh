@@ -266,11 +266,43 @@ fi
 [[ -s $hap ]] || { printf 'Missing signed HAP: %s\n' "$hap" >&2; exit 1; }
 unzip -p "$hap" pack.info 2>/dev/null | grep -F 'com.yg.ohdroid' >/dev/null ||
     { printf 'HAP does not carry the Ohdroid bundle name\n' >&2; exit 1; }
-python3 -B - "$hap" <<'PY'
+python3 -B - "$hap" "$ndk/llvm/bin/llvm-readobj" <<'PY'
 import hashlib
 import json
+import subprocess
 import sys
 import zipfile
+
+
+def check_kernel_layout(image, readobj):
+    # Inspect the packaged kernel even when the build reused a cached vmlinux.
+    report = subprocess.check_output(
+        [readobj, "--elf-output-style=JSON", "--program-headers", "-"], input=image)
+    headers = next(iter(json.loads(report)[0].values()))["ProgramHeaders"]
+    segments = [row["ProgramHeader"] for row in headers]
+    loads = [p for p in segments if p["Type"]["Value"] == "PT_LOAD" and p["MemSize"]]
+    first = min(loads, key=lambda p: p["VirtualAddress"])
+    if first["Offset"] != 0 or first["Flags"]["RawFlags"] != 4 or not first["FileSize"]:
+        sys.exit("HAP kernel is missing the read-only PT_LOAD covering the ELF headers")
+
+    # Mirror seal_relro in runtime/loader/elf_image.c. LLD includes padding in
+    # MemSize, but only FileSize bytes may be made read-only in writable loads.
+    page = 4096
+    relro = [p for p in segments if p["Type"]["Value"] == "PT_GNU_RELRO"]
+    if len(relro) != 1 or not 0 < relro[0]["FileSize"] <= relro[0]["MemSize"]:
+        sys.exit("HAP kernel has missing or invalid PT_GNU_RELRO")
+    start = relro[0]["VirtualAddress"]
+    end = start + relro[0]["FileSize"]
+    page_start = start & -page
+    page_end = (start + relro[0]["MemSize"] + page - 1) & -page
+    for p in loads:
+        if not p["Flags"]["RawFlags"] & 2:
+            continue
+        lo = max(page_start, p["VirtualAddress"])
+        hi = min(page_end, p["VirtualAddress"] + p["MemSize"])
+        if lo < hi and (lo < start or hi > end):
+            sys.exit(f"HAP kernel RELRO pages overlap writable data in [{lo:#x}, {hi:#x})")
+
 
 with zipfile.ZipFile(sys.argv[1]) as package:
     names = set(package.namelist())
@@ -281,6 +313,7 @@ with zipfile.ZipFile(sys.argv[1]) as package:
                   "libs/arm64-v8a/libuml_kernel_image.so"):
         if entry not in names:
             sys.exit(f"HAP is missing {entry}")
+    check_kernel_layout(package.read("libs/arm64-v8a/libuml_kernel_image.so"), sys.argv[2])
     manifest_entry = "resources/rawfile/provision/provision.json"
     if manifest_entry in names:
         manifest = json.loads(package.read(manifest_entry))
