@@ -81,6 +81,25 @@ esac
 
 # WeChat-focused build: no microG/Magisk provisioning and no branding keys.
 tools_config=${OHDROID_BRANDING_CONFIG:-}
+# Optional WeChat preinstall: OHDROID_WECHAT_APK is the base APK and
+# OHDROID_WECHAT_SPLITS is a colon-separated list of split APKs. Only the HAP
+# rawfile changes; the system disk and the data seed stay untouched.
+wechat_options=()
+wechat_inputs=()
+if [[ -n ${OHDROID_WECHAT_APK:-} ]]; then
+    [[ -f $OHDROID_WECHAT_APK ]] ||
+        { printf 'Missing WeChat APK: %s\n' "$OHDROID_WECHAT_APK" >&2; exit 1; }
+    wechat_options+=(--wechat-apk "$OHDROID_WECHAT_APK")
+    wechat_inputs+=("$OHDROID_WECHAT_APK")
+    if [[ -n ${OHDROID_WECHAT_SPLITS:-} ]]; then
+        IFS=: read -r -a wechat_splits <<< "$OHDROID_WECHAT_SPLITS"
+        for split in "${wechat_splits[@]}"; do
+            [[ -f $split ]] || { printf 'Missing WeChat split: %s\n' "$split" >&2; exit 1; }
+            wechat_options+=(--wechat-split "$split")
+            wechat_inputs+=("$split")
+        done
+    fi
+fi
 for file in "$archive" "$signing"; do
     [[ -f $file ]] || { printf 'Missing input: %s\n' "$file" >&2; exit 1; }
 done
@@ -108,13 +127,19 @@ stamp_input="$work/media-stamp.input"
         printf '%s %s\n' "$generator" \
             "$(sha256sum "$root/ohdroid/guest/android/$generator" | cut -d' ' -f1)"
     done
+    if [[ -n ${OHDROID_WECHAT_APK:-} ]]; then
+        sha256sum -- "${wechat_inputs[@]}" >> "$stamp_input"
+    fi
 } > "$stamp_input"
 if [[ ! -s $work/media/android-system.img || ! -s $work/media/android-cmdline.txt ||
       ! -s $work/media/android-initramfs ||
       ! -f $media_stamp ]] || ! cmp -s "$stamp_input" "$media_stamp"; then
     rm -rf -- "$work/media"
+    prepare_options=(--data-gib 4 --kernarium "$kernarium")
+    [[ -n $tools_config ]] && prepare_options+=(--tools-config "$tools_config")
+    prepare_options+=("${wechat_options[@]}")
     python3 -B "$root/ohdroid/guest/android/prepare-media.py" "$archive" "$work/media" \
-        --data-gib 4 --kernarium "$kernarium"
+        "${prepare_options[@]}"
     cp -- "$stamp_input" "$media_stamp"
 fi
 rm -f -- "$stamp_input"
@@ -218,11 +243,13 @@ fi
 
 printf '[ohdroid] stage 5/6: HAP sources\n'
 rm -rf -- "$work/stage"
+stage_provision=()
+[[ -d $work/media/provision ]] && stage_provision=("$work/media/provision")
 OHDROID_STAGE_SOURCE=${OHDROID_STAGE_SOURCE:-head} OHDROID_AOT_BINDING="$aot_binding" \
     OHDROID_SNAPSHOT_BASE="$snapshot_base" \
     bash "$root/ohdroid/scripts/stage.sh" "$work/stage" "$work/android-kernel/vmlinux" \
         "$worker" "$work/android-initramfs.cpio.gz" "$work/android-data-seed.img.gz" \
-        "$work/media/android-cmdline.txt" "$system_img"
+        "$work/media/android-cmdline.txt" "$system_img" "${stage_provision[@]}"
 
 printf '[ohdroid] stage 6/6: HAP\n'
 (cd "$work/stage/ohdroid" && "$ohpm_bin" install >/dev/null)
@@ -240,6 +267,8 @@ fi
 unzip -p "$hap" pack.info 2>/dev/null | grep -F 'com.yg.ohdroid' >/dev/null ||
     { printf 'HAP does not carry the Ohdroid bundle name\n' >&2; exit 1; }
 python3 -B - "$hap" <<'PY'
+import hashlib
+import json
 import sys
 import zipfile
 
@@ -248,10 +277,34 @@ with zipfile.ZipFile(sys.argv[1]) as package:
     for entry in ("resources/rawfile/android-system.img",
                   "resources/rawfile/android-data-seed.img.gz",
                   "resources/rawfile/uml-android-initramfs.cpio.gz",
-                  "libs/arm64-v8a/libuml_kernel_image.so",
-                  "libs/arm64-v8a/libuml_shell_worker.so"):
+                  "libs/arm64-v8a/libuml_shell_worker.so",
+                  "libs/arm64-v8a/libuml_kernel_image.so"):
         if entry not in names:
             sys.exit(f"HAP is missing {entry}")
+    manifest_entry = "resources/rawfile/provision/provision.json"
+    if manifest_entry in names:
+        manifest = json.loads(package.read(manifest_entry))
+        if manifest.get("schema") != 2 or not str(manifest.get("bundle", "")).startswith("ohdroid-"):
+            sys.exit("HAP provision manifest is malformed")
+        for app in manifest.get("apps", []):
+            if app.get("package") != "com.tencent.mm":
+                sys.exit(f"HAP provision has unexpected package {app.get('package')}")
+            files = [(app["apk"], app["sha256"])]
+            files += [(split["apk"], split["sha256"]) for split in app.get("splits", [])]
+            for name, expected in files:
+                entry = f"resources/rawfile/provision/{name}"
+                if entry not in names:
+                    sys.exit(f"HAP is missing {entry}")
+                digest = hashlib.sha256()
+                with package.open(entry) as stream:
+                    while True:
+                        block = stream.read(1 << 20)
+                        if not block:
+                            break
+                        digest.update(block)
+                if digest.hexdigest() != expected:
+                    sys.exit(f"HAP provision {name} sha256 mismatch")
+        print("OHDROID_PROVISION_CHECK=pass")
 print("OHDROID_PACKAGE_CHECK=pass")
 PY
 printf '[ohdroid] HAP %s\n' "$hap"

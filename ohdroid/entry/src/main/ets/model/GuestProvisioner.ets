@@ -1,24 +1,40 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Installs the APKs packaged under rawfile/provision on the first boot of a
-// data disk: microG Services and microG Companion, plus Magisk when root is
-// enabled. The install path streams the bundled APKs by descriptor.
+// data disk. Single APKs stream through the terminal's install descriptor;
+// a split set is staged to the App cache, checked against its manifest
+// SHA-256, pushed to the guest and committed through a PackageManager
+// install session. A launch failure is logged, never fatal to provisioning.
 import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { util } from '@kit.ArkTS';
 import terminal from 'libohdroid_terminal.so';
 
 const MANIFEST: string = 'provision/provision.json';
 const MARKER: string = '/data/local/tmp/.ohdroid-provision';
+const REMOTE_DIR: string = '/data/local/tmp/ohdroid-install';
 const RETRIES: number = 5;
 const RETRY_MS: number = 15000;
+const COPY_CHUNK: number = 1024 * 1024;
+const STAGE_SLOW_MS: number = 30000;
+
+interface ProvisionSplit {
+  apk: string;
+  sha256: string;
+}
 
 interface ProvisionApp {
   apk: string;
+  splits?: ProvisionSplit[];
   label: string;
   package: string;
   versionCode: number;
   sha256: string;
   root?: boolean;
+  launch?: boolean;
+  component?: string;
 }
 
 interface ProvisionManifest {
@@ -26,6 +42,12 @@ interface ProvisionManifest {
   bundle: string;
   apps: ProvisionApp[];
   grants: string[][];
+}
+
+interface StagedPart {
+  name: string;
+  remote: string;
+  size: number;
 }
 
 function message(error: Object): string {
@@ -79,9 +101,19 @@ export class GuestProvisioner {
     this.failed = false;
     this.installed = false;
     let problem = '';
+    hilog.info(0x0000, 'OhdroidProvision', 'start %{public}s', rootEnabled ? 'root' : 'clean');
     try {
-      const manifest = this.readManifest();
-      this.status = '正在检查系统组件…';
+      let manifest: ProvisionManifest;
+      try {
+        manifest = this.readManifest();
+      } catch (err) {
+        // No packaged manifest means a plain Ohdroid build: stay quiet.
+        hilog.info(0x0000, 'OhdroidProvision', 'no provision manifest, skip: %{public}s',
+          message(err as Object));
+        this.status = '';
+        return;
+      }
+      this.status = '正在检查预置应用…';
       for (let attempt = 0; attempt < RETRIES && generation === this.generation; ++attempt) {
         if (attempt > 0) {
           await this.sleep(RETRY_MS);
@@ -89,9 +121,9 @@ export class GuestProvisioner {
         }
         try {
           if (await this.run(manifest, generation, rootEnabled)) {
-            this.status = '系统组件已就绪';
+            this.status = '预置应用已就绪';
             this.installed = true;
-            hilog.info(0x0000, 'OhdroidProvision', 'system components are ready');
+            hilog.info(0x0000, 'OhdroidProvision', 'preinstalled apps are ready');
             return;
           }
           return;
@@ -102,12 +134,12 @@ export class GuestProvisioner {
             attempt + 1, problem);
         }
       }
-      throw new Error(problem || '系统组件安装超时');
+      throw new Error(problem || '预置应用安装超时');
     } catch (err) {
       if (generation !== this.generation) return;
       this.failed = true;
-      this.status = '系统组件安装失败';
-      hilog.error(0x0000, 'OhdroidProvision', 'cannot install system components: %{public}s',
+      this.status = '预置应用安装失败，可在 Android 中手动导入 APK';
+      hilog.error(0x0000, 'OhdroidProvision', 'cannot install preinstalled apps: %{public}s',
         message(err as Object));
     } finally {
       if (generation === this.generation) this.working = false;
@@ -119,9 +151,11 @@ export class GuestProvisioner {
     const bytes = this.context!.resourceManager.getRawFileContentSync(MANIFEST);
     const text = util.TextDecoder.create('utf-8').decodeToString(bytes);
     const manifest = JSON.parse(text) as ProvisionManifest;
+    // grants may be empty: normal permissions are granted at install time and
+    // runtime prompts stay with the user inside Android.
     if (manifest.schema !== 2 || manifest.bundle.length === 0 ||
-        manifest.apps.length === 0 || manifest.grants.length === 0) {
-      throw new Error('系统组件清单无效');
+        manifest.apps.length === 0) {
+      throw new Error('预置应用清单无效');
     }
     this.manifest = manifest;
     return manifest;
@@ -133,15 +167,59 @@ export class GuestProvisioner {
     const marker = (await terminal.adbShell(`cat ${MARKER} 2>/dev/null`)).trim();
     if (generation !== this.generation) return false;
     if (marker === wanted) {
+      hilog.info(0x0000, 'OhdroidProvision', 'marker exists, skip %{public}s', wanted);
       this.rootApplied = rootEnabled;
       return true;
     }
     for (const app of manifest.apps) {
       if (generation !== this.generation) return false;
       if (app.root && !rootEnabled) continue;
-      if (await this.installedVersion(app.package) >= app.versionCode) continue;
+      const installed = await this.installedVersion(app.package);
       if (generation !== this.generation) return false;
-      this.status = '正在安装系统组件…';
+      if (installed >= app.versionCode) {
+        if (installed > app.versionCode) {
+          hilog.info(0x0000, 'OhdroidProvision',
+            'installed version %{public}d is newer than provisioned %{public}d; skip',
+            installed, app.versionCode);
+        }
+        continue;
+      }
+      this.status = '正在安装预置应用…';
+      await this.install(app);
+      if (generation !== this.generation) return false;
+      hilog.info(0x0000, 'OhdroidProvision', 'install success %{public}s', app.package);
+    }
+    if (generation !== this.generation) return false;
+    if (manifest.grants.length > 0) {
+      this.status = '正在配置预置应用…';
+      for (const grant of manifest.grants) {
+        if (generation !== this.generation) return false;
+        if (grant.length !== 2) continue;
+        try {
+          await terminal.adbShell(`pm grant ${grant[0]} ${grant[1]}`);
+        } catch (err) {
+          // A permission the package does not declare on this release is not
+          // an install failure.
+          hilog.warn(0x0000, 'OhdroidProvision', 'grant %{public}s skipped: %{public}s',
+            grant[1], message(err as Object));
+        }
+      }
+    }
+    if (generation !== this.generation) return false;
+    for (const app of manifest.apps) {
+      if (generation !== this.generation) return false;
+      if (app.launch === true) await this.launch(app);
+    }
+    if (generation !== this.generation) return false;
+    await terminal.adbShell(`echo ${wanted} > ${MARKER}`);
+    if (generation !== this.generation) return false;
+    this.rootApplied = rootEnabled;
+    return true;
+  }
+
+  private async install(app: ProvisionApp): Promise<void> {
+    const splits = app.splits ?? [];
+    if (splits.length === 0) {
       const path = `provision/${app.apk}`;
       const descriptor = this.context!.resourceManager.getRawFdSync(path);
       try {
@@ -158,27 +236,210 @@ export class GuestProvisioner {
             path, message(err as Object));
         }
       }
-      hilog.info(0x0000, 'OhdroidProvision', 'installed %{public}s', app.package);
+      return;
     }
-    if (generation !== this.generation) return false;
-    this.status = '正在配置系统组件…';
-    for (const grant of manifest.grants) {
-      if (generation !== this.generation) return false;
-      if (grant.length !== 2) continue;
+    await this.installSplits(app, splits);
+  }
+
+  private async installSplits(app: ProvisionApp, splits: ProvisionSplit[]): Promise<void> {
+    const context = this.context!;
+    const dir = `${context.cacheDir}/ohdroid-install`;
+    this.clearDir(dir);
+    try {
+      fs.mkdirSync(dir);
+    } catch (err) {
+      // Already present from an earlier attempt.
+    }
+    try {
+      await terminal.adbShell(`rm -rf ${REMOTE_DIR} && mkdir -p ${REMOTE_DIR}`);
+    } catch (err) {
+      throw new Error(`无法准备安装目录：${message(err as Object)}`);
+    }
+    const sources: ProvisionSplit[] = [{ apk: app.apk, sha256: app.sha256 }, ...splits];
+    const parts: StagedPart[] = [];
+    try {
+      for (let index = 0; index < sources.length; ++index) {
+        const source = sources[index];
+        const name = index === 0 ? 'base.apk' : source.apk.substring(source.apk.lastIndexOf('/') + 1);
+        const local = `${dir}/${name}`;
+        const asset = `provision/${source.apk}`;
+        let actual = '';
+        try {
+          actual = this.stageRaw(asset, local);
+        } catch (err) {
+          const code = (err as BusinessError).code;
+          if (code === 28) {
+            hilog.error(0x0000, 'OhdroidProvision', 'cache full for %{public}s', asset);
+            throw new Error('宿主缓存空间不足，无法推送预置包');
+          }
+          throw new Error(`准备 ${source.apk} 失败：${message(err as Object)}`);
+        }
+        if (actual !== source.sha256) {
+          hilog.error(0x0000, 'OhdroidProvision',
+            'sha256 mismatch for %{public}s expected %{public}s got %{public}s',
+            asset, source.sha256, actual);
+          try {
+            fs.unlinkSync(local);
+          } catch (err) {
+            hilog.warn(0x0000, 'OhdroidProvision', 'cannot remove %{public}s: %{public}s',
+              local, message(err as Object));
+          }
+          throw new Error(`${source.apk} 校验失败`);
+        }
+        const size = fs.statSync(local).size;
+        const remote = `${REMOTE_DIR}/${name}`;
+        await terminal.adbPush(local, remote);
+        try {
+          fs.unlinkSync(local);
+        } catch (err) {
+          hilog.warn(0x0000, 'OhdroidProvision', 'cannot remove %{public}s: %{public}s',
+            local, message(err as Object));
+        }
+        parts.push({ name, remote, size });
+        hilog.info(0x0000, 'OhdroidProvision', 'staged %{public}s (%{public}s bytes)',
+          asset, String(size));
+      }
+      let total = 0;
+      for (const part of parts) total += part.size;
+      const created = await terminal.adbShell(`pm install-create -r -S ${total}`);
+      const found = created.match(/\[(\d+)\]/);
+      if (found === null) {
+        hilog.error(0x0000, 'OhdroidProvision', 'install-create: %{public}s', created.trim());
+        throw new Error(`install-create：${created.trim()}`);
+      }
+      const session = found[1];
+      let committed = false;
       try {
-        await terminal.adbShell(`pm grant ${grant[0]} ${grant[1]}`);
+        for (const part of parts) {
+          const written = await terminal.adbShell(
+            `pm install-write -S ${part.size} ${session} ${part.name} ${part.remote}`);
+          if (!written.includes('Success')) {
+            hilog.error(0x0000, 'OhdroidProvision', 'install-write %{public}s: %{public}s',
+              part.name, written.trim());
+            throw new Error(`install-write ${part.name}：${written.trim()}`);
+          }
+        }
+        const result = (await terminal.adbShell(`pm install-commit ${session}`)).trim();
+        if (!result.includes('Success')) {
+          hilog.error(0x0000, 'OhdroidProvision', 'install-commit: %{public}s', result);
+          throw new Error(`install-commit：${result}`);
+        }
+        committed = true;
+      } finally {
+        if (!committed) {
+          try {
+            await terminal.adbShell(`pm install-abandon ${session}`);
+          } catch (err) {
+            hilog.warn(0x0000, 'OhdroidProvision', 'install-abandon: %{public}s',
+              message(err as Object));
+          }
+        }
+      }
+    } finally {
+      try {
+        await terminal.adbShell(`rm -rf ${REMOTE_DIR}`);
       } catch (err) {
-        // A permission microG does not declare on this release is not an
-        // install failure; its self-check lists what it still lacks.
-        hilog.info(0x0000, 'OhdroidProvision', 'grant %{public}s skipped: %{public}s',
-          grant[1], message(err as Object));
+        hilog.warn(0x0000, 'OhdroidProvision', 'cannot clean %{public}s: %{public}s',
+          REMOTE_DIR, message(err as Object));
+      }
+      this.clearDir(dir);
+    }
+  }
+
+  private clearDir(path: string): void {
+    try {
+      const names = fs.listFileSync(path);
+      for (const name of names) {
+        try {
+          fs.unlinkSync(`${path}/${name}`);
+        } catch (err) {
+          hilog.warn(0x0000, 'OhdroidProvision', 'cannot remove %{public}s/%{public}s: %{public}s',
+            path, name, message(err as Object));
+        }
+      }
+      try {
+        fs.rmdirSync(path);
+      } catch (err) {
+        // Not empty or already gone; the next run clears it again.
+      }
+    } catch (err) {
+      // The directory has not been created yet.
+    }
+  }
+
+  // Copies a rawfile to a cache file and hashes the same bytes on the way,
+  // so a mismatch leaves no accepted copy behind.
+  private stageRaw(asset: string, target: string): string {
+    const manager = this.context!.resourceManager;
+    const raw = manager.getRawFdSync(asset);
+    const started = Date.now();
+    const md = cryptoFramework.createMd('SHA256');
+    const out = fs.openSync(target, fs.OpenMode.CREATE | fs.OpenMode.TRUNC |
+      fs.OpenMode.WRITE_ONLY);
+    try {
+      const buffer = new ArrayBuffer(COPY_CHUNK);
+      let position = raw.offset;
+      const end = raw.offset + raw.length;
+      while (position < end) {
+        const read = fs.readSync(raw.fd, buffer,
+          { offset: position, length: Math.min(buffer.byteLength, end - position) });
+        if (read <= 0) break;
+        const blob: cryptoFramework.DataBlob = { data: new Uint8Array(buffer, 0, read) };
+        md.updateSync(blob);
+        fs.writeSync(out.fd, buffer, { offset: 0, length: read });
+        position += read;
+      }
+      if (position < end) throw new Error(`读取 ${asset} 不完整`);
+      const digest = md.digestSync();
+      let hex = '';
+      for (let index = 0; index < digest.data.length; ++index) {
+        hex += digest.data[index].toString(16).padStart(2, '0');
+      }
+      return hex;
+    } finally {
+      try {
+        fs.closeSync(out);
+      } catch (err) {
+        hilog.warn(0x0000, 'OhdroidProvision', 'cannot close %{public}s: %{public}s',
+          target, message(err as Object));
+      }
+      try {
+        manager.closeRawFdSync(asset);
+      } catch (err) {
+        hilog.warn(0x0000, 'OhdroidProvision', 'cannot close %{public}s: %{public}s',
+          asset, message(err as Object));
+      }
+      const elapsed = Date.now() - started;
+      if (elapsed > STAGE_SLOW_MS) {
+        hilog.warn(0x0000, 'OhdroidProvision', 'stage %{public}s slow: %{public}d ms',
+          asset, elapsed);
       }
     }
-    if (generation !== this.generation) return false;
-    await terminal.adbShell(`echo ${wanted} > ${MARKER}`);
-    if (generation !== this.generation) return false;
-    this.rootApplied = rootEnabled;
-    return true;
+  }
+
+  private async launch(app: ProvisionApp): Promise<void> {
+    const tries: string[] = [
+      `monkey -p ${app.package} -c android.intent.category.LAUNCHER 1`,
+    ];
+    if (app.component !== undefined && app.component.length > 0) {
+      tries.push(`am start -n ${app.component}`);
+    }
+    for (const command of tries) {
+      try {
+        hilog.info(0x0000, 'OhdroidProvision', 'launch attempt %{public}s', command);
+        const output = await terminal.adbShell(
+          `${command} >/dev/null 2>&1; echo LAUNCHED=$?`);
+        if (output.includes('LAUNCHED=0')) {
+          hilog.info(0x0000, 'OhdroidProvision', 'launched %{public}s', app.package);
+          return;
+        }
+      } catch (err) {
+        hilog.warn(0x0000, 'OhdroidProvision', 'launch attempt failed: %{public}s',
+          message(err as Object));
+      }
+    }
+    hilog.warn(0x0000, 'OhdroidProvision',
+      'cannot auto-launch %{public}s; it can be opened manually', app.package);
   }
 
   private async installedVersion(packageName: string): Promise<number> {

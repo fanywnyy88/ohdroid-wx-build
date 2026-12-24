@@ -17,6 +17,7 @@ import terminal from 'libohdroid_terminal.so';
 import { BluetoothController } from './BluetoothController';
 import { foldRotationCommand } from './FoldDisplayRotation';
 import { GuestTools } from './GuestTools';
+import { GuestProvisioner } from './GuestProvisioner';
 import { readPhoneScreenArea, ScreenInsets } from './PhoneScreenArea';
 import { SettingsStore } from './SettingsStore';
 
@@ -241,6 +242,7 @@ export class SessionModel {
   // near the host's element size; tablets and 2in1 start at 2.0.
   displayScale: number = defaultDisplayScale();
   guestTools: GuestTools = new GuestTools();
+  provisioner: GuestProvisioner = new GuestProvisioner();
   // ADB over the network: the listener the Developer toggle opens for adb
   // clients, each of which is joined to the guest's adbd over vsock.
   adbOn: boolean = false;
@@ -387,6 +389,7 @@ export class SessionModel {
     this.context = context;
     this.refreshDisplayRotation();
     this.guestTools.attach(context);
+    this.provisioner.attach(context);
     this.appVersion = this.versionName();
     this.store.open(context);
     this.vcpus = clamp(this.store.number('vcpus', 6), 1, 16);
@@ -1738,7 +1741,7 @@ export class SessionModel {
       hilog.info(0x0000, 'Ohdroid', 'location feed started');
     } catch (err) {
       this.locationCallback = undefined;
-      this.locationNote = '无法开始定位：' + (err instanceof Error ? err.message : JSON.stringify(err));
+      this.locationNote = '无法开始定位：' + (err instanceof Error ? err.message : String(err));
       hilog.warn(0x0000, 'Ohdroid', 'cannot start location: %{public}s', JSON.stringify(err));
     }
   }
@@ -2182,6 +2185,11 @@ export class SessionModel {
           this.bootCompleted = true;
           hilog.info(0x0000, 'Ohdroid', 'guest reports boot completed');
           this.applyGuestDensity();
+          // First-boot APK provisioning runs once the guest services are up.
+          this.provisioner.ensure(this.rootEnabled).catch((err: Object) => {
+            hilog.warn(0x0000, 'OhdroidProvision', 'provisioning: %{public}s',
+              err instanceof Error ? err.message : String(err));
+          });
           // The frame may come after the report; present() finishes then.
           if (this.frameShown) this.finishBoot();
         }

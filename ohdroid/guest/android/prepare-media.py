@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -22,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[3]
 REVISION = ROOT / "kernel/mainline-6.18/kernarium.rev"
 GIB = 1024 ** 3
 MAGISK_PACKAGE = "com.topjohnwu.magisk"
+WECHAT_PACKAGE = "com.tencent.mm"
 FIXED_MEMBERS = {
     "release-manifest.json", "guest/partition-layout.json", "guest/system.img",
     "boot/kernel-command-line.txt", "support/fstab.uml",
@@ -230,7 +232,63 @@ def write_provision(output, root, magisk_apk, microg, pin, aapt2):
     return manifest
 
 
-def prepare(archive, output, capacity, kernarium, microg_apks, tools_config):
+def read_aapt2(tools_config):
+    override = os.environ.get("OHDROID_AAPT2")
+    if override:
+        aapt2 = shutil.which(override) or (override if Path(override).is_file() else None)
+    elif tools_config:
+        aapt2 = tools_from_config(tools_config)[0]
+    else:
+        aapt2 = shutil.which("aapt2")
+    require(aapt2, "aapt2 not found (set OHDROID_AAPT2 or install the Android SDK build-tools)")
+    result = subprocess.run([aapt2, "version"], text=True, capture_output=True)
+    require(result.returncode == 0 and result.stdout.strip(),
+            f"aapt2 version check failed: {result.stderr.strip() or result.stdout.strip()}")
+    return aapt2
+
+
+def write_wechat_provision(output, apk, aapt2, splits=()):
+    """Write the WeChat-only rawfile/provision set for the first boot."""
+    package, version = badging(aapt2, apk)
+    require(package == WECHAT_PACKAGE, f"WeChat APK reports package {package}")
+    names = [split.name for split in splits]
+    require(len(set(names)) == len(names), "duplicate WeChat split names")
+    require(all(name not in {"", "wechat.apk", "provision.json"} for name in names),
+            "reserved WeChat split name")
+    for split in splits:
+        split_package, _ = badging(aapt2, split)
+        require(split_package == WECHAT_PACKAGE,
+                f"{split.name} reports package {split_package}")
+    provision = output / "provision"
+    provision.mkdir()
+    shutil.copyfile(apk, provision / "wechat.apk")
+    for split in splits:
+        shutil.copyfile(split, provision / split.name)
+    split_entries = [{"apk": split.name, "sha256": digest(split)} for split in splits]
+    pieces = [apk, *splits]
+    bundle = "ohdroid-wechat-" + hashlib.sha256(
+        json.dumps([(path.name, digest(path)) for path in pieces]).encode()).hexdigest()[:32]
+    manifest = {
+        "schema": 2,
+        "bundle": bundle,
+        "apps": [{
+            "apk": "wechat.apk",
+            "splits": split_entries,
+            "label": "微信",
+            "package": package,
+            "versionCode": version,
+            "sha256": digest(apk),
+            "component": "com.tencent.mm/com.tencent.mm.ui.LauncherUI",
+            "launch": not os.environ.get("OHDROID_WECHAT_NO_LAUNCH"),
+        }],
+        "grants": [],
+    }
+    (provision / "provision.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest
+
+
+def prepare(archive, output, capacity, kernarium, microg_apks, tools_config,
+            wechat_apk=None, wechat_splits=()):
     require(not output.exists(), f"media output already exists: {output}")
     output.mkdir(parents=True)
     filename = extract_archive(archive, output)
@@ -272,9 +330,11 @@ def prepare(archive, output, capacity, kernarium, microg_apks, tools_config):
     (output / "android-system.img").chmod(0o444)
     (output / "boot/kernel-command-line.txt").rename(output / "android-cmdline.txt")
     prepare_data(output / "android-data.img", layout["data_disk"], sector, capacity)
+    if wechat_apk is not None:
+        write_wechat_provision(output, wechat_apk, read_aapt2(tools_config), wechat_splits)
     print(f"ANDROID_MEDIA_CHECK=pass release={manifest['release_id']} "
           f"build={android['build_number']} system={system['sha256']} "
-          f"ramdisk=stock data_gib={capacity} provision=0")
+          f"ramdisk=stock data_gib={capacity} provision={1 if wechat_apk is not None else 0}")
 
 
 def main():
@@ -285,10 +345,13 @@ def main():
     parser.add_argument("--kernarium", type=Path, required=True)
     parser.add_argument("--microg-apks", type=Path)
     parser.add_argument("--tools-config", type=Path)
+    parser.add_argument("--wechat-apk", type=Path)
+    parser.add_argument("--wechat-split", type=Path, action="append", default=[])
     args = parser.parse_args()
     try:
         prepare(args.archive, args.output, args.data_gib, args.kernarium,
-                args.microg_apks, args.tools_config)
+                args.microg_apks, args.tools_config,
+                args.wechat_apk, args.wechat_split)
     except (KeyError, ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
 
