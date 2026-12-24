@@ -137,9 +137,19 @@ if (( hostfs_imports )); then
     fragments+=("$line_dir/ohos-hostfs.config")
 fi
 cat "${fragments[@]}" > "$build/disk.config"
+# The OHOS UML link model adds its own --target=aarch64-unknown-linux-gnu to
+# CFLAGS_vmlinux; a --target given earlier is overridden by that one, so the
+# linker looks in a sysroot directory without the historical libutil/librt/
+# libpthread archives. Append the NDK target and sysroot after all arguments.
+uml_cc="$build/uml-ohos-cc.sh"
+cat > "$uml_cc" <<EOF
+#!/bin/sh
+exec "$ndk/llvm/bin/clang" "\$@" --target=aarch64-linux-ohos --sysroot="$ndk/sysroot"
+EOF
+chmod +x "$uml_cc"
 kbuild=(make -C "$linux_dir" "O=$build" ARCH=um SUBARCH=arm64 UML_HOST_OS=OHOS
     "UML_OHOS_SYSROOT=$ndk/sysroot" "LLVM=$ndk/llvm/bin/" "HOSTCC=${HOSTCC:-cc}"
-    "CC=$ndk/llvm/bin/clang --target=aarch64-linux-ohos --sysroot=$ndk/sysroot")
+    "CC=$uml_cc")
 "${kbuild[@]}" "KCONFIG_ALLCONFIG=$build/disk.config" allnoconfig
 if (( virtual_terminal )); then
     # VT is visible only under EXPERT. Enable it after resolving the normal
