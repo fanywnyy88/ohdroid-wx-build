@@ -859,7 +859,8 @@ void OhosCamera::Discover()
         // its capture to keep it so. The lossless path hands that turn to the
         // application, which the guest's static metadata cannot follow.
         OH_CameraDevice_GetCameraOrientation(&entry.device, &entry.orientation);
-        OH_CameraDevice_GetSensorPixelArraySize(&entry.device, &entry.arrayWidth, &entry.arrayHeight);
+        // OH_CameraDevice_GetSensorPixelArraySize is not declared by this SDK
+        // (6.1.0.818); the array extent is only used by the log below.
         if (!ReadFormats(entry.device, entry.position, manager_, entry.videoFormats, entry.stillSizes)) {
             OH_LOG_Print(LOG_APP, LOG_WARN, 0, Tag,
                 "camera_skipped index=%{public}u previews=%{public}u stills=%{public}u", index,
