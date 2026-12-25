@@ -174,8 +174,14 @@ static int seal_relro(const struct image_file *file, struct load_page *pages)
         return ENOEXEC;
     /* LLD includes page padding in p_memsz. Only the file bytes are RELRO data. */
     const uintptr_t data_end = r->p_vaddr + r->p_filesz;
-    const uintptr_t first_page = page_start(file, r->p_vaddr);
+    uintptr_t first_page = page_start(file, r->p_vaddr);
     const uintptr_t last_page = page_end(file, r->p_vaddr + r->p_memsz);
+    /* RELRO may begin inside a page whose earlier bytes belong to ordinary
+     * writable data (ld.lld places .data.rel.ro mid-page). Sealing that page
+     * would make those bytes read-only, so leave the partial first page
+     * writable and seal only pages that lie wholly in the RELRO range. */
+    if (first_page < r->p_vaddr)
+        first_page += file->page_size;
     for (size_t i = 0; i < file->header->e_phnum; ++i) {
         const Elf64_Phdr *p = &file->segments[i];
         if (p->p_type != PT_LOAD || !(p->p_flags & PF_W) || p->p_memsz == 0)
