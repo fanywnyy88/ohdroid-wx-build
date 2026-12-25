@@ -152,7 +152,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build-work/ohdroid/worker-build
-          key: worker-${{ hashFiles('runtime/**', 'ohdroid/scripts/**', 'kernel/**') }}
+          key: worker-aot-v1-${{ hashFiles('runtime/**', 'ohdroid/scripts/**', 'kernel/**') }}
 
       - name: Locate aapt2
         if: ${{ env.WECHAT_APK_URL != '' }}
@@ -188,6 +188,7 @@ jobs:
           export OHDROID_ANDROID_IMAGE=upstream
           export OHDROID_UNSIGNED=1
           export OHDROID_STAGE_SOURCE=tree
+          export OHDROID_AOT_ARTIFACT="$AOT"
           mkdir -p "$WORK/ohdroid/graphics"
           ln -sfn "$WORK/graphics/prefix" "$WORK/ohdroid/graphics/prefix"
           export OHDROID_SKIP_GRAPHICS=1
@@ -207,7 +208,7 @@ jobs:
           mkdir -p out
           find "$WORK/ohdroid/stage" -name '*.hap' -print -exec cp {} out/ \; 2>/dev/null || true
           if [[ -f out/entry-default-unsigned.hap ]]; then
-            mv out/entry-default-unsigned.hap out/Whdroid-1.0.15-wh-elf4-unsigned.hap
+            mv out/entry-default-unsigned.hap out/Whdroid-1.0.15-wh-elf5-unsigned.hap
           fi
           ls -la out || true
 
