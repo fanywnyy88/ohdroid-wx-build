@@ -217,12 +217,8 @@ static int map_pages(int fd, const struct image_file *file, const struct load_pa
         void *start = (void *)(bias + file->first + i * file->page_size);
         const size_t length = (end - i) * file->page_size;
         if (exec) {
-            void *mapped = mmap(start, length, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED,
-                fd, (off_t)pages[i].file_offset);
-            if (mapped == MAP_FAILED)
-                mapped = mmap(start, length, PROT_READ, MAP_PRIVATE | MAP_FIXED,
-                    fd, (off_t)pages[i].file_offset);
-            if (mapped == MAP_FAILED)
+            if (mmap(start, length, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED,
+                fd, (off_t)pages[i].file_offset) == MAP_FAILED)
                 return 2000 + errno;
         } else if (mprotect(start, length, finalize ? PROT_READ : PROT_READ | PROT_WRITE) < 0) {
             return 3000 + errno;
