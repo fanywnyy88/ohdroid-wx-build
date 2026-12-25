@@ -28,6 +28,12 @@ typedef int (*uml_ohos_elf_resolve)(void *context, const char *name, uintptr_t *
 int uml_ohos_elf_load(int fd, void *window, size_t length,
     uml_ohos_elf_resolve resolve, void *context, struct uml_ohos_elf_image *image);
 
+/*
+ * Return the page-aligned address of the first PT_LOAD segment of an
+ * immutable AArch64 ET_DYN file. Returns zero or a positive errno.
+ */
+int uml_ohos_elf_first_load(int fd, uintptr_t *first);
+
 #ifdef __cplusplus
 }
 #endif

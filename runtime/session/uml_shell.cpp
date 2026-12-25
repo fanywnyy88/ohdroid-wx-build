@@ -388,8 +388,18 @@ int run(const uml_ohos_shell_args &args, uml_ohos_shell_result &result)
     const auto memory = args.guest_memory_bytes;
     if (memory == 0 || memory % GuestMemoryGranularity != 0)
         return EINVAL;
+    // The kernel image is linked with its first PT_LOAD a page above the
+    // address the geometry names (the arm64 text offset). The window must
+    // begin at the ELF's first segment; the loader rejects a window that
+    // starts below it with ENOMEM. Keep the geometry's address as the floor
+    // so a kernel linked at the old address keeps its previous window.
+    uintptr_t image_start = DARWIN_UML_NATIVE_ADDRESS_START;
+    if (const int error = uml_ohos_elf_first_load(args.kernel_fd, &image_start))
+        return error;
+    if (image_start < DARWIN_UML_NATIVE_ADDRESS_START)
+        image_start = DARWIN_UML_NATIVE_ADDRESS_START;
     const auto layout = uml::runtime::DeviceNativeKernelGeometry::derive_at(
-        memory, DARWIN_UML_NATIVE_ADDRESS_START);
+        memory, image_start);
     if (!layout.valid)
         return EINVAL;
     // The session may choose its vCPU count at start; an absent value keeps

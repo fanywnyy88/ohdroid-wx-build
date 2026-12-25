@@ -443,6 +443,50 @@ static int install_image(int fd, struct image_file *file, uintptr_t start, size_
     return error;
 }
 
+int uml_ohos_elf_first_load(int fd, uintptr_t *first)
+{
+    if (first == NULL)
+        return EINVAL;
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || (page & (page - 1)))
+        return EINVAL;
+    Elf64_Ehdr header;
+    const ssize_t header_read = pread(fd, &header, sizeof(header), 0);
+    if (header_read < 0)
+        return errno;
+    if ((size_t)header_read != sizeof(header))
+        return EIO;
+    if (memcmp(header.e_ident, ELFMAG, SELFMAG) != 0 ||
+        header.e_ident[EI_CLASS] != ELFCLASS64 || header.e_ident[EI_DATA] != ELFDATA2LSB ||
+        header.e_ident[EI_VERSION] != EV_CURRENT || header.e_version != EV_CURRENT ||
+        header.e_machine != EM_AARCH64 || header.e_type != ET_DYN ||
+        header.e_phentsize != sizeof(Elf64_Phdr) || header.e_phnum == 0 ||
+        header.e_phnum == PN_XNUM || header.e_phoff % _Alignof(Elf64_Phdr) != 0 ||
+        header.e_phoff > INT64_MAX - header.e_phnum * sizeof(Elf64_Phdr))
+        return ENOEXEC;
+    uintptr_t lowest = UINTPTR_MAX;
+    for (size_t index = 0; index < header.e_phnum; ++index) {
+        Elf64_Phdr segment;
+        const off_t offset = (off_t)(header.e_phoff + index * sizeof(segment));
+        const ssize_t read_count = pread(fd, &segment, sizeof(segment), offset);
+        if (read_count < 0)
+            return errno;
+        if ((size_t)read_count != sizeof(segment))
+            return EIO;
+        if (segment.p_type != PT_LOAD || segment.p_memsz == 0)
+            continue;
+        if (segment.p_memsz > UINTPTR_MAX - segment.p_vaddr)
+            return ENOEXEC;
+        const uintptr_t start = (uintptr_t)segment.p_vaddr & ~((uintptr_t)page - 1);
+        if (start < lowest)
+            lowest = start;
+    }
+    if (lowest == UINTPTR_MAX)
+        return ENOEXEC;
+    *first = lowest;
+    return 0;
+}
+
 int uml_ohos_elf_load(int fd, void *window, size_t length,
     uml_ohos_elf_resolve resolve, void *context, struct uml_ohos_elf_image *image)
 {
