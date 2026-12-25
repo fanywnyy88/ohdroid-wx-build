@@ -206,6 +206,9 @@ jobs:
         run: |
           mkdir -p out
           find "$WORK/ohdroid/stage" -name '*.hap' -print -exec cp {} out/ \; 2>/dev/null || true
+          if [[ -f out/entry-default-unsigned.hap ]]; then
+            mv out/entry-default-unsigned.hap out/Whdroid-1.0.15-wh-elf2-unsigned.hap
+          fi
           ls -la out || true
 
       - name: Upload artifact

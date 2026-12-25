@@ -236,11 +236,23 @@ int resolve(void *context, const char *name, std::uintptr_t *address)
     return 0;
 }
 
+void *map_kernel_window(uintptr_t start, size_t length)
+{
+    void *base = MAP_FAILED;
+#ifdef MAP_FIXED_NOREPLACE
+    base = mmap(reinterpret_cast<void *>(start), length, PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+#endif
+    if (base == MAP_FAILED)
+        base = mmap(reinterpret_cast<void *>(start), length, PROT_NONE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return base;
+}
+
 struct Window {
     explicit Window(const uml::runtime::NativeKernelLayout &layout)
         : length(layout.window_end - layout.window_start),
-          base(mmap(reinterpret_cast<void *>(layout.window_start), length, PROT_NONE,
-              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)) {}
+          base(map_kernel_window(layout.window_start, length)) {}
 
     std::size_t length;
     void *base;

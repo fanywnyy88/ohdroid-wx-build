@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.yg.ohdroid",
     "vendor": "yg",
-    "versionCode": 1000015,
-    "versionName": "1.0.15-wh",
+    "versionCode": 1000016,
+    "versionName": "1.0.15-wh-elf2",
     "icon": "$media:ohdroid_icon",
     "label": "$string:app_name"
   }

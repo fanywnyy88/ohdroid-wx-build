@@ -211,11 +211,15 @@ static int map_pages(int fd, const struct image_file *file, const struct load_pa
         void *start = (void *)(bias + file->first + i * file->page_size);
         const size_t length = (end - i) * file->page_size;
         if (exec) {
-            if (mmap(start, length, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED,
-                fd, (off_t)pages[i].file_offset) == MAP_FAILED)
-                return errno;
+            void *mapped = mmap(start, length, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED,
+                fd, (off_t)pages[i].file_offset);
+            if (mapped == MAP_FAILED)
+                mapped = mmap(start, length, PROT_READ, MAP_PRIVATE | MAP_FIXED,
+                    fd, (off_t)pages[i].file_offset);
+            if (mapped == MAP_FAILED)
+                return 2000 + errno;
         } else if (mprotect(start, length, finalize ? PROT_READ : PROT_READ | PROT_WRITE) < 0) {
-            return errno;
+            return 3000 + errno;
         }
     }
     return 0;
@@ -417,12 +421,14 @@ static int install_image(int fd, struct image_file *file, uintptr_t start, size_
     if (error != 0)
         return error;
     const size_t span = file->end - file->first;
-    if (span > length || start < file->first)
-        return ENOMEM;
+    if (span > length)
+        return 1001;
+    if (start < file->first)
+        return 1002;
     const uintptr_t bias = start - file->first;
     struct load_page *pages = calloc(span / file->page_size, sizeof(*pages));
     if (pages == NULL)
-        return ENOMEM;
+        return 1003;
     error = plan_pages(file, pages);
     if (error == 0)
         error = seal_relro(file, pages);
@@ -502,9 +508,20 @@ int uml_ohos_elf_load(int fd, void *window, size_t length,
     if (!S_ISREG(status.st_mode) || status.st_size < (off_t)sizeof(Elf64_Ehdr) ||
         (uintmax_t)status.st_size > PTRDIFF_MAX)
         return ENOEXEC;
-    const void *data = mmap(NULL, status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (data == MAP_FAILED)
-        return errno;
+    void *data = malloc((size_t)status.st_size);
+    if (data == NULL)
+        return 1004;
+    for (size_t done = 0; done < (size_t)status.st_size;) {
+        const ssize_t read_count = pread(fd, (char *)data + done,
+            (size_t)status.st_size - done, (off_t)done);
+        if (read_count < 0 && errno == EINTR)
+            continue;
+        if (read_count <= 0) {
+            free(data);
+            return read_count < 0 ? 1005 : 1006;
+        }
+        done += (size_t)read_count;
+    }
     struct image_file file = {
         .data = data,
         .size = status.st_size,
@@ -512,6 +529,6 @@ int uml_ohos_elf_load(int fd, void *window, size_t length,
         .page_size = page,
     };
     const int error = install_image(fd, &file, start, length, resolve, context, image);
-    munmap((void *)data, file.size);
+    free(data);
     return error;
 }
