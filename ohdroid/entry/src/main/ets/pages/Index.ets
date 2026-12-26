@@ -67,6 +67,7 @@ struct Index {
   @State private lockPassword: string = '';
   @State private lockConfirm: string = '';
   @State private lockError: string = '';
+  @State private bootLogTail: string = '';
   @State private consoleOpen: boolean = false;
   @State private viewHeight: number = 0;
   // Settings are written inside SessionModel's methods, which the sheet's
@@ -119,6 +120,7 @@ struct Index {
   aboutToAppear(): void {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     if (context !== undefined) this.model.attach(context);
+    this.bootLogTail = this.model.lastBootLog;
     this.savedAccessPassword = this.model.accessPassword();
     this.hasAccessPassword = this.savedAccessPassword.length > 0;
     this.surface.onGeometry = (id: string, width: number, height: number) => {
@@ -478,6 +480,23 @@ struct Index {
         Text(this.lockError)
           .fontSize(13)
           .fontColor('#FF8A8A')
+      }
+      if (this.bootLogTail.length > 0) {
+        Scroll() {
+          Text(this.bootLogTail)
+            .fontSize(10)
+            .fontFamily('monospace')
+            .fontColor(Theme.secondary)
+            .textAlign(TextAlign.Start)
+            .width('100%')
+        }
+        .width('90%')
+        .constraintSize({ maxWidth: 360 })
+        .height(180)
+        .padding(10)
+        .backgroundColor(Theme.raised)
+        .borderRadius(12)
+        .scrollBar(BarState.Auto)
       }
       Button(this.hasAccessPassword ? '进入' : '设置并进入')
         .width('78%')

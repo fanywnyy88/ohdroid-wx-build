@@ -220,6 +220,8 @@ export class SessionModel {
   provision: number = -1;
   elapsed: number = 0;
   consoleText: string = '';
+  lastBootLog: string = '';
+  private lastBootLogSave: number = 0;
   errorText: string = '';
   started: boolean = false;
   frameShown: boolean = false;
@@ -419,22 +421,53 @@ export class SessionModel {
   }
 
   private showPreviousCrash(context: common.UIAbilityContext): void {
+    let crash = '';
+    let tail = '';
     try {
       const path = `${context.cacheDir}/uml-crash.txt`;
-      const report = fs.readTextSync(path);
+      crash = fs.readTextSync(path);
       fs.unlinkSync(path);
-      if (report.length === 0) return;
-      setTimeout(() => {
-        promptAction.showDialog({
-          title: '上次运行异常',
-          message: report,
-          buttons: [{ text: '好', color: '#FFFFFF' }],
-        }).catch((err: Object) => {
-          hilog.warn(0x0000, 'Ohdroid', 'crash report dialog: %{public}s', String(err));
-        });
-      }, 400);
     } catch (err) {
-      // No crash record from the previous run.
+      // No signal record from the previous run.
+    }
+    try {
+      const path = `${context.filesDir}/uml-last-console.txt`;
+      tail = fs.readTextSync(path);
+      fs.unlinkSync(path);
+    } catch (err) {
+      // No console record from the previous run.
+    }
+    if (tail.length > 2400) tail = tail.slice(tail.length - 2400);
+    const report = crash.length > 0 ? `${crash}\n--- 上次控制台末尾 ---\n${tail}` : tail;
+    if (report.length === 0) return;
+    this.lastBootLog = report.length > 1500 ? report.slice(report.length - 1500) : report;
+    setTimeout(() => {
+      promptAction.showDialog({
+        title: crash.length > 0 ? '上次运行异常' : '上次启动日志',
+        message: report,
+        buttons: [{ text: '好', color: '#FFFFFF' }],
+      }).catch((err: Object) => {
+        hilog.warn(0x0000, 'Ohdroid', 'crash report dialog: %{public}s', String(err));
+      });
+    }, 400);
+  }
+
+  private saveBootLog(): void {
+    const context = this.context;
+    if (context === undefined) return;
+    const now = Date.now();
+    if (now - this.lastBootLogSave < 300) return;
+    this.lastBootLogSave = now;
+    try {
+      const file = fs.openSync(`${context.filesDir}/uml-last-console.txt`,
+        fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(file.fd, this.buffer.slice(-4000));
+      } finally {
+        fs.closeSync(file);
+      }
+    } catch (err) {
+      // Logging must never disturb the boot.
     }
   }
 
@@ -2228,6 +2261,7 @@ export class SessionModel {
       this.buffer = this.buffer.slice(this.buffer.length - MAX_LOG_CHARS);
     }
     if (this.consoleVisible) this.consoleText = this.buffer;
+    this.saveBootLog();
   }
 
   private mirror(text: string): void {
