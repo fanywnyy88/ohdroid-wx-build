@@ -253,19 +253,7 @@ static unsigned long CompatHwcap(unsigned index)
     return 0;
 #else
     const auto *caps = uml::ohos::a64_host_capabilities();
-    if (!caps)
-        return 0;
-    const auto words = uml::cpu::arm64::detail::guest_compat_hwcaps(*caps);
-    /* Experiment: hide the optional 32-bit crypto extensions so BoringSSL's
-     * 32-bit self-test selects its portable implementations. The decode
-     * profile stays unchanged, so code that executes these instructions
-     * unconditionally (the 32-bit linker's crc32cw) still decodes them. */
-    constexpr unsigned long hidden = 0x1fUL; /* HWCAP2 AES, PMULL, SHA1, SHA2, CRC32 */
-    static std::atomic_bool traced{false};
-    if (!traced.exchange(true, std::memory_order_relaxed))
-        a32Trace("compat hwcap=%lx hwcap2=%lx advertised2=%lx\n",
-            words[0], words[1], words[1] & ~hidden);
-    return index == 0 ? words[0] : words[1] & ~hidden;
+    return caps ? uml::cpu::arm64::detail::guest_compat_hwcaps(*caps)[index] : 0;
 #endif
 }
 

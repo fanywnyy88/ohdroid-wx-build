@@ -417,18 +417,18 @@ static int relocate(const struct image_file *file, uintptr_t bias,
 }
 
 static int install_image(int fd, struct image_file *file, uintptr_t start, size_t length,
-    uml_ohos_elf_resolve resolve, void *context, struct uml_ohos_elf_image *image)
+    uintptr_t bias, uml_ohos_elf_resolve resolve, void *context, struct uml_ohos_elf_image *image)
 {
     int error = read_segments(file);
     if (error != 0)
         return error;
     const size_t span = file->end - file->first;
-    if (span > length)
+    if (file->end > UINTPTR_MAX - bias)
         return 1001;
-    // The kernel image may start a page above the window's link address.
-    // It is a relocatable ET_DYN: load it at the window base with a wrapped
-    // bias so its link addresses land where the kernel expects them.
-    const uintptr_t bias = start - file->first;
+    const uintptr_t image_start = bias + file->first;
+    const uintptr_t image_end = bias + file->end;
+    if (image_start < start || image_end < image_start || image_end - start > length)
+        return 1001;
     struct load_page *pages = calloc(span / file->page_size, sizeof(*pages));
     if (pages == NULL)
         return 1003;
@@ -447,7 +447,7 @@ static int install_image(int fd, struct image_file *file, uintptr_t start, size_
     if (error == 0) {
         image->load_bias = bias;
         image->entry = file->header->e_entry != 0 ? bias + file->header->e_entry : 0;
-        image->length = span;
+        image->length = image_end - start;
     }
     return error;
 }
@@ -496,7 +496,7 @@ int uml_ohos_elf_first_load(int fd, uintptr_t *first)
     return 0;
 }
 
-int uml_ohos_elf_load(int fd, void *window, size_t length,
+int uml_ohos_elf_load(int fd, void *window, size_t length, uintptr_t bias,
     uml_ohos_elf_resolve resolve, void *context, struct uml_ohos_elf_image *image)
 {
     const long page = sysconf(_SC_PAGESIZE);
@@ -531,7 +531,7 @@ int uml_ohos_elf_load(int fd, void *window, size_t length,
         .header = data,
         .page_size = page,
     };
-    const int error = install_image(fd, &file, start, length, resolve, context, image);
+    const int error = install_image(fd, &file, start, length, bias, resolve, context, image);
     free(data);
     return error;
 }

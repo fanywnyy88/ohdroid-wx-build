@@ -25,7 +25,7 @@ typedef int (*uml_ohos_elf_resolve)(void *context, const char *name, uintptr_t *
  * A successful load with no ELF entry returns entry == 0. The caller owns the
  * reservation and fd throughout. Returns zero or a positive errno.
  */
-int uml_ohos_elf_load(int fd, void *window, size_t length,
+int uml_ohos_elf_load(int fd, void *window, size_t length, uintptr_t bias,
     uml_ohos_elf_resolve resolve, void *context, struct uml_ohos_elf_image *image);
 
 /*

@@ -563,7 +563,8 @@ int run(const uml_ohos_shell_args &args, uml_ohos_shell_result &result)
         return errno;
     uml_ohos_elf_image image{};
     uml_ohos_set_worker_stage("elf-load");
-    const int load = uml_ohos_elf_load(args.kernel_fd, window.base, window.length, resolve, &resolver, &image);
+    const int load = uml_ohos_elf_load(args.kernel_fd, window.base, window.length,
+        layout.load_bias, resolve, &resolver, &image);
     result.resolved_imports = resolver.count;
     if (load)
         return load;
