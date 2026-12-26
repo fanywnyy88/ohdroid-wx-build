@@ -19,6 +19,8 @@ const RETRIES: number = 5;
 const RETRY_MS: number = 15000;
 const COPY_CHUNK: number = 1024 * 1024;
 const STAGE_SLOW_MS: number = 30000;
+// dex2oat of a large app can stay quiet for longer than a plain shell command.
+const COMPILE_IDLE_MS: number = 20 * 60 * 1000;
 
 interface ProvisionSplit {
   apk: string;
@@ -35,6 +37,7 @@ interface ProvisionApp {
   root?: boolean;
   launch?: boolean;
   component?: string;
+  compile?: string;
 }
 
 interface ProvisionManifest {
@@ -204,6 +207,11 @@ export class GuestProvisioner {
             grant[1], message(err as Object));
         }
       }
+    }
+    if (generation !== this.generation) return false;
+    for (const app of manifest.apps) {
+      if (generation !== this.generation) return false;
+      await this.precompile(app);
     }
     if (generation !== this.generation) return false;
     for (const app of manifest.apps) {
@@ -414,6 +422,25 @@ export class GuestProvisioner {
         hilog.warn(0x0000, 'OhdroidProvision', 'stage %{public}s slow: %{public}d ms',
           asset, elapsed);
       }
+    }
+  }
+
+  // Compiles the provisioned package ahead of its first launch. The shell
+  // call carries its own idle budget because dex2oat may stay quiet for far
+  // longer than an ordinary adb shell command.
+  private async precompile(app: ProvisionApp): Promise<void> {
+    const filter = app.compile;
+    if (filter === undefined || filter.length === 0) return;
+    this.status = '正在预编译预置应用…';
+    try {
+      const output = await terminal.adbShell(
+        `cmd package compile -m ${filter} -f --user 0 ${app.package} 2>&1`,
+        COMPILE_IDLE_MS);
+      hilog.info(0x0000, 'OhdroidProvision', 'precompile %{public}s: %{public}s',
+        app.package, output.trim());
+    } catch (err) {
+      hilog.warn(0x0000, 'OhdroidProvision', 'precompile %{public}s skipped: %{public}s',
+        app.package, message(err as Object));
     }
   }
 

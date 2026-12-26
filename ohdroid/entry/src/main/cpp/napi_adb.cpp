@@ -619,6 +619,7 @@ struct Work {
     std::uint64_t offset = 0;
     std::uint64_t length = 0;
     int error = 0;
+    int idleMs = 0;
     napi_async_work work = nullptr;
     napi_deferred deferred = nullptr;
 };
@@ -671,7 +672,8 @@ int RunWork(Work &work)
         return error;
     switch (work.kind) {
     case Kind::Shell:
-        return adb.Shell(work.first, work.output);
+        return adb.Shell(work.first, work.output,
+            work.idleMs > 0 ? work.idleMs : ShellIdleMs);
     case Kind::List: {
         std::vector<Entry> entries;
         error = adb.List(work.first, entries);
@@ -800,6 +802,11 @@ napi_value Start(napi_env env, napi_callback_info info)
             delete work;
             return ErrorText(env, "guest adb: empty path or command");
         }
+    }
+    if (kind == Kind::Shell && argc >= 2) {
+        std::int64_t idle = 0;
+        if (napi_get_value_int64(env, argv[1], &idle) == napi_ok && idle > 0)
+            work->idleMs = idle > 1800000 ? 1800000 : static_cast<int>(idle);
     }
     napi_value promise{};
     if (napi_create_promise(env, &work->deferred, &promise) != napi_ok) {

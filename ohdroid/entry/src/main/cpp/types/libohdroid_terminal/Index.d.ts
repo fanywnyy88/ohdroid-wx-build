@@ -45,7 +45,7 @@ export const getenvNumber: (name: string) => number;
 // runs. The list is one entry per line: mode, size, mtime and name, tab
 // separated. Push and pull take App-sandbox paths and resolve to the bytes
 // moved; install pushes an APK and runs pm install -r.
-export const adbShell: (command: string) => Promise<string>;
+export const adbShell: (command: string, idleMs?: number) => Promise<string>;
 export const adbList: (path: string) => Promise<string>;
 export const adbPush: (local: string, remote: string) => Promise<number>;
 export const adbPull: (remote: string, local: string) => Promise<number>;

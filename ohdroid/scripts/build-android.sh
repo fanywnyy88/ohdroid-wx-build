@@ -31,6 +31,8 @@
 #   OHDROID_SKIP_KERNEL set to 1 to reuse WORK_ROOT/android-kernel
 #   OHDROID_SKIP_GRAPHICS set to 1 to reuse WORK_ROOT/graphics/prefix
 #   OHDROID_SKIP_WORKER set to 1 to reuse WORK_ROOT/worker-build/worker
+#   OHDROID_TRIM         wechat: trim the prepared system disk with
+#                       guest/android/trim-<profile>.json before staging
 #
 # Ohdroid builds only the gadget worker. The image runs 32-bit user code in
 # early-init, and the AArch64 JIT backend does not provide the AArch32 path.
@@ -127,6 +129,12 @@ stamp_input="$work/media-stamp.input"
         printf '%s %s\n' "$generator" \
             "$(sha256sum "$root/ohdroid/guest/android/$generator" | cut -d' ' -f1)"
     done
+    if [[ -n ${OHDROID_TRIM:-} ]]; then
+        for generator in prepare-trim.py "trim-${OHDROID_TRIM}.json"; do
+            printf '%s %s\n' "$generator" \
+                "$(sha256sum "$root/ohdroid/guest/android/$generator" | cut -d' ' -f1)"
+        done
+    fi
     if [[ -n ${OHDROID_WECHAT_APK:-} ]]; then
         sha256sum -- "${wechat_inputs[@]}" >> "$stamp_input"
     fi
@@ -140,6 +148,18 @@ if [[ ! -s $work/media/android-system.img || ! -s $work/media/android-cmdline.tx
     prepare_options+=("${wechat_options[@]}")
     python3 -B "$root/ohdroid/guest/android/prepare-media.py" "$archive" "$work/media" \
         "${prepare_options[@]}"
+    if [[ -n ${OHDROID_TRIM:-} ]]; then
+        trim_python=(python3)
+        if [[ $(id -u) -ne 0 ]]; then
+            command -v sudo >/dev/null || { printf 'OHDROID_TRIM needs root or passwordless sudo\n' >&2; exit 1; }
+            trim_python=(sudo -n -- python3)
+        fi
+        trim_aapt2=()
+        [[ -n ${OHDROID_AAPT2:-} ]] && trim_aapt2=(--aapt2 "$OHDROID_AAPT2")
+        "${trim_python[@]}" -B "$root/ohdroid/guest/android/prepare-trim.py" \
+            --profile "$root/ohdroid/guest/android/trim-${OHDROID_TRIM}.json" \
+            --kernarium "$kernarium" "${trim_aapt2[@]}" "$work/media"
+    fi
     cp -- "$stamp_input" "$media_stamp"
 fi
 rm -f -- "$stamp_input"
@@ -177,7 +197,7 @@ contract="$work/android-kernel/vmlinux.contract"
 # Enforce the Android product choices the upstream accepted kernel is built
 # with. The later OHOS adjustments are the Wi-Fi transport (absent) and the
 # host devices implemented by the worker.
-for option in ANDROID_BINDER_IPC ANDROID_BINDERFS EROFS_FS SECURITY_SELINUX \
+for option in ANDROID_BINDER_IPC ANDROID_BINDERFS BRIDGE BRIDGE_NETFILTER EROFS_FS SECURITY_SELINUX \
     CGROUP_V1_ATTACH_SYS_NICE CPUSETS_V1 BLK_CGROUP BLK_DEV_WRITE_MOUNTED \
     VIRTIO_VSOCKETS SND_VIRTIO VIRTIO_VIDEO DRM_VIRTIO_GPU_STANDARD_FORMATS DMABUF_HEAPS \
     FUSE_PASSTHROUGH_ANDROID CGROUP_BPF PSI ZRAM WLAN CFG80211 VIRT_WIFI \

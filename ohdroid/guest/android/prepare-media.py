@@ -269,19 +269,23 @@ def write_wechat_provision(output, apk, aapt2, splits=()):
     pieces = [apk, *splits]
     bundle = "ohdroid-wechat-" + hashlib.sha256(
         json.dumps([(path.name, digest(path)) for path in pieces]).encode()).hexdigest()[:32]
+    compile_filter = os.environ.get("OHDROID_WECHAT_COMPILE", "speed").strip()
+    app_entry = {
+        "apk": "wechat.apk",
+        "splits": split_entries,
+        "label": "微信",
+        "package": package,
+        "versionCode": version,
+        "sha256": digest(apk),
+        "component": "com.tencent.mm/com.tencent.mm.ui.LauncherUI",
+        "launch": not os.environ.get("OHDROID_WECHAT_NO_LAUNCH"),
+    }
+    if compile_filter:
+        app_entry["compile"] = compile_filter
     manifest = {
         "schema": 2,
         "bundle": bundle,
-        "apps": [{
-            "apk": "wechat.apk",
-            "splits": split_entries,
-            "label": "微信",
-            "package": package,
-            "versionCode": version,
-            "sha256": digest(apk),
-            "component": "com.tencent.mm/com.tencent.mm.ui.LauncherUI",
-            "launch": not os.environ.get("OHDROID_WECHAT_NO_LAUNCH"),
-        }],
+        "apps": [app_entry],
         "grants": [],
     }
     (provision / "provision.json").write_text(json.dumps(manifest, indent=2) + "\n")
