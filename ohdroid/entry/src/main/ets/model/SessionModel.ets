@@ -423,12 +423,20 @@ export class SessionModel {
   private showPreviousCrash(context: common.UIAbilityContext): void {
     let crash = '';
     let tail = '';
+    let a32 = '';
     try {
       const path = `${context.cacheDir}/uml-crash.txt`;
       crash = fs.readTextSync(path);
       fs.unlinkSync(path);
     } catch (err) {
       // No signal record from the previous run.
+    }
+    try {
+      const path = `${context.cacheDir}/uml-a32-trace.txt`;
+      a32 = fs.readTextSync(path);
+      fs.unlinkSync(path);
+    } catch (err) {
+      // No AArch32 record from the previous run.
     }
     try {
       const path = `${context.filesDir}/uml-last-console.txt`;
@@ -438,7 +446,13 @@ export class SessionModel {
       // No console record from the previous run.
     }
     if (tail.length > 2400) tail = tail.slice(tail.length - 2400);
-    const report = crash.length > 0 ? `${crash}\n--- 上次控制台末尾 ---\n${tail}` : tail;
+    let report = crash;
+    if (a32.length > 0) {
+      report += `${report.length > 0 ? '\n' : ''}--- AArch32 轨迹 ---\n${a32}`;
+    }
+    if (tail.length > 0) {
+      report += `${report.length > 0 ? '\n' : ''}--- 上次控制台末尾 ---\n${tail}`;
+    }
     if (report.length === 0) return;
     this.lastBootLog = report.length > 1500 ? report.slice(report.length - 1500) : report;
     setTimeout(() => {
@@ -456,7 +470,7 @@ export class SessionModel {
     const context = this.context;
     if (context === undefined) return;
     const now = Date.now();
-    if (now - this.lastBootLogSave < 300) return;
+    if (now - this.lastBootLogSave < 80) return;
     this.lastBootLogSave = now;
     try {
       const file = fs.openSync(`${context.filesDir}/uml-last-console.txt`,

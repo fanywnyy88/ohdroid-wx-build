@@ -454,9 +454,12 @@ void watch_console(uml::ohos::SessionState &session)
         session.request_stop();
 }
 
+extern "C" void uml_ohos_enable_a32_trace(const char *cache_dir);
+
 int run(const uml_ohos_shell_args &args, uml_ohos_shell_result &result)
 {
     uml_ohos_set_worker_stage("boot-arguments");
+    uml_ohos_enable_a32_trace(args.cache_dir);
     const uml_ohos_shell_diagnostics diagnostics = args.diagnostics ? *args.diagnostics : uml_ohos_shell_diagnostics{};
     uml::ohos::BootDiskArguments disks;
     if (const int error = uml::ohos::BuildBootDiskArguments(args.disk_path, args.readonly_disk_path,

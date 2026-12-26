@@ -16,8 +16,13 @@
 #include "uml_darwin_cpu.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdarg>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace {
 
@@ -32,6 +37,41 @@ constexpr std::uint32_t Mode32 = 0x00000010;
 constexpr int SoftwareStep = 0x32;
 constexpr std::size_t DispatchBudget = 64 * 1024;
 constexpr bool TopByteIgnore = UML_OHOS_ARM64_TBI;
+
+namespace {
+
+std::atomic_int a32TraceLines{0};
+std::atomic_flag a32TraceLock = ATOMIC_FLAG_INIT;
+char a32TracePath[512];
+
+/* Bounded, crash-durable record of the first AArch32 entries and exits.
+ * Written beside uml-crash.txt so the ArkTS side can show it on the next
+ * launch even when the worker is killed before the console is persisted. */
+void a32Trace(const char *format, ...) noexcept
+{
+    if (a32TracePath[0] == '\0')
+        return;
+    if (a32TraceLines.fetch_add(1, std::memory_order_relaxed) >= 600)
+        return;
+    while (a32TraceLock.test_and_set(std::memory_order_acquire)) {}
+    const int fd = open(a32TracePath, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd >= 0) {
+        char line[384];
+        va_list args;
+        va_start(args, format);
+        const int length = std::vsnprintf(line, sizeof(line), format, args);
+        va_end(args);
+        if (length > 0) {
+            const std::size_t count = static_cast<std::size_t>(length) < sizeof(line) ?
+                static_cast<std::size_t>(length) : sizeof(line) - 1;
+            (void)write(fd, line, count);
+        }
+        close(fd);
+    }
+    a32TraceLock.clear(std::memory_order_release);
+}
+
+} // namespace
 
 // The upstream PACGA lowering reads the task key just before its deferred FP image.
 static_assert(offsetof(darwin_uml_guest_fp_registers, vectors) == 0);
@@ -122,6 +162,13 @@ int report_exit(darwin_uml_guest_registers &regs, const uml::cpu::ExecutionResul
 
 } // namespace
 
+extern "C" void uml_ohos_enable_a32_trace(const char *cache_dir)
+{
+    if (cache_dir == nullptr || cache_dir[0] != '/')
+        return;
+    std::snprintf(a32TracePath, sizeof(a32TracePath), "%s/uml-a32-trace.txt", cache_dir);
+}
+
 extern "C" int darwin_uml_enter_guest(void *registers, void *fp_registers,
     unsigned long fp_size, unsigned long generation, unsigned long *tls)
 {
@@ -142,8 +189,17 @@ extern "C" int darwin_uml_enter_guest(void *registers, void *fp_registers,
         return DARWIN_UML_EVENT_FATAL;
 #else
         namespace a32 = uml::runtime::aarch32;
-        if (!a32::entry_is_valid(regs))
+        if (!a32::entry_is_valid(regs)) {
+            a32Trace("invalid pc=%08x pstate=%08x svcr=%u tls=%08x\n",
+                static_cast<unsigned>(regs.pc), static_cast<unsigned>(regs.pstate),
+                static_cast<unsigned>(regs.svcr), static_cast<unsigned>(*tls));
             return DARWIN_UML_EVENT_FATAL;
+        }
+        a32Trace("enter pc=%08x pstate=%08x x0=%08x x1=%08x sp=%08x lr=%08x tls=%08x\n",
+            static_cast<unsigned>(regs.pc), static_cast<unsigned>(regs.pstate),
+            static_cast<unsigned>(regs.x[0]), static_cast<unsigned>(regs.x[1]),
+            static_cast<unsigned>(regs.sp), static_cast<unsigned>(regs.lr),
+            static_cast<unsigned>(*tls));
         auto &cpu = state->registers;
         a32::load_a32_cpu(cpu, regs, fp, *tls, uml::cpu::arm64::fpcr_writable_mask_for(*caps));
         uml::cpu::ExecutionRequest request{.cpu = cpu, .memory = state->memory,
@@ -153,7 +209,12 @@ extern "C" int darwin_uml_enter_guest(void *registers, void *fp_registers,
         const auto result = state->engine->run_aarch32(request);
         uml::cpu::arm64::restore_native_fp_environment(cpu);
         a32::save_a32_cpu(cpu, regs, fp, *tls);
-        return a32::exit_event(regs, cpu, result, session->stop.load(std::memory_order_acquire));
+        const int event = a32::exit_event(regs, cpu, result, session->stop.load(std::memory_order_acquire));
+        a32Trace("exit event=%d reason=%d pc=%08x x0=%08x x1=%08x fault=%08x\n",
+            event, static_cast<int>(result.reason), static_cast<unsigned>(regs.pc),
+            static_cast<unsigned>(regs.x[0]), static_cast<unsigned>(regs.x[1]),
+            static_cast<unsigned>(result.fault.address));
+        return event;
 #endif
     }
     if (regs.pc == DARWIN_UML_SIGRETURN_TRAMPOLINE) {
@@ -192,7 +253,19 @@ static unsigned long CompatHwcap(unsigned index)
     return 0;
 #else
     const auto *caps = uml::ohos::a64_host_capabilities();
-    return caps ? uml::cpu::arm64::detail::guest_compat_hwcaps(*caps)[index] : 0;
+    if (!caps)
+        return 0;
+    const auto words = uml::cpu::arm64::detail::guest_compat_hwcaps(*caps);
+    /* Experiment: hide the optional 32-bit crypto extensions so BoringSSL's
+     * 32-bit self-test selects its portable implementations. The decode
+     * profile stays unchanged, so code that executes these instructions
+     * unconditionally (the 32-bit linker's crc32cw) still decodes them. */
+    constexpr unsigned long hidden = 0x1fUL; /* HWCAP2 AES, PMULL, SHA1, SHA2, CRC32 */
+    static std::atomic_bool traced{false};
+    if (!traced.exchange(true, std::memory_order_relaxed))
+        a32Trace("compat hwcap=%lx hwcap2=%lx advertised2=%lx\n",
+            words[0], words[1], words[1] & ~hidden);
+    return index == 0 ? words[0] : words[1] & ~hidden;
 #endif
 }
 
