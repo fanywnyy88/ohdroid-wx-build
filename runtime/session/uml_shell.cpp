@@ -162,7 +162,7 @@ void kernel_crash_handler(int number, siginfo_t *info, void *context)
         crash_write(fd, "signal=0x");
         crash_hex(fd, static_cast<uintptr_t>(number));
         crash_write(fd, "\naddr=0x");
-        crash_hex(fd, static_cast<uintptr_t>(info != nullptr ? info->si_addr : nullptr));
+        crash_hex(fd, info != nullptr ? reinterpret_cast<uintptr_t>(info->si_addr) : 0U);
         uintptr_t pc = 0;
         if (context != nullptr) {
             const auto *ucontext = static_cast<const ucontext_t *>(context);
