@@ -45,9 +45,25 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends \
             build-essential cmake ninja-build pkg-config bison flex m4 cpio \
             xz-utils zstd lz4 rsync file bc libssl-dev libelf-dev libncurses-dev \
-            gettext autoconf automake libtool libgl1-mesa-dev python3-pip unzip zip fdisk dwarves erofs-utils
+            gettext autoconf automake libtool libgl1-mesa-dev python3-pip unzip zip fdisk dwarves \
+            liblz4-dev libzstd-dev uuid-dev
           python3 -m pip install --break-system-packages --quiet meson mako pyelftools
           meson --version; ninja --version
+
+      - name: Build erofs-utils
+        run: |
+          cd "$WORK"
+          curl -fL --retry 3 -o erofs-utils.tar.gz \
+            https://github.com/erofs/erofs-utils/archive/refs/tags/v1.8.9.tar.gz
+          tar xzf erofs-utils.tar.gz
+          cd erofs-utils-1.8.9
+          ./autogen.sh
+          ./configure --prefix="$WORK/erofs" --enable-multithreading
+          make -j"$(nproc)"
+          make install
+          echo "$WORK/erofs/bin" >> "$GITHUB_PATH"
+          "$WORK/erofs/bin/fsck.erofs" --help | grep -q -- '--xattrs'
+          "$WORK/erofs/bin/mkfs.erofs" --version
 
       - name: Setup OHOS SDK
         uses: ErBWs/setup-ohos@v2
