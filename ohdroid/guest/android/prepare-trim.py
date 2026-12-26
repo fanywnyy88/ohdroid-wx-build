@@ -119,16 +119,12 @@ def trim_partition(name, image, profile, aapt2, work):
             removed.append(relative)
     removed = sorted(set(removed))
     if removed:
-        original_size = image.stat().st_size
         rebuilt = work / (name + ".trimmed")
         identity = json.dumps(profile, sort_keys=True)
         fs_uuid = uuid.uuid5(uuid.NAMESPACE_URL,
                              f"ohdroid-trim/{name}/{digest(image)}/{identity}")
         subprocess.run(["mkfs.erofs", "-T1230768000", "-U", str(fs_uuid), "-zzstd,15", "-C16384",
                         str(rebuilt), str(tree)], check=True)
-        require(rebuilt.stat().st_size <= original_size,
-                f"trimmed {name} partition outgrew its space")
-        subprocess.run(["truncate", "-s", str(original_size), str(rebuilt)], check=True)
         rebuilt.replace(image)
         subprocess.run(["fsck.erofs", str(image)], check=True)
     shutil.rmtree(tree)

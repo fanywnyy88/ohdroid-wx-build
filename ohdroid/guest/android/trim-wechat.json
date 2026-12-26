@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "name": "wechat",
-  "partitions": ["system", "system_ext", "product"],
-  "comment": "WeChat-only userland: drop user-facing apps that are not needed to boot, render, install packages or run WeChat (including its WebView).",
+  "partitions": ["product", "system_ext"],
+  "comment": "WeChat-only userland: drop user-facing apps from product and system_ext. system.img stays untouched because the AOT release identity binds its digest.",
   "remove_packages": [
     "org.lineageos.setupwizard",
     "com.android.setupwizard",
