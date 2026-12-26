@@ -4,7 +4,7 @@
 // home screen edits. The page owns the surface controller and the UI sheets;
 // this model owns everything the session does with the runtime.
 import { abilityAccessCtrl, bundleManager, common, Permissions } from '@kit.AbilityKit';
-import { display, window } from '@kit.ArkUI';
+import { display, promptAction, window } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import statfs from '@ohos.file.statvfs';
@@ -392,6 +392,7 @@ export class SessionModel {
     this.provisioner.attach(context);
     this.appVersion = this.versionName();
     this.store.open(context);
+    this.showPreviousCrash(context);
     this.vcpus = clamp(this.store.number('vcpus', 6), 1, 16);
     this.memoryGiB = clamp(this.store.number('memory_gib', 4), 2, 8);
     const data = this.store.number('data_gib', 8);
@@ -415,6 +416,26 @@ export class SessionModel {
       this.systemPrepared = false;
     }
     this.refreshSnapshots();
+  }
+
+  private showPreviousCrash(context: common.UIAbilityContext): void {
+    try {
+      const path = `${context.cacheDir}/uml-crash.txt`;
+      const report = fs.readTextSync(path);
+      fs.unlinkSync(path);
+      if (report.length === 0) return;
+      setTimeout(() => {
+        promptAction.showDialog({
+          title: '上次运行异常',
+          message: report,
+          buttons: [{ text: '好', color: '#FFFFFF' }],
+        }).catch((err: Object) => {
+          hilog.warn(0x0000, 'Ohdroid', 'crash report dialog: %{public}s', String(err));
+        });
+      }, 400);
+    } catch (err) {
+      // No crash record from the previous run.
+    }
   }
 
   beginPolling(): void {

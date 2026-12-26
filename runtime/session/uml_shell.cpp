@@ -33,6 +33,7 @@
 // The worker thread's progress marker (session_state.cpp); the exit report
 // prints it so an error names the step that returned it.
 extern "C" void uml_ohos_set_worker_stage(const char *stage) noexcept;
+extern "C" const char *uml_ohos_worker_stage(void) noexcept;
 #ifdef UML_OHOS_X86_ACCOUNTING
 #include "cpu/x86_64/code_page_registry.hpp"
 #include "memory/mmu/frame_accounting.hpp"
@@ -77,6 +78,7 @@ extern "C" void uml_ohos_set_worker_stage(const char *stage) noexcept;
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -87,6 +89,8 @@ extern "C" void uml_ohos_set_worker_stage(const char *stage) noexcept;
 #include <functional>
 #include <new>
 #include <poll.h>
+#include <signal.h>
+#include <ucontext.h>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -109,6 +113,70 @@ static_assert(ShellLayout.window_end == 0xca000b000UL && DesktopLayout.window_en
  * derived for the requested size; the geometry's own validity decides
  * whether the size fits the native envelope. */
 constexpr std::uint64_t GuestMemoryGranularity = 1UL << 20;
+
+struct KernelCrashCapture {
+    char path[256];
+    volatile sig_atomic_t active{};
+};
+KernelCrashCapture kernelCrashCapture;
+
+void crash_write(int fd, const char *text)
+{
+    size_t length = 0;
+    while (text[length] != '\0')
+        ++length;
+    size_t offset = 0;
+    while (offset < length) {
+        const ssize_t written = write(fd, text + offset, length - offset);
+        if (written <= 0)
+            break;
+        offset += static_cast<size_t>(written);
+    }
+}
+
+void crash_hex(int fd, uintptr_t value)
+{
+    static const char digits[] = "0123456789abcdef";
+    char buffer[2 * sizeof(uintptr_t)];
+    size_t index = sizeof(buffer);
+    do {
+        buffer[--index] = digits[value & 15U];
+        value >>= 4;
+    } while (value != 0);
+    size_t offset = index;
+    while (offset < sizeof(buffer)) {
+        const ssize_t written = write(fd, buffer + offset, sizeof(buffer) - offset);
+        if (written <= 0)
+            break;
+        offset += static_cast<size_t>(written);
+    }
+}
+
+void kernel_crash_handler(int number, siginfo_t *info, void *context)
+{
+    if (kernelCrashCapture.active == 0)
+        _exit(128 + number);
+    kernelCrashCapture.active = 0;
+    const int fd = open(kernelCrashCapture.path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        crash_write(fd, "signal=0x");
+        crash_hex(fd, static_cast<uintptr_t>(number));
+        crash_write(fd, "\naddr=0x");
+        crash_hex(fd, static_cast<uintptr_t>(info != nullptr ? info->si_addr : nullptr));
+        uintptr_t pc = 0;
+        if (context != nullptr) {
+            const auto *ucontext = static_cast<const ucontext_t *>(context);
+            pc = static_cast<uintptr_t>(ucontext->uc_mcontext.pc);
+        }
+        crash_write(fd, "\npc=0x");
+        crash_hex(fd, pc);
+        crash_write(fd, "\nstage=");
+        crash_write(fd, uml_ohos_worker_stage());
+        crash_write(fd, "\n");
+        close(fd);
+    }
+    _exit(128 + number);
+}
 
 #ifdef UML_OHOS_VIRTIO_VSOCK
 struct ControlRelay {
@@ -812,9 +880,38 @@ int run(const uml_ohos_shell_args &args, uml_ohos_shell_result &result)
     const auto registrations_before = uml::cpu::x86_64::registration_totals().registrations;
     const auto writes_before = uml::memory::FrameAccounting::diagnostics().kernel_frame_writes;
 #endif
+    static const int capture_signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+    std::array<struct sigaction, std::size(capture_signals)> previous_capture{};
+    bool capture_armed = false;
+    const int capture_length = std::snprintf(kernelCrashCapture.path,
+        sizeof(kernelCrashCapture.path), "%s/uml-crash.txt", args.cache_dir);
+    if (capture_length > 0 &&
+        static_cast<size_t>(capture_length) < sizeof(kernelCrashCapture.path)) {
+        size_t installed = 0;
+        for (; installed < std::size(capture_signals); ++installed) {
+            struct sigaction action{};
+            action.sa_sigaction = kernel_crash_handler;
+            sigemptyset(&action.sa_mask);
+            action.sa_flags = SA_SIGINFO;
+            if (sigaction(capture_signals[installed], &action, &previous_capture[installed]) != 0)
+                break;
+        }
+        if (installed == std::size(capture_signals)) {
+            kernelCrashCapture.active = 1;
+            capture_armed = true;
+        } else {
+            for (size_t index = 0; index < installed; ++index)
+                sigaction(capture_signals[index], &previous_capture[index], nullptr);
+        }
+    }
     uml_ohos_set_worker_stage("kernel-entry");
     result.entry_result = entry(static_cast<int>(argv.size() - 1), argv.data(), envp);
     result.shutdown_kind = session.shutdown_kind.load(std::memory_order_acquire);
+    if (capture_armed) {
+        kernelCrashCapture.active = 0;
+        for (size_t index = 0; index < std::size(capture_signals); ++index)
+            sigaction(capture_signals[index], &previous_capture[index], nullptr);
+    }
     session.request_stop();
     watcher.join();
 #ifdef UML_OHOS_X86_ACCOUNTING
