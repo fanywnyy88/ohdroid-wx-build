@@ -152,7 +152,7 @@ if [[ ! -s $work/media/android-system.img || ! -s $work/media/android-cmdline.tx
         trim_python=(python3)
         if [[ $(id -u) -ne 0 ]]; then
             command -v sudo >/dev/null || { printf 'OHDROID_TRIM needs root or passwordless sudo\n' >&2; exit 1; }
-            trim_python=(sudo -n -- python3)
+            trim_python=(sudo -n -- env "PATH=$PATH" python3)
         fi
         trim_aapt2=()
         [[ -n ${OHDROID_AAPT2:-} ]] && trim_aapt2=(--aapt2 "$OHDROID_AAPT2")
