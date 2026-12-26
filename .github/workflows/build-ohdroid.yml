@@ -63,7 +63,7 @@ jobs:
           make -j"$(nproc)"
           make install
           echo "$WORK/erofs/bin" >> "$GITHUB_PATH"
-          "$WORK/erofs/bin/fsck.erofs" --help | grep -q -- '--xattrs'
+          "$WORK/erofs/bin/fsck.erofs" --help 2>&1 | grep -q -- '--xattrs'
           "$WORK/erofs/bin/mkfs.erofs" --version
 
       - name: Setup OHOS SDK
