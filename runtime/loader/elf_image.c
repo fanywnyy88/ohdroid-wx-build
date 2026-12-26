@@ -425,8 +425,9 @@ static int install_image(int fd, struct image_file *file, uintptr_t start, size_
     const size_t span = file->end - file->first;
     if (span > length)
         return 1001;
-    if (start < file->first)
-        return 1002;
+    // The kernel image may start a page above the window's link address.
+    // It is a relocatable ET_DYN: load it at the window base with a wrapped
+    // bias so its link addresses land where the kernel expects them.
     const uintptr_t bias = start - file->first;
     struct load_page *pages = calloc(span / file->page_size, sizeof(*pages));
     if (pages == NULL)
