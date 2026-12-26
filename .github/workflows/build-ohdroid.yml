@@ -52,6 +52,7 @@ jobs:
 
       - name: Build erofs-utils
         run: |
+          mkdir -p "$WORK"
           cd "$WORK"
           curl -fL --retry 3 -o erofs-utils.tar.gz \
             https://github.com/erofs/erofs-utils/archive/refs/tags/v1.8.9.tar.gz
