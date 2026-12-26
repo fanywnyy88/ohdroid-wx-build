@@ -89,13 +89,17 @@ def trim_partition(name, image, profile, aapt2, work):
     subprocess.run(["fsck.erofs", f"--extract={tree}", "--preserve", "--xattrs", str(image)],
                    check=True)
     removed = []
+    seen = []
     for relative in APP_DIRS:
         root = tree / relative
         if not root.is_dir():
             continue
         for apk in sorted(root.rglob("*.apk")):
             package = badging_package(aapt2, apk)
-            if package is None or package not in profile["remove_packages"]:
+            if package is None:
+                continue
+            seen.append(package)
+            if package not in profile["remove_packages"]:
                 continue
             if protected(package, profile):
                 continue
@@ -128,7 +132,7 @@ def trim_partition(name, image, profile, aapt2, work):
         rebuilt.replace(image)
         subprocess.run(["fsck.erofs", str(image)], check=True)
     shutil.rmtree(tree)
-    return removed
+    return removed, sorted(set(seen))
 
 
 def prepare(profile_path, media, kernarium, aapt2_arg):
@@ -157,9 +161,11 @@ def prepare(profile_path, media, kernarium, aapt2_arg):
         for part in disk["partitions"]:
             if part["name"] not in profile["partitions"]:
                 continue
-            for entry in trim_partition(part["name"], images / (part["name"] + ".img"),
-                                        profile, aapt2, work):
+            partition_removed, seen = trim_partition(
+                part["name"], images / (part["name"] + ".img"), profile, aapt2, work)
+            for entry in partition_removed:
                 removed.append(f"{part['name']}:{entry}")
+            print(f"OHDROID_TRIM_SCAN {part['name']} count={len(seen)} packages={','.join(seen)}")
         if not removed:
             print("OHDROID_TRIM=empty removed=0 (no profile package matched)")
             return

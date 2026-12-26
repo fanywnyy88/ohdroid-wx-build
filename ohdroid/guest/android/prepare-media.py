@@ -24,6 +24,22 @@ REVISION = ROOT / "kernel/mainline-6.18/kernarium.rev"
 GIB = 1024 ** 3
 MAGISK_PACKAGE = "com.topjohnwu.magisk"
 WECHAT_PACKAGE = "com.tencent.mm"
+# Optional user-facing packages disabled for a WeChat-only boot. None are
+# uninstalled: `pm disable-user --user 0` can be undone in Android and absent
+# packages only log a warning. The list is applied once, after the installs.
+WECHAT_DISABLE_DEFAULT = ",".join((
+    "org.lineageos.setupwizard", "com.android.setupwizard",
+    "org.lineageos.jelly", "org.lineageos.etar", "org.lineageos.aperture",
+    "org.lineageos.snap", "org.lineageos.twelve", "org.lineageos.recorder",
+    "org.lineageos.audiofx", "org.lineageos.updater",
+    "com.android.browser", "com.android.chrome", "org.chromium.chrome",
+    "com.android.calendar", "com.android.camera2", "com.android.contacts",
+    "com.android.dialer", "com.android.messaging", "com.android.deskclock",
+    "com.android.soundrecorder", "com.android.music", "com.android.gallery3d",
+    "com.android.email", "com.android.quicksearchbox", "com.android.fmradio",
+    "com.android.dreams.basic", "com.android.dreams.phototable",
+    "com.android.wallpaper.livepicker",
+))
 FIXED_MEMBERS = {
     "release-manifest.json", "guest/partition-layout.json", "guest/system.img",
     "boot/kernel-command-line.txt", "support/fstab.uml",
@@ -270,6 +286,8 @@ def write_wechat_provision(output, apk, aapt2, splits=()):
     bundle = "ohdroid-wechat-" + hashlib.sha256(
         json.dumps([(path.name, digest(path)) for path in pieces]).encode()).hexdigest()[:32]
     compile_filter = os.environ.get("OHDROID_WECHAT_COMPILE", "speed").strip()
+    disable = [name.strip() for name in os.environ.get(
+        "OHDROID_WECHAT_DISABLE", WECHAT_DISABLE_DEFAULT).split(",") if name.strip()]
     app_entry = {
         "apk": "wechat.apk",
         "splits": split_entries,
@@ -287,6 +305,7 @@ def write_wechat_provision(output, apk, aapt2, splits=()):
         "bundle": bundle,
         "apps": [app_entry],
         "grants": [],
+        "disable": disable,
     }
     (provision / "provision.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest

@@ -45,6 +45,7 @@ interface ProvisionManifest {
   bundle: string;
   apps: ProvisionApp[];
   grants: string[][];
+  disable?: string[];
 }
 
 interface StagedPart {
@@ -205,6 +206,22 @@ export class GuestProvisioner {
           // an install failure.
           hilog.warn(0x0000, 'OhdroidProvision', 'grant %{public}s skipped: %{public}s',
             grant[1], message(err as Object));
+        }
+      }
+    }
+    if (generation !== this.generation) return false;
+    const disable = manifest.disable ?? [];
+    if (disable.length > 0) {
+      this.status = '正在裁剪无关预置应用…';
+      for (const name of disable) {
+        if (generation !== this.generation) return false;
+        try {
+          const output = await terminal.adbShell(`pm disable-user --user 0 ${name}`);
+          hilog.info(0x0000, 'OhdroidProvision', 'disable %{public}s: %{public}s',
+            name, output.trim());
+        } catch (err) {
+          hilog.info(0x0000, 'OhdroidProvision', 'disable %{public}s skipped: %{public}s',
+            name, message(err as Object));
         }
       }
     }
