@@ -128,6 +128,10 @@ export class GuestProvisioner {
             this.status = '预置应用已就绪';
             this.installed = true;
             hilog.info(0x0000, 'OhdroidProvision', 'preinstalled apps are ready');
+            // Show the ready pill briefly, then give the whole window back.
+            setTimeout(() => {
+              if (generation === this.generation) this.installed = false;
+            }, 6000);
             return;
           }
           return;

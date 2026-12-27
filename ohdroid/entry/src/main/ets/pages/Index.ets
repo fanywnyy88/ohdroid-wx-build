@@ -19,6 +19,7 @@ import { ConsoleSheet } from '../components/ConsoleSheet';
 import { AboutSheet } from '../components/AboutSheet';
 import { SnapshotsSheet } from '../components/SnapshotsSheet';
 import { StatsPill } from '../components/StatsPill';
+import { GuestProvisioner } from '../model/GuestProvisioner';
 import { NoticeCard, Theme } from '../components/ProductUI';
 
 class DesktopSurface extends XComponentController {
@@ -397,6 +398,7 @@ struct Index {
           StatsPill({ model: this.model })
         }
         CameraNotice({ model: this.model })
+        ProvisionBanner({ provisioner: this.model.provisioner })
       } else {
         EndView({
           model: this.model,
@@ -858,5 +860,30 @@ struct CameraNotice {
       .margin({ top: this.model.statsOn ? 58 : 16 })
       .hitTestBehavior(HitTestMode.Transparent)
     }
+  }
+}
+
+// Provisioning runs in the background once Android has booted. This pill is
+// the only place its progress is visible; it never takes touches away from
+// the guest.
+@Component
+struct ProvisionBanner {
+  @ObjectLink provisioner: GuestProvisioner;
+
+  build() {
+    Stack({ alignContent: Alignment.Bottom }) {
+      if (this.provisioner.working || this.provisioner.failed || this.provisioner.installed) {
+        Text(this.provisioner.status.length > 0 ? this.provisioner.status : '正在准备预置应用…')
+          .fontSize(14)
+          .fontColor('#FFFFFF')
+          .padding({ left: 16, right: 16, top: 10, bottom: 10 })
+          .backgroundColor('#D9222222')
+          .borderRadius(20)
+          .margin({ bottom: 108 })
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .hitTestBehavior(HitTestMode.None)
   }
 }
