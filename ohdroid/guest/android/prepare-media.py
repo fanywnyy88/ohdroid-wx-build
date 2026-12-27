@@ -283,11 +283,13 @@ def write_wechat_provision(output, apk, aapt2, splits=()):
         shutil.copyfile(split, provision / split.name)
     split_entries = [{"apk": split.name, "sha256": digest(split)} for split in splits]
     pieces = [apk, *splits]
-    bundle = "ohdroid-wechat-" + hashlib.sha256(
-        json.dumps([(path.name, digest(path)) for path in pieces]).encode()).hexdigest()[:32]
     compile_filter = os.environ.get("OHDROID_WECHAT_COMPILE", "speed").strip()
     disable = [name.strip() for name in os.environ.get(
         "OHDROID_WECHAT_DISABLE", WECHAT_DISABLE_DEFAULT).split(",") if name.strip()]
+    # The provisioning marker covers the whole recipe, not only the APK bytes:
+    # changing the compile filter or the disable list re-runs provisioning once.
+    bundle = "ohdroid-wechat-" + hashlib.sha256(
+        json.dumps([[(path.name, digest(path)) for path in pieces], compile_filter, disable]).encode()).hexdigest()[:32]
     app_entry = {
         "apk": "wechat.apk",
         "splits": split_entries,
