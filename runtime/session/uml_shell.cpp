@@ -790,6 +790,9 @@ int run(const uml_ohos_shell_args &args, uml_ohos_shell_result &result)
     // starting; the binder debug messages otherwise fill the console and evict
     // the boot logs the app exports for diagnosis.
     char binder_debug[] = "binder.debug_mask=0";
+    // lmkd needs /proc/pressure; keep PSI enabled explicitly in case the
+    // configuration ships with the interface disabled by default.
+    char psi[] = "psi=1";
     // The upstream default for extra stdio consoles is xterm, which is not
     // built on OHOS. Only the tty0 test profile needs a legacy stdio channel.
     char no_legacy_channels[] = "con=none";
@@ -797,7 +800,7 @@ int run(const uml_ohos_shell_args &args, uml_ohos_shell_result &result)
     std::string tty0_channel = "con0=fd:" + consoleFd + ",fd:" + consoleFd;
     std::string management = args.management_dir ? std::string("uml_dir=") + args.management_dir : std::string{};
     std::vector<char *> argv{name, ram.data(), args.hvc_console ? hvc : tty, loglevel, panic,
-        binder_debug};
+        binder_debug, psi};
     // A direct root boot omits initrd=; the kernel then mounts the root= and
     // runs the init= passed through guest_args.
     if (!initrd.empty())
