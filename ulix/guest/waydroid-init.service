@@ -8,7 +8,7 @@ ConditionPathExists=!/var/lib/waydroid/waydroid.cfg
 Type=oneshot
 ExecStart=/usr/local/sbin/ulix-waydroid-init
 RemainAfterExit=yes
-TimeoutStartSec=180
+TimeoutStartSec=1800
 
 [Install]
 WantedBy=multi-user.target

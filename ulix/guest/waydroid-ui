@@ -34,6 +34,28 @@ case "$w" in ''|*[!0-9]*) w=1024 ;; esac
 case "$h" in ''|*[!0-9]*) h=640 ;; esac
 say "X display ${w}x${h}"
 
+# The first boot extracts the Android images and initializes Waydroid in the
+# init service. Keep Xfce visible while that happens; only cover it once the
+# container manager is available. A black Weston window here would look like
+# a hang for several minutes.
+say 'waiting for waydroid initialization'
+i=0
+while [ "$i" -lt 1800 ]; do
+    if systemctl -q is-active waydroid-container.service; then
+        break
+    fi
+    if [ "$i" -gt 0 ] && [ $((i % 60)) -eq 0 ]; then
+        say 'still waiting for waydroid initialization'
+    fi
+    sleep 1
+    i=$((i + 1))
+done
+if ! systemctl -q is-active waydroid-container.service; then
+    say 'waydroid container service did not become active; leaving the Xfce desktop visible'
+    exit 1
+fi
+say 'container service active'
+
 # A stale socket would make Weston exit before Waydroid connects.
 rm -f "$runtime/wayland-1" "$runtime/wayland-1.lock"
 /usr/bin/weston --backend=x11-backend.so --shell=kiosk-shell.so \
@@ -49,15 +71,6 @@ done
 export WAYLAND_DISPLAY=wayland-1
 say 'weston ready'
 
-i=0
-while [ "$i" -lt 180 ]; do
-    if systemctl -q is-active waydroid-container.service; then
-        break
-    fi
-    sleep 1
-    i=$((i + 1))
-done
-say "container service: $(systemctl is-active waydroid-container.service 2>/dev/null || true)"
 
 /usr/bin/waydroid session start >"${HOME:-/home/user}/ulix-waydroid-session.log" 2>&1 &
 i=0

@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# First boot only: mount binderfs for the container and let Waydroid build its
-# config/LXC files from the preinstalled Android images. A later boot has the
-# config already and the container service prepares the binder nodes itself.
+# First boot: mount binderfs, extract the preinstalled Android image zips and
+# let Waydroid build its config/LXC files. Later boots have the marker and the
+# config already; the container service prepares the binder nodes itself.
 set -u
 
 say() {
@@ -21,14 +21,34 @@ if ! mountpoint -q /dev/binderfs 2>/dev/null; then
         exit 1
     }
 fi
+
 images=/etc/waydroid-extra/images
-if [ ! -s "$images/system.img" ] || [ ! -s "$images/vendor.img" ]; then
-    mkdir -p "$images"
-    if [ -s /opt/waydroid/images/system.zip ] && [ -s /opt/waydroid/images/vendor.zip ]; then
-        say 'extracting preinstalled Android images'
-        unzip -oq /opt/waydroid/images/system.zip -d "$images"
-        unzip -oq /opt/waydroid/images/vendor.zip -d "$images"
+marker="$images/.extracted"
+if [ ! -f "$marker" ] || [ ! -s "$images/system.img" ] || [ ! -s "$images/vendor.img" ]; then
+    tmp="$images.tmp"
+    if [ ! -s /opt/waydroid/images/system.zip ] || [ ! -s /opt/waydroid/images/vendor.zip ]; then
+        say 'missing Android image zips'
+        exit 1
     fi
+    rm -rf "$tmp" "$images"
+    mkdir -p "$tmp"
+    say 'extracting system image'
+    if ! unzip -oq /opt/waydroid/images/system.zip -d "$tmp"; then
+        say 'system image extraction failed'
+        exit 1
+    fi
+    say 'extracting vendor image'
+    if ! unzip -oq /opt/waydroid/images/vendor.zip -d "$tmp"; then
+        say 'vendor image extraction failed'
+        exit 1
+    fi
+    if [ ! -s "$tmp/system.img" ] || [ ! -s "$tmp/vendor.img" ]; then
+        say 'system.img or vendor.img missing after extraction'
+        exit 1
+    fi
+    : > "$tmp/.extracted"
+    mv "$tmp" "$images"
+    say 'Android images ready'
 fi
 [ -s "$images/system.img" ] && [ -s "$images/vendor.img" ] || {
     say 'missing system.img or vendor.img'
@@ -40,5 +60,6 @@ if [ ! -f /var/lib/waydroid/waydroid.cfg ]; then
         say 'waydroid init failed'
         exit 1
     fi
+    say 'waydroid initialised'
 fi
 say 'ready'
