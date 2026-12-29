@@ -188,14 +188,17 @@ jobs:
           run-id: ${{ inputs.disk_run_id || github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Stage and patch Ulix
+      - name: Patch Ulix container product
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          git apply ulix/tests/container-product.patch
+
+      - name: Stage Ulix
         run: |
           rm -rf "$WORK/stage"
           ULIX_STAGE_SOURCE=tree bash ulix/scripts/stage.sh "$WORK/stage" \
             "$WORK/kernel/vmlinux" "$WORK/worker-gadget/worker/libuml_shell_worker.so" \
             "$GITHUB_WORKSPACE/build-work/debian-disk/ulix-debian.img.gz"
-          (cd "$WORK/stage" && GIT_CEILING_DIRECTORIES="$WORK" git apply \
-            "$GITHUB_WORKSPACE/ulix/tests/container-product.patch")
 
       - name: Build unsigned HAP
         run: |
