@@ -13,7 +13,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ulix-waydroid
+  group: ulix-waydroid-${{ github.run_id }}
   cancel-in-progress: true
 
 env:
