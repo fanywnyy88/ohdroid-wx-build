@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "name": "wechat",
-  "partitions": ["product", "system_ext"],
-  "comment": "WeChat-only userland: drop user-facing apps from product and system_ext. system.img stays untouched because the AOT release identity binds its digest.",
+  "partitions": ["product", "system_ext", "system"],
+  "comment": "WeChat-only userland: drop user-facing apps from product, system_ext and system. The AOT artifact is still verified; prepare-aot.py proves no AOT input lives under these app directories before keeping the blob.",
   "remove_packages": [
     "org.lineageos.setupwizard",
     "com.android.setupwizard",
@@ -33,7 +33,17 @@
     "com.android.dreams.phototable",
     "com.android.wallpaper.livepicker",
     "com.android.wallpaperpicker",
-    "com.android.fmradio"
+    "com.android.fmradio",
+    "org.lineageos.eleven",
+    "org.lineageos.glimpse",
+    "org.lineageos.health",
+    "com.android.printspooler",
+    "com.android.bookmarkprovider",
+    "com.android.wallpaperbackup",
+    "com.android.sharedstoragebackup",
+    "com.android.musicfx",
+    "com.android.egg",
+    "com.android.htmlviewer"
   ],
   "remove_paths": [],
   "protected_packages": []

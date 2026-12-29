@@ -257,7 +257,16 @@ def prepare(kernarium, base, output, config):
         parent, branded = verify_branding(base, result, system_digest)
         (result / "system.sha256").write_text(system_digest + "\n")
         (result / "android-system.img").chmod(0o444)
-        (result / "snapshot-base.sha256").write_text(f"{branded} {parent}\n")
+        # A trimmed base is still the same r39 userland, so old snapshots that
+        # the compatibility table accepts for the untrimmed base stay usable.
+        snapshot_base = parent
+        trim_report = base / "trim-report.json"
+        if trim_report.is_file():
+            snapshot_base = json.loads(trim_report.read_text())["base_sha256"]
+            require(isinstance(snapshot_base, str) and len(snapshot_base) == 64
+                    and all(c in "0123456789abcdef" for c in snapshot_base),
+                    "trim report has no base digest")
+        (result / "snapshot-base.sha256").write_text(f"{branded} {snapshot_base}\n")
         result.rename(output)
     print(f"ANDROID_BRANDING_CHECK=pass base={parent} system={branded}")
 

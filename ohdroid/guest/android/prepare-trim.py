@@ -144,6 +144,7 @@ def prepare(profile_path, media, kernarium, aapt2_arg):
     require(bool(found), f"aapt2 not found (pass --aapt2 or set OHDROID_AAPT2): {aapt2}")
     aapt2 = found
     disk = layout(media)["system_disk"]
+    base_sha256 = disk["sha256"]
     image = media / "android-system.img"
     require(image.is_file() and image.stat().st_size == disk["size_bytes"]
             and digest(image) == disk["sha256"], "system disk does not match its layout")
@@ -189,7 +190,7 @@ def prepare(profile_path, media, kernarium, aapt2_arg):
                         media / "guest/partition-layout.json")
         report = {"profile": profile.get("name"), "removed": removed,
                   "disk_before": before, "disk_after": image.stat().st_size,
-                  "sha256": digest(image)}
+                  "base_sha256": base_sha256, "sha256": digest(image)}
         (media / "trim-report.json").write_text(json.dumps(report, indent=2) + "\n")
         print(f"OHDROID_TRIM=pass removed={len(removed)} "
               f"disk_before={before} disk_after={report['disk_after']}")
