@@ -64,7 +64,7 @@ jobs:
 
   hap:
     needs: disk
-    if: ${{ inputs.disk_run_id != '' || needs.disk.result == 'success' }}
+    if: ${{ always() && (inputs.disk_run_id != '' || needs.disk.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
