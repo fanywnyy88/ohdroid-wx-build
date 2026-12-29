@@ -149,8 +149,12 @@ chroot "$root" locale-gen </dev/null
 chroot "$root" update-locale LANG=zh_CN.UTF-8 LANGUAGE=zh_CN:zh
 # Make Xfce's Downloads shortcut open the HostFS mount in every locale.
 install -d -m 0700 -o 1000 -g 1000 "$root/home/user/.config"
-chroot "$root" runuser -u user -- env HOME=/home/user USER=user LANG=zh_CN.UTF-8 \
-    xdg-user-dirs-update --set DOWNLOAD /home/user/Download </dev/null
+if ! chroot "$root" runuser -u user -- \
+        env -i HOME=/home/user USER=user LOGNAME=user LANG=zh_CN.UTF-8 \
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        xdg-user-dirs-update --set DOWNLOAD /home/user/Download </dev/null; then
+    printf 'warning: xdg-user-dirs-update failed; keeping default XDG folders\n' >&2
+fi
 chroot "$root" gtk-update-icon-cache -f -t /usr/share/icons/hicolor
 chroot "$root" update-desktop-database /usr/share/applications
 SH
