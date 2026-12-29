@@ -148,7 +148,8 @@ printf 'zh_CN.UTF-8 UTF-8\n' > "$root/etc/locale.gen"
 chroot "$root" locale-gen </dev/null
 chroot "$root" update-locale LANG=zh_CN.UTF-8 LANGUAGE=zh_CN:zh
 # Make Xfce's Downloads shortcut open the HostFS mount in every locale.
-chroot "$root" runuser -u user -- env LANG=zh_CN.UTF-8 \
+install -d -m 0700 -o 1000 -g 1000 "$root/home/user/.config"
+chroot "$root" runuser -u user -- env HOME=/home/user USER=user LANG=zh_CN.UTF-8 \
     xdg-user-dirs-update --set DOWNLOAD /home/user/Download </dev/null
 chroot "$root" gtk-update-icon-cache -f -t /usr/share/icons/hicolor
 chroot "$root" update-desktop-database /usr/share/applications
