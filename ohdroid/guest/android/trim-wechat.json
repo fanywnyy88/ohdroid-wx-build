@@ -43,7 +43,21 @@
     "com.android.sharedstoragebackup",
     "com.android.musicfx",
     "com.android.egg",
-    "com.android.htmlviewer"
+    "com.android.htmlviewer",
+    "com.android.bips",
+    "com.android.printservice.recommendation",
+    "com.android.apps.tag",
+    "com.android.backupconfirm",
+    "com.android.companiondevicemanager",
+    "com.android.contactspicker",
+    "com.android.eyedropper",
+    "com.android.inputdevices",
+    "com.android.localtransport",
+    "com.android.managedprovisioning",
+    "com.android.mtp",
+    "com.android.privatespace",
+    "com.android.se",
+    "com.android.soundpicker"
   ],
   "remove_paths": [],
   "protected_packages": []

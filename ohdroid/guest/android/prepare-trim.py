@@ -89,6 +89,7 @@ def trim_partition(name, image, profile, aapt2, work):
     subprocess.run(["fsck.erofs", f"--extract={tree}", "--preserve", "--xattrs", str(image)],
                    check=True)
     removed = []
+    removed_paths = []
     seen = []
     for relative in APP_DIRS:
         root = tree / relative
@@ -105,6 +106,7 @@ def trim_partition(name, image, profile, aapt2, work):
                 continue
             parent = apk.parent
             target = parent if parent.parent.name in ("app", "priv-app") else apk
+            removed_paths.append("/" + target.relative_to(tree).as_posix())
             if target.is_dir() and not target.is_symlink():
                 shutil.rmtree(target)
             else:
@@ -115,12 +117,15 @@ def trim_partition(name, image, profile, aapt2, work):
         if target.is_symlink():
             target.unlink()
             removed.append(relative)
+            removed_paths.append("/" + str(relative).lstrip("/"))
         elif target.is_dir():
             shutil.rmtree(target)
             removed.append(relative)
+            removed_paths.append("/" + str(relative).lstrip("/"))
         elif target.exists():
             target.unlink()
             removed.append(relative)
+            removed_paths.append("/" + str(relative).lstrip("/"))
     removed = sorted(set(removed))
     if removed:
         rebuilt = work / (name + ".trimmed")
@@ -132,7 +137,7 @@ def trim_partition(name, image, profile, aapt2, work):
         rebuilt.replace(image)
         subprocess.run(["fsck.erofs", str(image)], check=True)
     shutil.rmtree(tree)
-    return removed, sorted(set(seen))
+    return removed, sorted(set(removed_paths)), sorted(set(seen))
 
 
 def prepare(profile_path, media, kernarium, aapt2_arg):
@@ -159,13 +164,15 @@ def prepare(profile_path, media, kernarium, aapt2_arg):
                     require(partition_digest(source, part, output) == part["sha256"],
                             f"base {part['name']} checksum")
         removed = []
+        removed_paths = []
         for part in disk["partitions"]:
             if part["name"] not in profile["partitions"]:
                 continue
-            partition_removed, seen = trim_partition(
+            partition_removed, partition_paths, seen = trim_partition(
                 part["name"], images / (part["name"] + ".img"), profile, aapt2, work)
             for entry in partition_removed:
                 removed.append(f"{part['name']}:{entry}")
+            removed_paths.extend(partition_paths)
             print(f"OHDROID_TRIM_SCAN {part['name']} count={len(seen)} packages={','.join(seen)}")
         if not removed:
             print("OHDROID_TRIM=empty removed=0 (no profile package matched)")
@@ -189,6 +196,7 @@ def prepare(profile_path, media, kernarium, aapt2_arg):
         shutil.copyfile(result / "guest/partition-layout.json",
                         media / "guest/partition-layout.json")
         report = {"profile": profile.get("name"), "removed": removed,
+                  "removed_paths": sorted(set(removed_paths)),
                   "disk_before": before, "disk_after": image.stat().st_size,
                   "base_sha256": base_sha256, "sha256": digest(image)}
         (media / "trim-report.json").write_text(json.dumps(report, indent=2) + "\n")

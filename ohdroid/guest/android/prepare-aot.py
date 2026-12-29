@@ -13,16 +13,6 @@ from pathlib import Path
 
 from media_layout import layout, require, verify_branding
 
-# The trim profile only deletes whole app directories below these roots.
-# prepare-trim.py scans exactly these locations, so an AOT input that is not
-# below one of them cannot be changed by trimming.
-TRIM_APP_ROOTS = (
-    "/system/app/", "/system/priv-app/",
-    "/system_ext/app/", "/system_ext/priv-app/",
-    "/product/app/", "/product/priv-app/",
-)
-
-
 def bytes_initializer(hex_digest):
     return "{" + ", ".join(f"0x{byte:02x}" for byte in bytes.fromhex(hex_digest)) + "}"
 
@@ -54,12 +44,17 @@ def main():
     # skip the release identity match when trimming is the reason it differs.
     trimmed_system = media_system != release["system_partition_sha256"]
     if trimmed_system:
-        require((args.media / "trim-report.json").is_file(),
+        report_path = args.media / "trim-report.json"
+        require(report_path.is_file(),
                 "system differs from the AOT release without a trim report")
+        removed_paths = json.loads(report_path.read_text()).get("removed_paths")
+        require(isinstance(removed_paths, list) and removed_paths,
+                "trim report names no removed paths")
         inputs = artifact["libraries"]["library"] + artifact["libraries"]["boot"]
         for path in inputs:
-            require(not any(path.startswith(root) for root in TRIM_APP_ROOTS),
-                    f"trimmed app directory holds an AOT input: {path}")
+            for root in removed_paths:
+                require(not (path == root or path.startswith(root.rstrip("/") + "/")),
+                        f"trim overlaps an AOT input: {path} (removed by {root})")
         print(f"OHDROID_AOT_RELEASE=trimmed artifact={release['release_id']} "
               f"artifact_system={release['system_partition_sha256']} "
               f"media_system={media_system}")
