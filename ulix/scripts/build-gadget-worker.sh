@@ -20,6 +20,9 @@
 # from the kernel contract. Ulix declares Virtio input, audio, vsock, the Venus
 # NativeBuffer image capability and a two-CPU build-time default here. The
 # wrapper checks the worker's launch marker against the shared contract.
+# AArch32 is required by the Waydroid Android image (zygote64_32 and the vendor
+# BoringSSL self-test run 32-bit early-init services); the ARM64 UML kernel
+# refuses 32-bit ELF unless the engine advertises compat HWCAPs.
 set -euo pipefail
 
 if (( $# < 6 )); then
@@ -54,12 +57,14 @@ if (( $# > 0 )); then
     bash "$root/runtime/worker/build-worker.sh" "$kernarium" "$ndk" "$work" "$contract" \
         --engine=gadget --renderer=venus \
         --feature=virtio-input --feature=audio --feature=vsock --feature=arm64-tbi \
+        --feature=aarch32 \
         --smp-cpus=2 --native-buffer-image \
         --virgl-prefix="$virgl" --slirp-prefix="$slirp" -- "$@"
 else
     bash "$root/runtime/worker/build-worker.sh" "$kernarium" "$ndk" "$work" "$contract" \
         --engine=gadget --renderer=venus \
         --feature=virtio-input --feature=audio --feature=vsock --feature=arm64-tbi \
+        --feature=aarch32 \
         --smp-cpus=2 --native-buffer-image \
         --virgl-prefix="$virgl" --slirp-prefix="$slirp"
 fi
