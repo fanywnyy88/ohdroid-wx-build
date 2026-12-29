@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Waydroid
+Comment=Show the preinstalled Android container
+Exec=/usr/local/sbin/ulix-waydroid-ui
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+OnlyShowIn=XFCE;

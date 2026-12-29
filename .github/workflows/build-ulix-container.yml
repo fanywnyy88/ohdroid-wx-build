@@ -1,0 +1,208 @@
+name: build-ulix-waydroid
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ulix-waydroid
+  cancel-in-progress: true
+
+env:
+  # Official WeChat Android 8.0.81 (3240), arm64 APK from weixin.qq.com.
+  WECHAT_APK_URL: https://dldir1v6.qq.com/weixin/android/weixin8081android3240_0x28005131_arm64_1.apk
+  WECHAT_APK_SHA256: 9c95d2d2ce0c2d448dd199e061c5f17601a7325d9746e60cfcdc581057dbd1ef
+
+jobs:
+  disk:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install rootfs tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            binutils ca-certificates curl e2fsprogs gpgv iproute2 kmod perl \
+            python3 sudo systemd systemd-container unzip util-linux wget xz-utils zip
+          df -h /
+
+      - name: Fetch WeChat APK
+        run: |
+          mkdir -p build-work
+          curl -fL --retry 3 --retry-delay 5 -o build-work/wechat.apk "$WECHAT_APK_URL"
+          size=$(stat -c %s build-work/wechat.apk)
+          actual=$(sha256sum build-work/wechat.apk | cut -d' ' -f1)
+          echo "WECHAT_APK size=$size sha256=$actual"
+          [ "$actual" = "$WECHAT_APK_SHA256" ]
+
+      - name: Build Debian + Waydroid disk
+        env:
+          ULIX_CONTAINER: "1"
+          ULIX_BUILD_SOURCES: ${{ github.workspace }}/ulix/guest/debian-container-build.sources
+          ULIX_WECHAT_APK: ${{ github.workspace }}/build-work/wechat.apk
+        run: bash ulix/scripts/build-guest-disk.sh "$GITHUB_WORKSPACE/build-work/debian-disk"
+
+      - name: Upload disk seed
+        uses: actions/upload-artifact@v4
+        with:
+          name: ulix-container-disk
+          path: build-work/debian-disk/ulix-debian.img.gz
+          compression-level: 0
+          retention-days: 2
+
+  hap:
+    needs: disk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      WORK: ${{ github.workspace }}/build-work
+      KERN_COMMIT: cd78628b3f52009833bd8ca50648be0bac635c8a
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+            /usr/share/swift /opt/microsoft /opt/google /usr/local/share/chromium \
+            /usr/local/share/powershell /var/lib/docker /var/lib/containerd 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install host tools
+        run: |
+          git config --global user.email "ci@local"
+          git config --global user.name "ci"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential cmake ninja-build pkg-config bison flex m4 cpio \
+            xz-utils zstd lz4 rsync file bc libssl-dev libelf-dev libncurses-dev \
+            gettext autoconf automake libtool libgl1-mesa-dev python3-pip unzip zip fdisk dwarves \
+            liblz4-dev libzstd-dev uuid-dev
+          python3 -m pip install --break-system-packages --quiet meson mako pyelftools
+          meson --version; ninja --version
+
+      - name: Setup OHOS SDK
+        uses: ErBWs/setup-ohos@v2
+        with:
+          version: '6.1.0.818'
+          cache: false
+
+      - name: Environment
+        run: |
+          echo "DEVECO_SDK_HOME=$HOS_SDK_HOME" >> $GITHUB_ENV
+          echo "NDK=$HOS_SDK_HOME/default/openharmony/native" >> $GITHUB_ENV
+          echo "KERN=$WORK/Kernarium" >> $GITHUB_ENV
+          echo "LINUX=$WORK/linux-ohos" >> $GITHUB_ENV
+          mkdir -p "$WORK"
+          ls "$HOS_SDK_HOME/default"
+          ls "$HOS_SDK_HOME/default/openharmony/native" | head
+          which hvigorw ohpm node; node -v
+          test -f "$HOS_SDK_HOME/default/openharmony/native/build/cmake/ohos.toolchain.cmake"
+          lib="$HOS_SDK_HOME/default/openharmony/native/sysroot/usr/lib/aarch64-linux-ohos"
+          for name in util rt pthread; do
+            if [[ ! -e "$lib/lib$name.so" && ! -e "$lib/lib$name.a" ]]; then
+              printf 'GROUP ( libc.so )\n' > "$lib/lib$name.so"
+              echo "created stub lib$name.so"
+            fi
+          done
+
+      - name: Fetch pinned Kernarium
+        run: |
+          git init -q "$KERN"
+          git -C "$KERN" remote add origin https://github.com/imxieyi/Kernarium.git
+          git -C "$KERN" fetch --depth 1 origin "$KERN_COMMIT"
+          git -C "$KERN" checkout -q FETCH_HEAD
+          test "$(git -C "$KERN" rev-parse HEAD)" = "$KERN_COMMIT"
+
+      - name: Prepare kernel source
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          bash kernel/mainline-6.18/prepare-source.sh "$KERN"
+          KW=".build/kernel/mainline-6.18/$KERN_COMMIT"
+          test -d "$KW/linux"
+          git -C "$KW/linux" worktree add --detach "$LINUX" codex/linux-6.18-darwin
+          python3 -B "$KERN/scripts/patch_series.py" apply --repo "$LINUX" \
+            --series-dir kernel/mainline-6.18/ohos-patches \
+            --expect-tree "$(awk '$1 == "tree" { print $2 }' kernel/mainline-6.18/ohos-patches/series.tsv)"
+          test -z "$(git -C "$LINUX" status --porcelain)"
+          git -C "$LINUX" rev-parse "HEAD^{tree}"
+          df -h /
+
+      - name: Cache network prefix
+        uses: actions/cache@v4
+        with:
+          path: build-work/network
+          key: net-${{ hashFiles('runtime/kernarium/**', 'kernel/mainline-6.18/kernarium.rev') }}
+
+      - name: Build network dependencies (GLib + libslirp)
+        run: |
+          if [[ ! -f "$WORK/network/prefix/lib/libslirp.a" ]]; then
+            bash runtime/kernarium/build-network-deps.sh "$KERN" "$NDK" "$WORK/network"
+          fi
+          df -h /
+
+      - name: Cache graphics prefix
+        uses: actions/cache@v4
+        with:
+          path: build-work/graphics
+          key: gfx-${{ hashFiles('runtime/display/virgl-deps/**', 'kernel/mainline-6.18/kernarium.rev') }}
+
+      - name: Build virglrenderer prefix
+        run: |
+          if [[ ! -f "$WORK/graphics/prefix/lib/libvirglrenderer.a" || ! -f "$WORK/graphics/prefix/lib/libepoxy.a" ]]; then
+            bash runtime/display/virgl-deps/build-virgl-deps.sh --venus \
+              --vrend-chain "$KERN" "$NDK" "$WORK/graphics"
+          fi
+          df -h /
+
+      - name: Build container kernel
+        run: |
+          bash kernel/mainline-6.18/build-disk-kernel.sh "$LINUX" "$NDK" "$WORK/kernel" ulix/kernel/container.tsv
+          df -h /
+
+      - name: Build gadget worker
+        run: |
+          bash ulix/scripts/build-gadget-worker.sh "$KERN" "$NDK" "$WORK/worker-gadget" \
+            "$WORK/kernel/vmlinux.contract" "$WORK/graphics/prefix" "$WORK/network/prefix"
+          df -h /
+
+      - name: Download disk seed
+        uses: actions/download-artifact@v4
+        with:
+          name: ulix-container-disk
+          path: build-work/debian-disk
+
+      - name: Stage and patch Ulix
+        run: |
+          rm -rf "$WORK/stage"
+          ULIX_STAGE_SOURCE=tree bash ulix/scripts/stage.sh "$WORK/stage" \
+            "$WORK/kernel/vmlinux" "$WORK/worker-gadget/worker/libuml_shell_worker.so" \
+            "$GITHUB_WORKSPACE/build-work/debian-disk/ulix-debian.img.gz"
+          (cd "$WORK/stage" && GIT_CEILING_DIRECTORIES="$WORK" git apply \
+            "$GITHUB_WORKSPACE/ulix/tests/container-product.patch")
+
+      - name: Build unsigned HAP
+        run: |
+          (cd "$WORK/stage/ulix" && ohpm install)
+          (cd "$WORK/stage/ulix" && hvigorw --mode module -p product=default -p buildMode=debug assembleHap --no-daemon)
+          hap="$WORK/stage/ulix/entry/build/default/outputs/default/entry-default-unsigned.hap"
+          test -s "$hap"
+          unzip -p "$hap" pack.info 2>/dev/null | grep -F 'app.hackeris.ulix' >/dev/null
+          unzip -l "$hap" | grep -F 'rawfile/ulix-debian.img.gz' >/dev/null
+          mkdir -p out
+          cp -- "$hap" out/Ulix-1.0.8-waydroid-poc-unsigned.hap
+          ls -la out
+          sha256sum out/*.hap
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ulix-container-latest
+          files: out/Ulix-1.0.8-waydroid-poc-unsigned.hap
+          fail_on_unmatched_files: true

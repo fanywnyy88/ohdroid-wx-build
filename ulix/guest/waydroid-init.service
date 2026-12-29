@@ -1,0 +1,14 @@
+[Unit]
+Description=Initialise Waydroid from the preinstalled Android images
+Before=waydroid-container.service
+After=local-fs.target
+ConditionPathExists=!/var/lib/waydroid/waydroid.cfg
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ulix-waydroid-init
+RemainAfterExit=yes
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

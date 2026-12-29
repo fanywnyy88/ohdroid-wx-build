@@ -1,0 +1,44 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# First boot only: mount binderfs for the container and let Waydroid build its
+# config/LXC files from the preinstalled Android images. A later boot has the
+# config already and the container service prepares the binder nodes itself.
+set -u
+
+say() {
+    printf '[ulix-waydroid-init] %s\n' "$*"
+    printf '[ulix-waydroid-init] %s\n' "$*" | tee -a /dev/hvc0 >/dev/null 2>&1 || true
+}
+
+if ! grep -qw binder /proc/filesystems; then
+    say 'kernel has no binderfs'
+    exit 1
+fi
+mkdir -p /dev/binderfs
+if ! mountpoint -q /dev/binderfs 2>/dev/null; then
+    mount -t binder binder /dev/binderfs || {
+        say 'cannot mount binderfs'
+        exit 1
+    }
+fi
+images=/etc/waydroid-extra/images
+if [ ! -s "$images/system.img" ] || [ ! -s "$images/vendor.img" ]; then
+    mkdir -p "$images"
+    if [ -s /opt/waydroid/images/system.zip ] && [ -s /opt/waydroid/images/vendor.zip ]; then
+        say 'extracting preinstalled Android images'
+        unzip -oq /opt/waydroid/images/system.zip -d "$images"
+        unzip -oq /opt/waydroid/images/vendor.zip -d "$images"
+    fi
+fi
+[ -s "$images/system.img" ] && [ -s "$images/vendor.img" ] || {
+    say 'missing system.img or vendor.img'
+    exit 1
+}
+if [ ! -f /var/lib/waydroid/waydroid.cfg ]; then
+    say 'initialising waydroid'
+    if ! /usr/bin/waydroid init -f; then
+        say 'waydroid init failed'
+        exit 1
+    fi
+fi
+say 'ready'

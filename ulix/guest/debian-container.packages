@@ -1,0 +1,14 @@
+dbus
+dnsmasq-base
+gir1.2-gtk-3.0
+iproute2
+iptables
+kmod
+lxc
+pipewire-pulse
+polkitd
+procps
+python3-dbus
+python3-gi
+unzip
+weston

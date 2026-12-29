@@ -1,0 +1,114 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Run from the Xfce user session: start a nested Weston on the X display and
+# show the Waydroid Android container in it. The container itself is started by
+# the waydroid container service; this script owns the user session manager.
+set -u
+
+runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+if [ ! -d "$runtime" ]; then
+    mkdir -p "$runtime"
+    chmod 0700 "$runtime" 2>/dev/null || true
+fi
+export XDG_RUNTIME_DIR="$runtime"
+log="${HOME:-/home/user}/ulix-waydroid-ui.log"
+exec >>"$log" 2>&1
+
+say() {
+    printf '[ulix-waydroid] %s\n' "$*"
+    printf '[ulix-waydroid] %s\n' "$*" | sudo -n tee -a /dev/hvc0 >/dev/null 2>&1 || true
+}
+
+say "start $(date)"
+i=0
+while [ -z "${DISPLAY:-}" ] && [ "$i" -lt 100 ]; do
+    sleep 0.2
+    i=$((i + 1))
+done
+[ -n "${DISPLAY:-}" ] || { say 'no DISPLAY'; exit 1; }
+
+size=$(xdpyinfo 2>/dev/null | awk '/dimensions:/ { print $2; exit }')
+w=${size%x*}
+h=${size#*x}
+case "$w" in ''|*[!0-9]*) w=1024 ;; esac
+case "$h" in ''|*[!0-9]*) h=640 ;; esac
+say "X display ${w}x${h}"
+
+# A stale socket would make Weston exit before Waydroid connects.
+rm -f "$runtime/wayland-1" "$runtime/wayland-1.lock"
+/usr/bin/weston --backend=x11-backend.so --shell=kiosk-shell.so \
+    --socket=wayland-1 --fullscreen --width="$w" --height="$h" --idle-time=0 \
+    --no-config >"${HOME:-/home/user}/ulix-waydroid-weston.log" 2>&1 &
+weston_pid=$!
+i=0
+while [ ! -S "$runtime/wayland-1" ] && kill -0 "$weston_pid" 2>/dev/null && [ "$i" -lt 200 ]; do
+    sleep 0.2
+    i=$((i + 1))
+done
+[ -S "$runtime/wayland-1" ] || { say 'weston did not create wayland-1'; exit 1; }
+export WAYLAND_DISPLAY=wayland-1
+say 'weston ready'
+
+i=0
+while [ "$i" -lt 180 ]; do
+    if systemctl -q is-active waydroid-container.service; then
+        break
+    fi
+    sleep 1
+    i=$((i + 1))
+done
+say "container service: $(systemctl is-active waydroid-container.service 2>/dev/null || true)"
+
+/usr/bin/waydroid session start >"${HOME:-/home/user}/ulix-waydroid-session.log" 2>&1 &
+i=0
+while [ "$i" -lt 180 ]; do
+    if /usr/bin/waydroid status 2>/dev/null | grep -q 'Session:[[:space:]]*RUNNING'; then
+        break
+    fi
+    sleep 2
+    i=$((i + 1))
+done
+/usr/bin/waydroid status 2>&1 | tail -n 20
+say 'session started'
+
+# Wait for Android's package manager so the preinstalled APK can be installed.
+i=0
+boot=
+while [ "$i" -lt 300 ]; do
+    boot=$(sudo -n timeout 30 /usr/bin/waydroid shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n ')
+    [ "$boot" = 1 ] && break
+    sleep 2
+    i=$((i + 1))
+done
+say "android boot_completed=${boot:-unknown}"
+
+if [ -s /opt/waydroid/wechat.apk ]; then
+    if ! /usr/bin/waydroid app list 2>/dev/null | grep -q 'com.tencent.mm'; then
+        say 'installing WeChat'
+        if ! /usr/bin/waydroid app install /opt/waydroid/wechat.apk \
+                >"${HOME:-/home/user}/ulix-waydroid-wechat.log" 2>&1; then
+            say 'WeChat install failed; see ulix-waydroid-wechat.log'
+        fi
+    fi
+fi
+
+i=0
+while [ "$i" -lt 30 ]; do
+    if /usr/bin/waydroid show-full-ui >"${HOME:-/home/user}/ulix-waydroid-show.log" 2>&1; then
+        break
+    fi
+    sleep 2
+    i=$((i + 1))
+done
+say 'Android UI requested'
+
+if /usr/bin/waydroid app list 2>/dev/null | grep -q 'com.tencent.mm'; then
+    /usr/bin/waydroid app launch com.tencent.mm \
+        >"${HOME:-/home/user}/ulix-waydroid-launch.log" 2>&1 || true
+fi
+
+if kill -0 "$weston_pid" 2>/dev/null; then
+    wait "$weston_pid"
+else
+    wait
+fi

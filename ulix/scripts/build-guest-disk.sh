@@ -17,6 +17,7 @@ fi
 
 ulix=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 assets="$ulix/guest"
+build_sources=${ULIX_BUILD_SOURCES:-$assets/debian-build.sources}
 source "$ulix/../tools/rootfs/guest-disk.sh"
 
 bootstrap_debian() {
@@ -36,7 +37,7 @@ SHA
         ar p "$keyring" data.tar.xz | tar -xJf -
         sha256sum "$tool" "$keyring" > "$output/bootstrap.sha256"
     )
-    mirror=$(awk '$1 == "URIs:" { print $2; exit }' "$assets/debian-build.sources")
+    mirror=$(awk '$1 == "URIs:" { print $2; exit }' "$build_sources")
     "${network_cmd[@]}" unshare --mount --propagation private --pid --fork \
         env DEBOOTSTRAP_DIR="$bootstrap/usr/share/debootstrap" "$bootstrap/usr/sbin/debootstrap" \
         --arch=arm64 --variant=minbase --include=ca-certificates --force-check-sig \
@@ -90,10 +91,20 @@ install_desktop_files() {
 install_debian_desktop() {
     "${root_cmd[@]}" cp -L -- /etc/resolv.conf "$rootfs/etc/resolv.conf"
     "${root_cmd[@]}" rm -f -- "$rootfs/etc/apt/sources.list"
-    "${root_cmd[@]}" install -m 0644 "$assets/debian-build.sources" \
+    "${root_cmd[@]}" install -m 0644 "$build_sources" \
         "$rootfs/etc/apt/sources.list.d/debian.sources"
 
     mapfile -t packages < "$assets/debian-desktop.packages"
+    if [[ ${ULIX_CONTAINER:-0} == 1 ]]; then
+        mapfile -t container_packages < "$assets/debian-container.packages"
+        packages+=("${container_packages[@]}")
+        # The Waydroid packages are pinned local .debs; their Debian
+        # dependencies still resolve from the normal Debian archive.
+        for deb in "$work"/waydroid-debs/*.deb; do
+            [[ -f $deb ]] || continue
+            packages+=("/tmp/waydroid-debs/$(basename -- "$deb")")
+        done
+    fi
     "${network_cmd[@]}" unshare --mount --propagation private --pid --fork sh -s -- \
         "$rootfs" "${packages[@]}" <<'SH'
 set -eu
@@ -146,6 +157,68 @@ SH
     "${root_cmd[@]}" install -d -m 0755 "$rootfs/var/lib/apt/lists"
     "${root_cmd[@]}" install -m 0644 "$assets/debian.sources" \
         "$rootfs/etc/apt/sources.list.d/debian.sources"
+}
+
+
+# The Waydroid packages live in a separate Debian repository. Installing its
+# pinned .debs directly avoids depending on that repository's arm64 index,
+# while apt still resolves the Debian dependencies from the archive.
+fetch_waydroid_packages() {
+    local dir="$work/waydroid-debs"
+    local base=https://repo.waydro.id/dists/trixie
+    mkdir -p -- "$dir"
+    while read -r name sha; do
+        [[ -n $name ]] || continue
+        if [[ ! -s $dir/$name ]]; then
+            curl -fLsS --retry 3 -o "$dir/$name" "$base/$name"
+        fi
+        printf '%s  %s\n' "$sha" "$dir/$name" | sha256sum -c -
+    done <<'DEBS'
+libgbinder_1.1.45_arm64.deb 043d1f3cda6abd686b9ff02d850b261ac34db963549fe46c98229f2ee0b2198d
+libglibutil_1.0.80_arm64.deb fecfd0f941638ac90e25c775b79d6a388abcafe0b015ff166054428add497d0e
+python3-gbinder_1.3.1_arm64.deb e7f852e8a2f205544a5c9e495ed826f41912d7a05524177ef27a7db890e6b45f
+waydroid_1.6.3_all.deb 4e21e4d39ee2eadde4a4a18b00e1d602ac4fa211de542d411a350467263bf93e
+DEBS
+    "${root_cmd[@]}" install -d -m 0755 "$rootfs/tmp/waydroid-debs"
+    "${root_cmd[@]}" cp -- "$dir"/*.deb "$rootfs/tmp/waydroid-debs/"
+}
+
+install_container_waydroid() {
+    local images="$work/waydroid-images"
+    local dest="$rootfs/opt/waydroid/images"
+    local system_url=https://sourceforge.net/projects/waydroid/files/images/system/lineage/waydroid_arm64/lineage-20.0-20260927-VANILLA-waydroid_arm64-system.zip/download
+    local system_sha=5fb8179ed4455f45919c5a2bfbfdd1591619295994ad321217f03bb1dcfc53a7
+    local vendor_url=https://sourceforge.net/projects/waydroid/files/images/vendor/waydroid_arm64/lineage-20.0-20260927-MAINLINE-waydroid_arm64-vendor.zip/download
+    local vendor_sha=20a49c11961a5ac7295320f578764eeab3c982b217f1bfde7473adfc22e747ae
+    mkdir -p -- "$images"
+    curl -fL --retry 3 -o "$images/system.zip" "$system_url"
+    printf '%s  %s\n' "$system_sha" "$images/system.zip" | sha256sum -c -
+    curl -fL --retry 3 -o "$images/vendor.zip" "$vendor_url"
+    printf '%s  %s\n' "$vendor_sha" "$images/vendor.zip" | sha256sum -c -
+    # The images stay compressed in the seed and are extracted into
+    # /etc/waydroid-extra/images by the first-boot init service.
+    "${root_cmd[@]}" install -d -m 0755 "$dest"
+    "${root_cmd[@]}" install -m 0644 "$images/system.zip" "$dest/system.zip"
+    "${root_cmd[@]}" install -m 0644 "$images/vendor.zip" "$dest/vendor.zip"
+
+    if [[ -n ${ULIX_WECHAT_APK:-} ]]; then
+        [[ -s $ULIX_WECHAT_APK ]] || { printf 'Missing WeChat APK: %s\n' "$ULIX_WECHAT_APK" >&2; exit 1; }
+        "${root_cmd[@]}" install -D -m 0644 "$ULIX_WECHAT_APK" "$rootfs/opt/waydroid/wechat.apk"
+    fi
+    "${root_cmd[@]}" install -D -m 0755 "$assets/waydroid-init" "$rootfs/usr/local/sbin/ulix-waydroid-init"
+    "${root_cmd[@]}" install -D -m 0755 "$assets/waydroid-ui" "$rootfs/usr/local/sbin/ulix-waydroid-ui"
+    "${root_cmd[@]}" install -D -m 0644 "$assets/waydroid-init.service" \
+        "$rootfs/etc/systemd/system/ulix-waydroid-init.service"
+    "${root_cmd[@]}" install -D -m 0644 "$assets/waydroid-ui.desktop" \
+        "$rootfs/etc/xdg/autostart/ulix-waydroid-ui.desktop"
+    [[ -x $rootfs/usr/bin/waydroid && -x $rootfs/usr/bin/weston ]] ||
+        { printf 'Waydroid or Weston is missing from the image\n' >&2; exit 1; }
+    "${root_cmd[@]}" systemctl --root="$rootfs" enable \
+        waydroid-container.service ulix-waydroid-init.service
+    "${root_cmd[@]}" rm -rf -- "$rootfs/tmp/waydroid-debs"
+    printf 'ULIX_CONTAINER_CHECK=pass system_zip=%s vendor_zip=%s wechat=%s\n' \
+        "$(stat -c %s "$dest/system.zip")" "$(stat -c %s "$dest/vendor.zip")" \
+        "$(if [[ -s $rootfs/opt/waydroid/wechat.apk ]]; then stat -c %s "$rootfs/opt/waydroid/wechat.apk"; else printf 0; fi)"
 }
 
 install_guest_defaults() {
@@ -205,6 +278,9 @@ if (( EUID != 0 )); then
 fi
 bootstrap_debian
 install_desktop_files
+if [[ ${ULIX_CONTAINER:-0} == 1 ]]; then
+    fetch_waydroid_packages
+fi
 install_debian_desktop
 # Build the XIM bridge with the guest's own toolchain unless the caller
 # supplied a cross-built binary. This keeps the build independent of the
@@ -218,7 +294,10 @@ else
 fi
 UML_X11_IME="$ime_binary" bash "$ulix/../graphics/guest/x11-ime/stage.sh" "$rootfs" aarch64
 install_guest_defaults
+if [[ ${ULIX_CONTAINER:-0} == 1 ]]; then
+    install_container_waydroid
+fi
 "${root_cmd[@]}" chroot "$rootfs" dpkg-query -W -f='${Package}\t${Version}\n' |
     LC_ALL=C sort > "$output/debian-packages.tsv"
-cp -- "$assets/debian-build.sources" "$output/"
+cp -- "$build_sources" "$output/"
 write_guest_disk "$profile" "$size_mib" "$disk_id" "$part_id" "$fs_id" sparse
