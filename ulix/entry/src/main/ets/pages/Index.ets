@@ -35,7 +35,7 @@ import { GuestGestures, InputAction, InputSender } from '../service/GuestGesture
 import { hostToGuestPointerScale } from '../service/TouchpadPlan';
 
 const MAX_HOST_FORWARD_LENGTH: number = 127;
-const MAX_LOG_CHARS: number = 65536;
+const MAX_LOG_CHARS: number = 131072;
 const GUEST_DISK_SEED: string = 'ulix-debian.img.gz';
 const DPI_SYSTEM_FALLBACK: number = 320;
 // Keep the narrowed desktop clear of the corner antialiasing.

@@ -786,13 +786,18 @@ int run(const uml_ohos_shell_args &args, uml_ohos_shell_result &result)
     char hvc[] = "console=hvc0";
     char loglevel[] = "loglevel=7";
     char panic[] = "panic=0";
+    // Android's gbinder pings the container servicemanager while it is still
+    // starting; the binder debug messages otherwise fill the console and evict
+    // the boot logs the app exports for diagnosis.
+    char binder_debug[] = "binder.debug_mask=0";
     // The upstream default for extra stdio consoles is xterm, which is not
     // built on OHOS. Only the tty0 test profile needs a legacy stdio channel.
     char no_legacy_channels[] = "con=none";
     auto consoleFd = std::to_string(args.console_fd);
     std::string tty0_channel = "con0=fd:" + consoleFd + ",fd:" + consoleFd;
     std::string management = args.management_dir ? std::string("uml_dir=") + args.management_dir : std::string{};
-    std::vector<char *> argv{name, ram.data(), args.hvc_console ? hvc : tty, loglevel, panic};
+    std::vector<char *> argv{name, ram.data(), args.hvc_console ? hvc : tty, loglevel, panic,
+        binder_debug};
     // A direct root boot omits initrd=; the kernel then mounts the root= and
     // runs the init= passed through guest_args.
     if (!initrd.empty())
