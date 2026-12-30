@@ -102,30 +102,65 @@ while [ "$i" -lt 300 ]; do
 done
 say "android boot_completed=${boot:-unknown}"
 
+# The UML guest has no JIT, so Android's system_server/SystemUI can miss input
+# deadlines and show "isn't responding" ANR dialogs. Hide those system error
+# dialogs and turn off animations so the slow UI stays usable. These are plain
+# Android settings, not a fix for the underlying speed, and need no restart.
+sudo -n timeout 30 /usr/bin/waydroid shell settings put global hide_error_dialogs 1 >/dev/null 2>&1 || true
+sudo -n timeout 30 /usr/bin/waydroid shell settings put global window_animation_scale 0 >/dev/null 2>&1 || true
+sudo -n timeout 30 /usr/bin/waydroid shell settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
+sudo -n timeout 30 /usr/bin/waydroid shell settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
+say 'error dialogs hidden and animations disabled'
+
 if [ -s /opt/waydroid/wechat.apk ]; then
-    if ! /usr/bin/waydroid app list 2>/dev/null | grep -q 'com.tencent.mm'; then
+    if /usr/bin/waydroid app list 2>/dev/null | grep -q 'com.tencent.mm'; then
+        say 'WeChat already installed'
+    else
         say 'installing WeChat'
-        if ! /usr/bin/waydroid app install /opt/waydroid/wechat.apk \
+        if /usr/bin/waydroid app install /opt/waydroid/wechat.apk \
                 >"${HOME:-/home/user}/ulix-waydroid-wechat.log" 2>&1; then
+            say 'WeChat installed'
+        else
             say 'WeChat install failed; see ulix-waydroid-wechat.log'
         fi
     fi
 fi
 
-i=0
-while [ "$i" -lt 30 ]; do
+attempt=0
+ui_ok=0
+while [ "$attempt" -lt 30 ]; do
+    attempt=$((attempt + 1))
     if /usr/bin/waydroid show-full-ui >"${HOME:-/home/user}/ulix-waydroid-show.log" 2>&1; then
+        ui_ok=1
         break
     fi
     sleep 2
-    i=$((i + 1))
 done
-say 'Android UI requested'
+say "Android UI requested (show-full-ui ok=${ui_ok}, attempts=${attempt})"
+if [ "$ui_ok" != 1 ]; then
+    say 'show-full-ui failed; see ulix-waydroid-show.log'
+    tail -n 8 "${HOME:-/home/user}/ulix-waydroid-show.log" 2>/dev/null |
+        while IFS= read -r line; do say "show: $line"; done
+fi
 
 if /usr/bin/waydroid app list 2>/dev/null | grep -q 'com.tencent.mm'; then
-    /usr/bin/waydroid app launch com.tencent.mm \
-        >"${HOME:-/home/user}/ulix-waydroid-launch.log" 2>&1 || true
+    if /usr/bin/waydroid app launch com.tencent.mm \
+            >"${HOME:-/home/user}/ulix-waydroid-launch.log" 2>&1; then
+        say 'WeChat launch requested'
+    else
+        say 'WeChat launch failed; see ulix-waydroid-launch.log'
+    fi
+else
+    say 'WeChat not installed; skipping launch'
 fi
+
+# SystemUI ANR/crash traces only go to Android logcat. Print one delayed
+# snapshot so the next exported console log explains a slow or missing UI.
+(
+    sleep 150
+    sudo -n timeout 15 /usr/bin/waydroid logcat -d -t 120 '*:E' 2>/dev/null |
+        tail -n 12 | while IFS= read -r line; do say "logcat: $line"; done
+) &
 
 if kill -0 "$weston_pid" 2>/dev/null; then
     wait "$weston_pid"
