@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lotus0816 <276222085+Lotus0816@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 01:40:23 +0800
+Subject: [PATCH] um: anchor the OHOS image and page-align the start of RELRO
+
+LLD can omit the header page of a shared UML image without an
+interpreter. At the requested window base the first load then lies
+above the window start, so install_image rejects it with ENOMEM.
+
+Place one allocated byte after the ELF headers to keep that page
+mapped read-only. Align .dynamic as well as the existing alignment
+before .bss so seal_relro never has to protect live writable data.
+---
+ arch/um/kernel/dyn.lds.S | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/arch/um/kernel/dyn.lds.S b/arch/um/kernel/dyn.lds.S
+index 22880f0c68fb0f73348b5e80762f6c5ad3df8a6c..5eed5a4b47087a6f0c9f544a242fd250ab1bdb0e 100644
+--- a/arch/um/kernel/dyn.lds.S
++++ b/arch/um/kernel/dyn.lds.S
+@@ -16,6 +16,13 @@ SECTIONS
+ {
+   PROVIDE (__executable_start = START);
+   . = START + SIZEOF_HEADERS;
++#ifdef UML_HOST_OHOS
++  /* Keep the first PT_LOAD at START even when .interp is empty. Without
++   * an allocated section here LLD can start the image at .init.text,
++   * one page above the host's reserved window base.
++   */
++  .ohos.header : { BYTE(0) }
++#endif
+   .interp         : { *(.interp) }
+   __binary_start = .;
+   /* The iOS signed carrier aliases executable bytes at the Darwin host-page
+@@ -138,6 +145,10 @@ SECTIONS
+   .tbss		  : { *(.tbss .tbss.* .gnu.linkonce.tb.*) *(.tcommon) }
+   .eh_frame       : { KEEP (*(.eh_frame)) }
+   .gcc_except_table   : { *(.gcc_except_table) }
++#ifdef UML_HOST_OHOS
++  /* The loader seals RELRO by page. Keep the writable data tail out. */
++  . = ALIGN(PAGE_SIZE);
++#endif
+   .dynamic        : { *(.dynamic) }
+   .ctors          : {
+     /* gcc uses crtbegin.o to find the start of

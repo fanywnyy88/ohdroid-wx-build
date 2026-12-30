@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 arm64-reference	726c04beda7431546f3c2210c1a6c351e7fc1747
 x86-reference	c12475e1d3fb81a933ece619784f2a3f4e00f904
-tree	6b3b3fb551d3cb3257560132d9d30ed4bb262871
+tree	5377072d645e0cac03433e60570b444c5d6dbc14
 patch	um-preserve-x86-64-argument-registers-across-int80-syscalls.patch
 patch	um-clear-x86-fs-selector-when-setting-64-bit-tls.patch
