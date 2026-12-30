@@ -209,7 +209,7 @@ jobs:
           unzip -p "$hap" pack.info 2>/dev/null | grep -F 'app.hackeris.ulix' >/dev/null
           unzip -l "$hap" | grep -F 'rawfile/ulix-debian.img.gz' >/dev/null
           mkdir -p out
-          cp -- "$hap" out/Ulix-1.0.13-waydroid-poc-unsigned.hap
+          cp -- "$hap" out/Ulix-1.0.14-waydroid-poc-unsigned.hap
           ls -la out
           sha256sum out/*.hap
 
@@ -217,5 +217,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ulix-container-latest
-          files: out/Ulix-1.0.13-waydroid-poc-unsigned.hap
+          files: out/Ulix-1.0.14-waydroid-poc-unsigned.hap
           fail_on_unmatched_files: true

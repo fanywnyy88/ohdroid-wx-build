@@ -216,6 +216,16 @@ install_container_waydroid() {
         "$rootfs/etc/systemd/system/ulix-waydroid-init.service"
     "${root_cmd[@]}" install -D -m 0644 "$assets/waydroid-ui.desktop" \
         "$rootfs/etc/xdg/autostart/ulix-waydroid-ui.desktop"
+    # Waydroid 1.6.3's LXC template mounts the cgroup hierarchy read-only.
+    # Android init must create its process groups there; on this cgroup-v2
+    # guest the read-only mount makes netd, surfaceflinger and the HWC
+    # crash-loop. Mount cgroups read-write inside the container.
+    local waydroid_config_base="$rootfs/usr/lib/waydroid/data/configs/config_base"
+    [[ -s $waydroid_config_base ]] || {
+        printf 'Missing Waydroid LXC config template: %s\n' "$waydroid_config_base" >&2
+        exit 1
+    }
+    "${root_cmd[@]}" sed -i 's/cgroup:ro/cgroup:rw/' "$waydroid_config_base"
     [[ -x $rootfs/usr/bin/waydroid && -x $rootfs/usr/bin/weston ]] ||
         { printf 'Waydroid or Weston is missing from the image\n' >&2; exit 1; }
     "${root_cmd[@]}" systemctl --root="$rootfs" enable \

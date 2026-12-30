@@ -90,6 +90,13 @@ boot=
 while [ "$i" -lt 300 ]; do
     boot=$(sudo -n timeout 30 /usr/bin/waydroid shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n ')
     [ "$boot" = 1 ] && break
+    if [ "$i" -gt 0 ] && [ $((i % 15)) -eq 0 ]; then
+        say "still waiting for Android boot ($((i * 2))s)"
+        # Keep the last few Android errors on the host console so a failing
+        # service (netd, hwcomposer, ...) is visible in the exported log.
+        sudo -n timeout 15 /usr/bin/waydroid logcat -d -t 40 '*:E' 2>/dev/null |
+            tail -n 8 | while IFS= read -r line; do say "logcat: $line"; done
+    fi
     sleep 2
     i=$((i + 1))
 done

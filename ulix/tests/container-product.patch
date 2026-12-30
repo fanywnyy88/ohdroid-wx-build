@@ -5,7 +5,7 @@
  namespace {
  
 -constexpr const char *DiskName = "ulix-debian.img";
-+constexpr const char *DiskName = "ulix-container-v2.img";
++constexpr const char *DiskName = "ulix-container-v3.img";
  constexpr std::uint64_t DiskSize = std::uint64_t{ULIX_DISK_SIZE_MIB} << 20;
  constexpr std::uint64_t LegacyDiskSize = 4ULL << 30;
  constexpr std::uint64_t GuestMemoryMin = 512ULL << 20;
@@ -17,8 +17,8 @@
      "vendor": "hackeris",
 -    "versionCode": 1000007,
 -    "versionName": "1.0.7",
-+    "versionCode": 1000013,
-+    "versionName": "1.0.13-waydroid-poc",
++    "versionCode": 1000014,
++    "versionName": "1.0.14-waydroid-poc",
      "icon": "$media:ulix_icon",
      "label": "$string:app_name"
    }
